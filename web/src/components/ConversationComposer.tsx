@@ -1,3 +1,4 @@
+import { Maximize2, Minimize2 } from "lucide-react";
 import { useState } from "react";
 
 import type { RunStatus } from "../run-state";
@@ -69,14 +70,16 @@ export function ConversationComposer({
         />
         <button
           type="button"
-          className="absolute right-2 top-2 flex size-7 items-center justify-center rounded-md border border-[#d9dbd3] bg-[#fcfcf9] text-[#657068] hover:bg-[#f0f1ec] disabled:cursor-not-allowed disabled:opacity-45"
+          className="absolute right-1.5 top-1.5 flex size-7 items-center justify-center rounded-lg text-[#8a938d] hover:bg-[#eef0eb] hover:text-[#3c4741] disabled:cursor-not-allowed disabled:opacity-45"
           aria-label={expanded ? "收起输入框" : "展开输入框"}
           aria-expanded={expanded}
           title={expanded ? "收起输入框" : "展开输入框"}
           onClick={() => setExpanded((current) => !current)}
           disabled={!hasConversation || projectSelecting}
         >
-          {expanded ? "▾" : "▴"}
+          {expanded
+            ? <Minimize2 className="size-4" aria-hidden="true" />
+            : <Maximize2 className="size-4" aria-hidden="true" />}
         </button>
       </div>
       <div className="flex items-center justify-between">
