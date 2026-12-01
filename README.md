@@ -105,3 +105,5 @@ npm run desktop:pack    # 生成 arm64 .app 和 .dmg
 - [ ] 基于 worktree 的 sub-agent 写隔离：给需要写隔离的 sub agent 分配独立 Git worktree，消除并发写同一文件的冲突。
 - [ ] 上下文投影计算优化：`buildContext` 复用同一次 `estimateRequestBytes`；缓存工具 schema 的序列化字节；增量维护 transcript 字节，避免每个 step 对全量 transcript 做 Zod 校验与 JSON 序列化。
 - [ ] LLM 推理前缀缓存命中率优化：当前只计量命中率，目标是主动提升前缀缓存命中、降低重复输入 token 计费。
+- [ ] `read` 大文件分页：移除 64 KiB 整文件限制，按行流式读取，以行数和输出字节数限制单页，并返回下一页的起始行。
+- [ ] `bash` 输出留存：将 stdout 和 stderr 流式写入有容量上限的日志，返回受限预览和回读路径。将预览上限与进程输出硬上限分开，触及硬上限时标明日志只保存了部分输出。
