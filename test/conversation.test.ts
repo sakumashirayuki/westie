@@ -66,7 +66,7 @@ test("messages appended by a failed run stay in the transcript", (t) => {
   );
 
   // 重试接着已有记录继续，attempt >= 2 不追加新的开场 user 消息。
-  store.beginRun(conversation.id, "bad question", "run-2", 2);
+  store.beginRun(conversation.id, "bad question", "run-2", { attempt: 2 });
   assert.deepEqual(store.loadConversationTranscript(conversation.id), [
     { role: "user", content: "bad question" },
     { role: "assistant", content: "partial work" },

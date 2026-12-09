@@ -48,7 +48,7 @@ export interface StartConversationRunCommand {
   readonly maxSteps?: number;
   readonly signal?: AbortSignal;
   readonly idempotencyKey?: string;
-  /** 已校验的图片附件；有附件时走带附件的事务入口。 */
+  /** 已校验的图片附件。 */
   readonly attachments?: readonly ValidatedAttachment[];
 }
 
@@ -141,21 +141,12 @@ export class ConversationRunService {
     command: StartConversationRunCommand,
   ): StartedConversationRun {
     const runId = randomUUID();
-    const begunRun = command.attachments === undefined
-      ? this.options.conversationStore.beginRun(
-          command.conversationId,
-          command.input,
-          runId,
-          1,
-          command.idempotencyKey,
-        )
-      : this.options.conversationStore.beginRunWithAttachments(
-          command.conversationId,
-          command.input,
-          runId,
-          command.attachments,
-          command.idempotencyKey,
-        );
+    const begunRun = this.options.conversationStore.beginRun(
+      command.conversationId,
+      command.input,
+      runId,
+      { attachments: command.attachments, idempotencyKey: command.idempotencyKey },
+    );
     const prepared = this.#prepareRun(command, runId, begunRun);
 
     return {

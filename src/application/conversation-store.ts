@@ -34,6 +34,13 @@ export interface BegunConversationRun {
   readonly workspaceKind: StoredWorkspaceKind | null;
 }
 
+export interface BeginRunOptions {
+  /** 从 1 开始。后续尝试沿用该轮开场消息和附件。 */
+  readonly attempt?: number;
+  readonly attachments?: readonly ValidatedAttachment[];
+  readonly idempotencyKey?: string;
+}
+
 /** 详情读取时按轮次返回的附件展示元数据；原始字节由附件 GET 单独返回。 */
 export interface ConversationAttachmentView {
   readonly id: string;
@@ -167,24 +174,16 @@ export interface ConversationStore {
     exceptConversationId: string,
     workspaceRoot: string,
   ): boolean;
+  /**
+   * 首次尝试在同一个事务里创建轮次、Run、开场用户消息与全部附件。附件按传入顺序
+   * 从 position 0 开始写入，并生成对应的 attachmentIds 写进开场转录消息。
+   * 会话内的幂等键已受理时抛 `RunAlreadyAcceptedError`。
+   */
   beginRun(
     conversationId: string,
     input: string,
     runId: string,
-    attempt?: number,
-    idempotencyKey?: string,
-  ): BegunConversationRun;
-  /**
-   * 在同一个事务里创建轮次、Run、开场用户消息与全部附件。附件按传入顺序
-   * 从 position 0 开始写入，并生成对应的 attachmentIds 写进开场转录消息。
-   * 会话内的幂等键已受理时抛 `RunAlreadyAcceptedError`。
-   */
-  beginRunWithAttachments(
-    conversationId: string,
-    input: string,
-    runId: string,
-    attachments: readonly ValidatedAttachment[],
-    idempotencyKey?: string,
+    options?: BeginRunOptions,
   ): BegunConversationRun;
   /** 会话详情读取各轮附件元数据；没有附件的轮次不携带该字段。 */
   listTurnAttachments(

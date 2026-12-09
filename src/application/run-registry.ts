@@ -15,7 +15,7 @@ export interface StartRunCommand {
   readonly input: string;
   readonly maxSteps?: number;
   readonly idempotencyKey?: string;
-  /** 已校验的图片附件；有附件时走带附件的事务入口。 */
+  /** 已校验的图片附件。 */
   readonly attachments?: readonly ValidatedAttachment[];
 }
 

@@ -593,14 +593,16 @@ test("migrates a populated v8 database and leaves existing turns unkeyed", async
     initializeSqliteSchema(database);
     const store = new SQLiteConversationStore(database);
     const { id } = store.createConversation("/workspace", "workspace_sandbox");
-    const started = store.beginRunWithAttachments(id, "existing", "existing-run", [{
-      id: "existing-image",
-      name: "pixel.png",
-      mediaType: "image/png",
-      width: 1,
-      height: 1,
-      data: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC", "base64"),
-    }]);
+    const started = store.beginRun(id, "existing", "existing-run", {
+      attachments: [{
+        id: "existing-image",
+        name: "pixel.png",
+        mediaType: "image/png",
+        width: 1,
+        height: 1,
+        data: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC", "base64"),
+      }],
+    });
     const before = store.getConversation(id);
     database.exec(`
       DROP INDEX turns_idempotency_key_idx;
