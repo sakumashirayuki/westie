@@ -35,7 +35,7 @@ test("streams an answer and restores the conversation after refresh", async ({ p
   await expect(turn).toContainText("已完成");
 });
 
-test("shows a newly sent image during streaming and after refresh", async ({ page, testSession }) => {
+test("opens draft, streaming and saved images in the same window", async ({ page, testSession }) => {
   const { url, conversationId, resumeResponse } = await testSession.prepare({
     responses: [{ type: "text", chunks: ["看到了", "图片"], pauseAfterFirst: true }],
   });
@@ -43,22 +43,24 @@ test("shows a newly sent image during streaming and after refresh", async ({ pag
   const picker = page.locator("#attachment-picker");
   await expect(picker).toBeEnabled();
   await picker.setInputFiles(pixel);
-  const [draftPreview] = await Promise.all([
-    page.waitForEvent("popup"),
-    page.locator("form").getByRole("link", { name: pixel.name }).click(),
-  ]);
-  await expect(draftPreview.locator("img").first()).toHaveJSProperty("naturalWidth", 1);
-  await draftPreview.close();
+  const preview = page.getByRole("dialog", { name: pixel.name });
+  const original = preview.getByRole("img", { name: pixel.name });
+  const draftButton = page.locator("form").getByRole("button", { name: `查看 ${pixel.name}` });
+  await draftButton.click();
+  await expect(original).toHaveJSProperty("naturalWidth", 1);
+  await expect(original).toHaveAttribute("src", /^blob:/);
+  await page.keyboard.press("Escape");
+  await expect(draftButton).toBeFocused();
   await page.getByRole("button", { name: "发送" }).click();
 
   const turn = page.getByRole("article");
   const image = turn.getByRole("img", { name: "pixel.png" });
   await expect(image).toHaveJSProperty("naturalWidth", 1);
   await expect(turn).toContainText("运行中");
-  const link = turn.getByRole("link", { name: "pixel.png" });
-  const [original] = await Promise.all([page.waitForEvent("popup"), link.click()]);
-  await expect(original.locator("img").first()).toHaveJSProperty("naturalWidth", 1);
-  await original.close();
+  const imageButton = turn.getByRole("button", { name: `查看 ${pixel.name}` });
+  await imageButton.click();
+  await expect(original).toHaveJSProperty("naturalWidth", 1);
+  await preview.getByRole("button", { name: "关闭" }).click();
 
   resumeResponse();
   await expect(turn).toContainText("已完成");
@@ -66,7 +68,125 @@ test("shows a newly sent image during streaming and after refresh", async ({ pag
 
   await page.reload();
   await expect(image).toHaveJSProperty("naturalWidth", 1);
-  await expect(link).toHaveAttribute("href", /\/attachments\/[\da-f-]+$/);
+  await imageButton.click();
+  await expect(original).toHaveAttribute("src", /\/attachments\/[\da-f-]+$/);
+  await expect(original).toHaveJSProperty("naturalWidth", 1);
+  expect(page.context().pages()).toHaveLength(1);
+});
+
+test("reports which selected image is invalid and keeps the draft", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({ responses: [] });
+  const gifWithPngExtension = {
+    name: "misnamed.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("R0lGODlhAQABAIABAP///wAAACwAAAAAAQABAAACAkQBADs=", "base64"),
+  };
+  await page.goto(`${url}/conversations/${conversationId}`);
+  const picker = page.locator("#attachment-picker");
+  await expect(picker).toBeEnabled();
+  await picker.setInputFiles([pixel, gifWithPngExtension]);
+  const draft = page.locator("form").getByRole("img", { name: gifWithPngExtension.name });
+  await expect(draft).toHaveJSProperty("naturalWidth", 1);
+  await page.getByRole("button", { name: "发送" }).click();
+
+  await expect(page.getByText(/Attachment 2: File content is not a JPEG or PNG image\./)).toBeVisible();
+  await expect(draft).toHaveJSProperty("naturalWidth", 1);
+  await expect(page.locator("form").getByRole("img", { name: pixel.name })).toHaveJSProperty("naturalWidth", 1);
+});
+
+test("waits for the selected image to finish reading before sending", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    responses: [{ type: "text", chunks: ["已读取图片"] }],
+  });
+  await page.addInitScript(() => {
+    const read = FileReader.prototype.readAsDataURL;
+    FileReader.prototype.readAsDataURL = function (file) {
+      window.addEventListener("release-image-read", () => read.call(this, file), { once: true });
+    };
+  });
+  await page.goto(`${url}/conversations/${conversationId}`);
+  const picker = page.locator("#attachment-picker");
+  await expect(picker).toBeEnabled();
+  await page.locator("#task").fill("带上刚选择的图片");
+  await picker.setInputFiles(pixel);
+  await expect(page.getByRole("button", { name: "读取图片中…" })).toBeDisabled();
+  await page.locator("form").evaluate((form: HTMLFormElement) => form.requestSubmit());
+  await expect(page.getByRole("article")).toHaveCount(0);
+
+  await page.evaluate(() => window.dispatchEvent(new Event("release-image-read")));
+  const [request] = await Promise.all([
+    page.waitForRequest((request) => request.url().endsWith("/runs:stream")),
+    page.getByRole("button", { name: "发送" }).click(),
+  ]);
+  expect(request.postDataJSON()).toMatchObject({
+    input: "带上刚选择的图片",
+    attachments: [{ name: pixel.name, data: pixel.buffer.toString("base64") }],
+  });
+  await expect(page.getByRole("article")).toContainText("已读取图片");
+});
+
+test("releases an unsent image preview when leaving for archived conversations", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({ responses: [] });
+  await page.goto(`${url}/conversations/${conversationId}`);
+  const picker = page.locator("#attachment-picker");
+  await expect(picker).toBeEnabled();
+  await picker.setInputFiles(pixel);
+  const preview = page.locator("form").getByRole("img", { name: pixel.name });
+  await expect(preview).toHaveJSProperty("naturalWidth", 1);
+  const objectUrl = await preview.evaluate((image: HTMLImageElement) => image.src);
+  expect(objectUrl).toMatch(/^blob:/);
+
+  await page.getByRole("button", { name: "已归档", exact: true }).click();
+  await expect(page).toHaveURL(`${url}/archived`);
+  await expect.poll(() => page.evaluate((src) => fetch(src).then(() => true, () => false), objectUrl)).toBe(false);
+});
+
+test("can stop an accepted run before receiving the first event", async ({ page, testSession }) => {
+  const { url, conversationId, resumeResponse } = await testSession.prepare({
+    responses: [{ type: "text", chunks: ["正在", "完成"], pauseAfterFirst: true }],
+  });
+  await page.addInitScript(() => {
+    const fetchResponse = window.fetch;
+    const eventsReleased = new Promise<void>((resolve) => {
+      window.addEventListener("release-run-events", () => resolve(), { once: true });
+    });
+    window.fetch = async (...args) => {
+      const response = await fetchResponse(...args);
+      if (!response.url.endsWith("/runs:stream") || !response.ok || response.body === null) return response;
+      const reader = response.body.getReader();
+      const body = new ReadableStream({
+        async pull(controller) {
+          await eventsReleased;
+          const chunk = await reader.read();
+          if (chunk.done) controller.close();
+          else controller.enqueue(chunk.value);
+        },
+        cancel: () => reader.cancel(),
+      });
+      return new Response(body, { status: response.status, headers: response.headers });
+    };
+  });
+  try {
+    await page.goto(`${url}/conversations/${conversationId}`);
+    await page.locator("#task").fill("请执行分析");
+    const [accepted] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith("/runs:stream")),
+      page.getByRole("button", { name: "发送" }).click(),
+    ]);
+    const runId = accepted.headers()["x-run-id"];
+    expect(runId).toBeTruthy();
+    const stop = page.getByRole("button", { name: "停止", exact: true });
+    await expect(stop).toBeEnabled();
+    const [cancelled] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith(`/runs/${runId}:cancel`)),
+      stop.click(),
+    ]);
+    expect(cancelled.ok()).toBe(true);
+    await page.evaluate(() => window.dispatchEvent(new Event("release-run-events")));
+    await expect(page.getByRole("article")).toContainText("已停止");
+  } finally {
+    resumeResponse();
+  }
 });
 
 for (const mode of ["text", "image"] as const) {

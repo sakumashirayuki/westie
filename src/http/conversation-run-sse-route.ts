@@ -204,7 +204,12 @@ export class ConversationRunSseRoute {
         writeHttpError(response, {
           status: 422,
           code: "ATTACHMENT_INVALID",
-          message: "One or more attachments are invalid.",
+          message: [
+            "One or more attachments are invalid.",
+            ...error.issues.map((issue) =>
+              `Attachment ${issue.index + 1}: ${issue.reason}`,
+            ),
+          ].join("\n"),
         });
         return;
       }

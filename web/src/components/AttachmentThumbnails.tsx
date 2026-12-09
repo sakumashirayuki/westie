@@ -1,6 +1,7 @@
 import { Maximize2 } from "lucide-react";
 
 import type { ConversationAttachment } from "../run-client";
+import { ImagePreview } from "./ImagePreview";
 
 /** 缩略图的最大宽高，单位是 CSS 像素。 */
 export const THUMBNAIL_MAX_WIDTH = 280;
@@ -19,12 +20,10 @@ export function AttachmentThumbnails({
         const src = attachment.previewUrl ?? attachmentUrl(conversationId, attachment.id);
         const { width, height } = thumbnailSize(attachment);
         return (
-          <a
+          <ImagePreview
             key={attachment.id}
-            href={src}
-            target="_blank"
-            rel="noreferrer"
-            title={attachment.name}
+            src={src}
+            name={attachment.name}
             className="group relative block max-w-full overflow-hidden rounded-xl border border-[#d9dbd3] bg-[#eeefe9] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#176b4d]"
           >
             <img
@@ -38,7 +37,7 @@ export function AttachmentThumbnails({
             <span className="pointer-events-none absolute right-2 top-2 grid size-7 place-items-center rounded-md bg-[#14201b]/70 text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
               <Maximize2 className="size-3.5" aria-hidden="true" />
             </span>
-          </a>
+          </ImagePreview>
         );
       })}
     </div>

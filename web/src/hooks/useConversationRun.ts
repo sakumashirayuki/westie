@@ -55,9 +55,13 @@ export function useConversationRun(onRunSettled: () => void) {
     initialConversationState,
   );
   const [stopping, setStopping] = useState(false);
+  const [canSteer, setCanSteer] = useState(false);
   const [subAgentStopError, setSubAgentStopError] = useState<string | undefined>();
   const [attachments, setAttachments] = useState<AttachmentDraft[]>([]);
+  const attachmentsRef = useRef<AttachmentDraft[]>([]);
   const [attachmentFailures, setAttachmentFailures] = useState<string[]>([]);
+  const [readingAttachments, setReadingAttachments] = useState(false);
+  const pendingAttachmentReads = useRef(0);
   // 已发送的消息在会话状态重置前继续使用这些预览地址。
   const submittedAttachmentPreviews = useRef(new Set<string>());
   const attachmentReadEpoch = useRef(0);
@@ -74,12 +78,20 @@ export function useConversationRun(onRunSettled: () => void) {
     submittedAttachmentPreviews.current.forEach((url) => URL.revokeObjectURL(url));
     submittedAttachmentPreviews.current.clear();
   }, []);
+  const releaseDraftAttachmentPreviews = useCallback(() => {
+    for (const attachment of attachmentsRef.current) {
+      if (!submittedAttachmentPreviews.current.has(attachment.previewUrl)) {
+        releaseAttachmentDraft(attachment);
+      }
+    }
+  }, []);
   useEffect(() => () => {
     attachmentReadEpoch.current += 1;
     activeRef.current?.controller.abort();
     activeRef.current = null;
+    releaseDraftAttachmentPreviews();
     releaseSubmittedAttachmentPreviews();
-  }, [releaseSubmittedAttachmentPreviews]);
+  }, [releaseDraftAttachmentPreviews, releaseSubmittedAttachmentPreviews]);
 
   const activeTurn = state.turns.find(
     (turn) => turn.id === state.activeTurnId,
@@ -88,7 +100,6 @@ export function useConversationRun(onRunSettled: () => void) {
   const status = activeTurn?.run.status ?? latestTurn?.run.status ?? "idle";
   const pendingInteractions: PendingInteraction[] =
     selectPendingInteractions(activeTurn);
-  const canSteer = activeRef.current?.accepted === true && activeRef.current.runId !== undefined;
   const isStopping = stopping;
 
   function isActive(): boolean {
@@ -98,17 +109,22 @@ export function useConversationRun(onRunSettled: () => void) {
   function clearActiveRun(): void {
     activeRef.current?.controller.abort();
     activeRef.current = null;
+    setCanSteer(false);
     setStopping(false);
     interactions.reset();
   }
 
+  function replaceAttachments(next: AttachmentDraft[]): void {
+    attachmentsRef.current = next;
+    setAttachments(next);
+  }
+
   function clearDraft(): void {
-    for (const attachment of attachments) {
-      if (!submittedAttachmentPreviews.current.has(attachment.previewUrl)) {
-        releaseAttachmentDraft(attachment);
-      }
-    }
-    setAttachments([]);
+    attachmentReadEpoch.current += 1;
+    pendingAttachmentReads.current = 0;
+    setReadingAttachments(false);
+    releaseDraftAttachmentPreviews();
+    replaceAttachments([]);
     setInput("");
     setAttachmentFailures([]);
   }
@@ -116,42 +132,41 @@ export function useConversationRun(onRunSettled: () => void) {
   /** 从文件选择器读取并预览图片；仅预览校验，服务端仍会做最终校验。 */
   function selectImages(files: readonly File[]): void {
     const epoch = attachmentReadEpoch.current;
+    pendingAttachmentReads.current += 1;
+    setReadingAttachments(true);
     void readAttachments(files).then(({ attachments: added, failures }) => {
       if (epoch !== attachmentReadEpoch.current) {
         for (const item of added) releaseAttachmentDraft(item);
         return;
       }
-      setAttachments((current) => {
-        const available = MAX_ATTACHMENTS_PER_MESSAGE - current.length;
-        const accepted = available <= 0 ? [] : added.slice(0, available);
-        const overflow = available <= 0 ? added : added.slice(available);
-        for (const item of overflow) {
-          releaseAttachmentDraft(item);
-          failures.push({
-            name: item.name,
-            reason: `每条消息最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片。`,
-          });
-        }
-        setAttachmentFailures(failures.map((failure) =>
-          `${failure.name}：${failure.reason}`
-        ));
-        return [...current, ...accepted];
-      });
+      const current = attachmentsRef.current;
+      const available = Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - current.length);
+      for (const item of added.slice(available)) {
+        releaseAttachmentDraft(item);
+        failures.push({
+          name: item.name,
+          reason: `每条消息最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片。`,
+        });
+      }
+      replaceAttachments([...current, ...added.slice(0, available)]);
+      setAttachmentFailures(failures.map((failure) => `${failure.name}：${failure.reason}`));
+    }).finally(() => {
+      if (epoch !== attachmentReadEpoch.current) return;
+      pendingAttachmentReads.current -= 1;
+      setReadingAttachments(pendingAttachmentReads.current > 0);
     });
   }
 
   function removeAttachment(index: number): void {
-    setAttachments((current) => {
-      const target = current[index];
-      if (target !== undefined && !submittedAttachmentPreviews.current.has(target.previewUrl)) {
-        releaseAttachmentDraft(target);
-      }
-      return current.filter((_, currentIndex) => currentIndex !== index);
-    });
+    const current = attachmentsRef.current;
+    const target = current[index];
+    if (target !== undefined && !submittedAttachmentPreviews.current.has(target.previewUrl)) {
+      releaseAttachmentDraft(target);
+    }
+    replaceAttachments(current.filter((_, currentIndex) => currentIndex !== index));
   }
 
   function reset(): void {
-    attachmentReadEpoch.current += 1;
     retrySubmission.current = undefined;
     clearActiveRun();
     clearDraft();
@@ -160,7 +175,6 @@ export function useConversationRun(onRunSettled: () => void) {
   }
 
   function hydrate(conversation: ConversationDetail): void {
-    attachmentReadEpoch.current += 1;
     retrySubmission.current = undefined;
     clearActiveRun();
     clearDraft();
@@ -169,11 +183,10 @@ export function useConversationRun(onRunSettled: () => void) {
   }
 
   function start(conversationId: string, blocked: boolean): void {
+    if (blocked || activeRef.current !== null || pendingAttachmentReads.current > 0) return;
     const trimmed = input.trim();
-    const draft = [...attachments];
-    if ((!trimmed && draft.length === 0) || blocked || activeRef.current !== null) {
-      return;
-    }
+    const draft = attachmentsRef.current;
+    if (!trimmed && draft.length === 0) return;
 
     const retry = retrySubmission.current;
     const sameRetry = retry !== undefined && retry.input === trimmed &&
@@ -210,9 +223,7 @@ export function useConversationRun(onRunSettled: () => void) {
     for (const attachment of draft) {
       submittedAttachmentPreviews.current.add(attachment.previewUrl);
     }
-    setAttachments((current) =>
-      current.filter((attachment) => !draft.includes(attachment)),
-    );
+    replaceAttachments([]);
     void executeRun(
       conversationId,
       trimmed,
@@ -258,8 +269,7 @@ export function useConversationRun(onRunSettled: () => void) {
           onRunId: (receivedRunId) => {
             const active = activeRef.current;
             if (active !== null && active.controller === controller) {
-              active.runId = receivedRunId;
-              active.accepted = true;
+              acceptRun(active, receivedRunId);
             }
           },
           onStreamSeq: (seq) => {
@@ -281,8 +291,7 @@ export function useConversationRun(onRunSettled: () => void) {
       if (active === null || active.controller !== controller) return;
       const unknownSubmission = !(error instanceof HttpRunError) || error.status >= 500;
       if (error instanceof HttpRunError && error.code === "RUN_ALREADY_ACCEPTED" && error.runId !== undefined) {
-        active.runId = error.runId;
-        active.accepted = true;
+        acceptRun(active, error.runId);
         if (await reconcileAcceptedRun(active, error.runId) || activeRef.current !== active) return;
       }
       if (!active.accepted && unknownSubmission && attempt === 0) {
@@ -321,7 +330,7 @@ export function useConversationRun(onRunSettled: () => void) {
       signal: active.controller.signal,
       ...(snapshot ? { snapshot: true } : { after: active.lastSeq }),
       onRunId: () => {
-        if (activeRef.current === active) active.accepted = true;
+        if (activeRef.current === active) acceptRun(active, runId);
       },
       onEvent: (event, source) => {
         if (activeRef.current === active) handleEvent(active.turnId, event, source);
@@ -474,13 +483,14 @@ export function useConversationRun(onRunSettled: () => void) {
     }
     active.undeliveredSteering = [];
     activeRef.current = null;
+    setCanSteer(false);
     setStopping(false);
     onRunSettled();
   }
 
   function restoreSubmittedDraft(active: ActiveRun, idempotencyKey: string): void {
     if (active.submittedInput !== "") restoreInput(active.submittedInput);
-    setAttachments((current) => [...active.submittedAttachments, ...current]);
+    replaceAttachments([...active.submittedAttachments, ...attachmentsRef.current]);
     retrySubmission.current = {
       turnId: active.turnId,
       idempotencyKey,
@@ -489,12 +499,17 @@ export function useConversationRun(onRunSettled: () => void) {
     };
   }
 
+  function acceptRun(active: ActiveRun, runId: string): void {
+    active.runId = runId;
+    active.accepted = true;
+    setCanSteer(true);
+  }
+
   function handleEvent(turnId: string, event: AgentEvent, source?: RunEventSource["subAgent"]): void {
     dispatch({ type: "event", turnId, event, source });
     const active = activeRef.current;
     if (active !== null && source === undefined && event.type === "run.started") {
-      active.runId = event.runId;
-      active.accepted = true;
+      acceptRun(active, event.runId);
     }
     // lastSeq is the transport stream cursor, advanced by the stream parser.
     if (
@@ -605,6 +620,7 @@ export function useConversationRun(onRunSettled: () => void) {
         submittedAttachments: [],
       };
       activeRef.current = active;
+      setCanSteer(true);
       void (async () => {
         try {
           await subscribeConversationRun(conversationId, runId, {
@@ -689,7 +705,7 @@ export function useConversationRun(onRunSettled: () => void) {
     isStopping,
     attachments,
     attachmentFailures,
-    setAttachments,
+    readingAttachments,
     selectImages,
     removeAttachment,
     reset,

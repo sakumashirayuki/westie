@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { RunStatus } from "../run-state";
 import type { AttachmentDraft } from "../attachments";
 import { statusLabels, surfaceClasses } from "./view-styles";
+import { ImagePreview } from "./ImagePreview";
 
 const statusDotClasses: Record<RunStatus, string> = {
   idle: "bg-[#a4aaa6]",
@@ -32,6 +33,7 @@ export function ConversationComposer({
   onSelectImages,
   onRemoveAttachment,
   isStopping,
+  readingAttachments = false,
 }: {
   input: string;
   status: RunStatus;
@@ -41,6 +43,7 @@ export function ConversationComposer({
   canControlRun: boolean;
   hasPendingInteraction: boolean;
   supportsImageInput?: boolean;
+  readingAttachments?: boolean;
   attachments: readonly AttachmentDraft[];
   onInputChange: (value: string) => void;
   onSubmit: () => void;
@@ -62,6 +65,7 @@ export function ConversationComposer({
   const canSubmit =
     hasConversation &&
     !projectSelecting &&
+    !readingAttachments &&
     (input.trim().length > 0 || attachments.length > 0);
   const canSteer = running && canControlRun && !!input.trim() && !projectSelecting;
 
@@ -85,10 +89,9 @@ export function ConversationComposer({
               key={attachment.previewUrl}
               className="relative overflow-hidden rounded-[10px] border border-[#d9dbd3] bg-[#fcfcf9]"
             >
-              <a
-                href={attachment.previewUrl}
-                target="_blank"
-                rel="noreferrer"
+              <ImagePreview
+                src={attachment.previewUrl}
+                name={attachment.name}
                 className="block focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#176b4d]"
               >
                 <img
@@ -96,7 +99,7 @@ export function ConversationComposer({
                   alt={attachment.name}
                   className="block h-[72px] w-[96px] object-cover"
                 />
-              </a>
+              </ImagePreview>
               <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-[rgba(20,32,27,0.62)] px-1 py-0.5 text-[10px] text-white">
                 {attachment.name}
               </span>
@@ -183,7 +186,7 @@ export function ConversationComposer({
             className="min-w-[80px] cursor-pointer rounded-full bg-[#176b4d] px-4 py-1.5 font-bold text-white hover:bg-[#0d593d] disabled:cursor-not-allowed disabled:opacity-45"
             disabled={!canSubmit}
           >
-            发送
+            {readingAttachments ? "读取图片中…" : "发送"}
           </button>
         )}
       </div>

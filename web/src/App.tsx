@@ -288,6 +288,7 @@ function ConversationPage() {
               hasPendingInteraction={run.pendingInteractions.length > 0}
               supportsImageInput={conversation?.supportsImageInput}
               attachments={run.attachments}
+              readingAttachments={run.readingAttachments}
               onInputChange={run.setInput}
               onSubmit={() => {
                 if (conversation !== null) {

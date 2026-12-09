@@ -41,6 +41,22 @@ test("rejects invalid Base64, non-image bytes, and media type mismatch", async (
   }
 });
 
+test("reports each invalid attachment index and reason", async () => {
+  await assert.rejects(
+    validateAttachments([
+      { name: "first.gif", mediaType: "image/gif", data: PIXEL_PNG },
+      { name: "second.jpg", mediaType: "image/jpeg", data: PIXEL_PNG },
+    ]),
+    (error: unknown) => {
+      assert.ok(error instanceof AttachmentValidationError);
+      assert.deepEqual(error.issues.map(({ index }) => index), [0, 1]);
+      assert.match(error.issues[0].reason, /Unsupported media type/);
+      assert.match(error.issues[1].reason, /does not match/);
+      return true;
+    },
+  );
+});
+
 test("decodes standard Base64 and rejects wrong padding or character set", () => {
   const bytes = decodeAttachmentBase64(PIXEL_PNG);
   assert.ok(bytes.byteLength > 0);
