@@ -62,6 +62,33 @@ test("rejects an empty baseURL", () => {
   );
 });
 
+test("serializes an image-only user message in the Chat Completions format", async () => {
+  const provider = new OpenAICompatibleProvider({
+    apiKey: "test-key",
+    model: "DeepSeek-V4.1-Flash",
+    baseURL: "http://127.0.0.1:9000/v1",
+    createStreamingChatCompletion: async (body) => {
+      assert.deepEqual(body.messages, [
+        { role: "system", content: TEST_SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: [{
+            type: "image_url",
+            image_url: { url: "data:image/png;base64,AQ==", detail: "high" },
+          }],
+        },
+      ]);
+      return streamOf(chunk({ content: "ok" }, "stop"));
+    },
+  });
+  await collect(provider.stream({
+    systemPrompt: TEST_SYSTEM_PROMPT,
+    transcript: [{ role: "user", content: "", attachmentIds: ["image"] }],
+    attachments: new Map([["image", { mediaType: "image/png", data: Buffer.from([1]) }]]),
+    tools: [],
+  }));
+});
+
 test("rejects oversized DeepSeek image requests before calling the endpoint", async () => {
   const provider = new OpenAICompatibleProvider({
     apiKey: "test-key",

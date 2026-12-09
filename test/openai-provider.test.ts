@@ -102,6 +102,33 @@ test("streams native OpenAI text and requests native tools", async () => {
   });
 });
 
+test("preserves text and attachment order in the Responses image input", async () => {
+  const provider = new OpenAIProvider({
+    apiKey: "test-key",
+    model: "gpt-5.2",
+    createStreamingResponse: async (body) => {
+      assert.deepEqual(body.input, [{
+        role: "user",
+        content: [
+          { type: "input_text", text: "Compare these images" },
+          { type: "input_image", image_url: "data:image/png;base64,AQ==", detail: "high" },
+          { type: "input_image", image_url: "data:image/jpeg;base64,Ag==", detail: "high" },
+        ],
+      }]);
+      return streamOf(event({ type: "response.output_text.delta", delta: "ok" }), completed);
+    },
+  });
+  await collect(provider.stream({
+    systemPrompt: TEST_SYSTEM_PROMPT,
+    transcript: [{ role: "user", content: "Compare these images", attachmentIds: ["png", "missing", "jpeg"] }],
+    attachments: new Map([
+      ["jpeg", { mediaType: "image/jpeg", data: Buffer.from([2]) }],
+      ["png", { mediaType: "image/png", data: Buffer.from([1]) }],
+    ]),
+    tools: [],
+  }));
+});
+
 test("emits strict:false raw JSON schema for looseInputSchema tools", async () => {
   let request: Parameters<CreateStreamingResponse>[0] | undefined;
   const provider = new OpenAIProvider({

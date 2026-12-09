@@ -25,25 +25,19 @@ import {
 } from "../transcript.js";
 import type { Tool } from "../tools.js";
 import type { ProviderAttachment } from "../provider-protocol.js";
-import { classifyProviderError } from "./provider-errors.js";
 import { resolveImageInputPolicy } from "./image-input.js";
-import { StreamAttempt } from "./stream-attempt.js";
 import {
-  serializeStopHookResultForModel,
-  serializeSubAgentResultForModel,
-  serializeToolResultForModel,
-} from "./tool-result-boundary.js";
+  STREAM_IDLE_TIMEOUT_MS,
+  streamingRequestOptions,
+  validateTokenLimits,
+  type ProviderRequestOptions,
+} from "./openai-request-options.js";
+import { classifyProviderError } from "./provider-errors.js";
+import { StreamAttempt } from "./stream-attempt.js";
+import { serializeToolResultForModel } from "./tool-result-boundary.js";
+import { prepareUserMessage } from "./user-message.js";
 
-const REQUEST_TIMEOUT_MS = 60_000;
-const STREAM_MAX_RETRIES = 0;
-/** 流开始后连续这么久收不到数据就中止本次请求，交给 RetryingProvider 重试。 */
-const STREAM_IDLE_TIMEOUT_MS = 180_000;
-
-export interface ProviderRequestOptions {
-  readonly timeout: number;
-  readonly maxRetries: number;
-  readonly signal?: AbortSignal;
-}
+export type { ProviderRequestOptions } from "./openai-request-options.js";
 
 /**
  * 兼容 OpenAI Chat Completions 协议的流式响应分片。
@@ -127,14 +121,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
     if (options.baseURL.trim() === "") {
       throw new Error("OpenAI-compatible baseURL must not be empty.");
     }
-    validateOptionalPositiveInteger(
-      options.contextWindowTokens,
-      "OpenAI-compatible contextWindowTokens",
-    );
-    validateOptionalPositiveInteger(
-      options.maxOutputTokens,
-      "OpenAI-compatible maxOutputTokens",
-    );
+    validateTokenLimits(options, "OpenAI-compatible");
 
     this.model = options.model;
     this.contextWindowTokens = options.contextWindowTokens;
@@ -212,11 +199,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
       }
       const stream = await this.#createStreamingChatCompletion(
         body,
-        {
-          timeout: REQUEST_TIMEOUT_MS,
-          maxRetries: STREAM_MAX_RETRIES,
-          signal: attempt.signal,
-        },
+        streamingRequestOptions(attempt.signal),
       );
 
       for await (const chunk of stream) {
@@ -394,15 +377,6 @@ function completeTurn(
   return { type: "final", content: text };
 }
 
-function validateOptionalPositiveInteger(
-  value: number | undefined,
-  name: string,
-): void {
-  if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
-    throw new Error(`${name} must be a positive integer.`);
-  }
-}
-
 function createMessages(
   systemPrompt: string,
   transcript: readonly TranscriptMessage[],
@@ -413,26 +387,16 @@ function createMessages(
     { role: "system", content: systemPrompt },
     ...transcript.flatMap((message): ChatCompletionMessageParam[] => {
       if (message.role === "user") {
-        let content = message.content;
-        if ("source" in message) {
-          if (message.source === "sub_agent") {
-            content = serializeSubAgentResultForModel(message);
-          } else {
-            content = serializeStopHookResultForModel(message);
-          }
-        }
-        const imageItems = ("attachmentIds" in message
-          ? message.attachmentIds
-          : []
-        )
-          .map((id) => chatImagePart(id, attachments))
-          .filter((item): item is NonNullable<typeof item> => item !== undefined);
-        if (imageItems.length === 0) {
-          return [{ role: "user", content }];
+        const { text, imageUrls } = prepareUserMessage(message, attachments);
+        if (imageUrls.length === 0) {
+          return [{ role: "user", content: text }];
         }
         const parts = [
-          ...(content === "" ? [] : [{ type: "text" as const, text: content }]),
-          ...imageItems,
+          ...(text === "" ? [] : [{ type: "text" as const, text }]),
+          ...imageUrls.map((imageUrl) => ({
+            type: "image_url" as const,
+            image_url: { url: imageUrl, detail: "high" as const },
+          })),
         ];
         return [{ role: "user", content: parts }];
       }
@@ -472,19 +436,4 @@ function createTools(tools: readonly Tool[]): ChatCompletionTool[] {
       strict: false,
     },
   }));
-}
-
-function chatImagePart(
-  id: string,
-  attachments: ReadonlyMap<string, ProviderAttachment> | undefined,
-) {
-  const attachment = attachments?.get(id);
-  if (attachment === undefined) return undefined;
-  return {
-    type: "image_url" as const,
-    image_url: {
-      url: `data:${attachment.mediaType};base64,${attachment.data.toString("base64")}`,
-      detail: "high" as const,
-    },
-  };
 }
