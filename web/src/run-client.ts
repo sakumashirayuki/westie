@@ -12,7 +12,7 @@ import { parseSseStream } from "./sse";
 export interface RunRequest {
   input: string;
   maxSteps?: number;
-  runId?: string;
+  idempotencyKey?: string;
   attachments?: RunAttachment[];
 }
 
@@ -184,12 +184,14 @@ export type ToolApprovalDecision = "approve" | "deny";
 export class HttpRunError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly runId?: string;
 
-  constructor(status: number, message: string, code?: string) {
+  constructor(status: number, message: string, code?: string, runId?: string) {
     super(message);
     this.name = "HttpRunError";
     this.status = status;
     this.code = code;
+    this.runId = runId;
   }
 }
 
@@ -1366,17 +1368,21 @@ async function streamRunAt(
 
 async function createHttpError(response: Response): Promise<HttpRunError> {
   let code: string | undefined;
+  const headerRunId = response.headers.get("x-run-id");
+  let runId = headerRunId === null || headerRunId === "" ? undefined : headerRunId;
   let message = `请求失败（HTTP ${response.status}）。`;
   try {
     const body = (await response.json()) as {
       error?: { code?: unknown; message?: unknown };
+      runId?: unknown;
     };
     if (typeof body.error?.code === "string") code = body.error.code;
     if (typeof body.error?.message === "string") message = body.error.message;
+    if (typeof body.runId === "string" && body.runId !== "") runId = body.runId;
   } catch {
     // Keep the stable HTTP fallback when an upstream returns a non-JSON error.
   }
-  return new HttpRunError(response.status, message, code);
+  return new HttpRunError(response.status, message, code, runId);
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

@@ -1102,3 +1102,39 @@ test("SQLite store persists attachment rows with the opening message", async () 
     );
   });
 });
+
+test("idempotency is scoped to a conversation across text and attachment submissions", async () => {
+  await withStore(({ store }) => {
+    const first = store.createConversation("/workspace", "workspace_sandbox");
+    const other = store.createConversation("/workspace", "workspace_sandbox");
+    const key = "same-key";
+    const original = store.beginRun(first.id, "text", "original", 1, key);
+    assert.throws(
+      () => store.beginRunWithAttachments(first.id, "duplicate", "unused", [], key),
+      (error) => error instanceof RunAlreadyAcceptedError && error.existingRunId === original.runId,
+    );
+    store.beginRun(other.id, "other", "other-run", 1, key);
+    assert.equal(store.findIdempotentRun(other.id, key), "other-run");
+
+    store.appendRunMessages(first.id, original.turnId, original.runId, [], { status: "failed" });
+    const subsequentAttempt = store.beginRun(first.id, "text", "internal-retry", 2);
+    assert.equal(subsequentAttempt.turnId, original.turnId);
+    assert.equal(store.findIdempotentRun(first.id, key), original.runId);
+    assert.equal(store.getConversation(first.id).turns.length, 1);
+  });
+});
+
+test("a failed attachment write rolls back the run and idempotency key", async () => {
+  await withStore(({ store }) => {
+    const { id } = store.createConversation("/workspace", "workspace_sandbox");
+    const image = { id: "duplicate", name: "test.png", mediaType: "image/png" as const,
+      width: 1, height: 1, data: Buffer.from([1]) };
+    assert.throws(() => store.beginRunWithAttachments(
+      id, "image", "rolled-back", [image, image], "retry-key",
+    ), /UNIQUE constraint failed/);
+    assert.equal(store.getConversation(id).turns.length, 0);
+    assert.equal(store.findIdempotentRun(id, "retry-key"), undefined);
+    store.beginRunWithAttachments(id, "image", "accepted", [image], "retry-key");
+    assert.equal(store.findIdempotentRun(id, "retry-key"), "accepted");
+  });
+});

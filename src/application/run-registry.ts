@@ -16,6 +16,7 @@ export interface StartRunCommand {
   readonly maxSteps?: number;
   /** 客户端生成的 Run ID；仅图文提交携带，用于幂等去重。 */
   readonly runId?: string;
+  readonly idempotencyKey?: string;
   /** 已校验的图片附件；有附件时走带附件的事务入口。 */
   readonly attachments?: readonly ValidatedAttachment[];
 }
@@ -78,6 +79,7 @@ export interface RunRegistryDeps {
       readonly input: string;
       readonly maxSteps?: number;
       readonly runId?: string;
+      readonly idempotencyKey?: string;
       readonly attachments?: readonly ValidatedAttachment[];
       readonly signal: AbortSignal;
     }): StartedConversationRun;
@@ -126,6 +128,7 @@ export class RunRegistry {
           ? {}
           : { maxSteps: command.maxSteps }),
         ...(command.runId === undefined ? {} : { runId: command.runId }),
+        ...(command.idempotencyKey === undefined ? {} : { idempotencyKey: command.idempotencyKey }),
         ...(command.attachments === undefined
           ? {}
           : { attachments: command.attachments }),

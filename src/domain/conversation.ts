@@ -140,11 +140,13 @@ export class ConversationNotFoundError extends Error {
 }
 
 export class RunAlreadyAcceptedError extends Error {
+  readonly existingRunId: string;
   constructor(conversationId: string, runId: string) {
     super(
       `Run ${runId} has already been accepted for conversation ${conversationId}.`,
     );
     this.name = "RunAlreadyAcceptedError";
+    this.existingRunId = runId;
   }
 }
 

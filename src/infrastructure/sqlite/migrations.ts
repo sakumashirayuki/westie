@@ -8,7 +8,7 @@ import { immediateTransaction } from "./transaction.js";
  * 存量库从当前版本逐级升级到 `LATEST_SCHEMA_VERSION`。结构变更与版本号
  * 在同一事务中提交。
  */
-export const LATEST_SCHEMA_VERSION = 8;
+export const LATEST_SCHEMA_VERSION = 9;
 
 export class SchemaVersionError extends Error {
   constructor(message: string) {
@@ -272,6 +272,19 @@ const MIGRATIONS: readonly Migration[] = [
           CHECK (width * height <= 16777216),
           UNIQUE (turn_id, position)
         ) STRICT;
+      `);
+    },
+  },
+  /** 8 → 9：为首次发送保存可空幂等键，存量轮次保持 NULL。 */
+  {
+    version: 9,
+    apply(database) {
+      database.exec(`
+        ALTER TABLE turns ADD COLUMN idempotency_key TEXT NULL
+          CHECK (idempotency_key IS NULL OR length(idempotency_key) BETWEEN 1 AND 128);
+        CREATE UNIQUE INDEX turns_idempotency_key_idx
+          ON turns(conversation_id, idempotency_key)
+          WHERE idempotency_key IS NOT NULL;
       `);
     },
   },

@@ -518,12 +518,14 @@ export class SQLiteConversationStore implements ConversationStore {
     input: string,
     runId: string,
     attempt = 1,
+    idempotencyKey?: string,
   ): BegunConversationRun {
     if (!Number.isInteger(attempt) || attempt < 1) {
       throw new Error("attempt must be a positive integer.");
     }
     return immediateTransaction(this.database, () => {
       const conversation = this.getConversationRow(conversationId);
+      if (attempt === 1) this.#assertFreshIdempotencyKey(conversationId, idempotencyKey);
       if (conversation.archived) {
         throw new ConversationArchivedError(conversationId);
       }
@@ -535,7 +537,7 @@ export class SQLiteConversationStore implements ConversationStore {
       // 开场 user 消息要等 runs 行落库后再插入：transcript_messages.run_id
       // 有指向 runs(id) 的外键。attempt >= 2 的重试沿用原有开场消息。
       const opened = attempt === 1
-        ? openNewTurn(this.database, conversationId, input, now)
+        ? openNewTurn(this.database, conversationId, input, now, idempotencyKey)
         : {
             turnId: reopenTurnForRetry(
               this.database,
@@ -636,6 +638,7 @@ export class SQLiteConversationStore implements ConversationStore {
     input: string,
     runId: string,
     attachments: readonly ValidatedAttachment[],
+    idempotencyKey?: string,
   ): BegunConversationRun {
     if (
       !attachments.every((attachment) => attachment.data.byteLength > 0)
@@ -662,6 +665,7 @@ export class SQLiteConversationStore implements ConversationStore {
       }
 
       const conversation = this.getConversationRow(conversationId);
+      this.#assertFreshIdempotencyKey(conversationId, idempotencyKey);
       if (conversation.archived) {
         throw new ConversationArchivedError(conversationId);
       }
@@ -670,7 +674,7 @@ export class SQLiteConversationStore implements ConversationStore {
       }
 
       const now = new Date().toISOString();
-      const opened = openNewTurn(this.database, conversationId, input, now);
+      const opened = openNewTurn(this.database, conversationId, input, now, idempotencyKey);
 
       this.database.prepare(`
         INSERT INTO runs (
@@ -886,6 +890,26 @@ export class SQLiteConversationStore implements ConversationStore {
         AND turns.conversation_id = $conversationId
     `).get({ "$runId": runId, "$conversationId": conversationId });
     return row !== undefined;
+  }
+
+  findIdempotentRun(conversationId: string, idempotencyKey: string): string | undefined {
+    const row = this.database.prepare(`
+      SELECT runs.id
+      FROM runs
+      INNER JOIN turns ON turns.id = runs.turn_id
+      WHERE turns.conversation_id = $conversationId
+        AND turns.idempotency_key = $idempotencyKey
+        AND runs.attempt = 1
+    `).get({ "$conversationId": conversationId, "$idempotencyKey": idempotencyKey });
+    return row === undefined ? undefined : expectString(row.id, "id");
+  }
+
+  #assertFreshIdempotencyKey(conversationId: string, idempotencyKey: string | undefined): void {
+    if (idempotencyKey === undefined) return;
+    const existingRunId = this.findIdempotentRun(conversationId, idempotencyKey);
+    if (existingRunId !== undefined) {
+      throw new RunAlreadyAcceptedError(conversationId, existingRunId);
+    }
   }
 
   recordRunSystemPrompt(

@@ -70,9 +70,15 @@ export function initializeSqliteSchema(database: DatabaseSync): void {
           ),
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        idempotency_key TEXT NULL
+          CHECK (idempotency_key IS NULL OR length(idempotency_key) BETWEEN 1 AND 128),
         UNIQUE (conversation_id, position),
         UNIQUE (conversation_id, opening_seq)
       ) STRICT;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS turns_idempotency_key_idx
+        ON turns(conversation_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,

@@ -14,6 +14,7 @@ import {
   openSqliteDatabase,
   readSchemaVersion,
   SchemaVersionError,
+  SQLiteConversationStore,
 } from "../src/infrastructure/sqlite/index.js";
 
 test("initializes a new database with the latest schema", async () => {
@@ -63,6 +64,8 @@ test("upgrades a version 2 database with a project lookup index and preserves co
     database.exec(`
       DROP INDEX conversations_project_key_updated_at_id_idx;
       ALTER TABLE conversations DROP COLUMN archived;
+      DROP INDEX turns_idempotency_key_idx;
+      ALTER TABLE turns DROP COLUMN idempotency_key;
       PRAGMA user_version = 2;
       INSERT INTO conversations (id, workspace_root, execution_mode, created_at, updated_at, project_key, project_root)
       VALUES ('kept', '/project', 'workspace_sandbox', 'created', 'updated', 'git:project', '/project');
@@ -99,6 +102,8 @@ test("upgrades a version 3 database with a nullable remote base column", async (
         conversation_id TEXT NULL
           REFERENCES conversations(id) ON DELETE SET NULL
       ) STRICT;
+      DROP INDEX turns_idempotency_key_idx;
+      ALTER TABLE turns DROP COLUMN idempotency_key;
       PRAGMA user_version = 3;
       INSERT INTO worktree_operations (
         id, project_key, project_root, target_path, branch,
@@ -470,6 +475,8 @@ test("migrates a version 4 database to version 6 with archived column and the tw
       DROP TABLE lark_inbound_messages;
       DROP TABLE lark_chat_bindings;
       ALTER TABLE conversations DROP COLUMN archived;
+      DROP INDEX turns_idempotency_key_idx;
+      ALTER TABLE turns DROP COLUMN idempotency_key;
       PRAGMA user_version = 4;
       INSERT INTO conversations (id, workspace_root, execution_mode, created_at, updated_at)
       VALUES ('kept', '/project', 'workspace_sandbox', 'created', 'updated');
@@ -525,6 +532,8 @@ test("repairs a legacy version 5 lark database by adding the archived column", a
       VALUES ('legacy', '/project', 'workspace_sandbox', 'created', 'updated');
       INSERT INTO lark_chat_bindings (chat_id, open_id, conversation_id, created_at)
       VALUES ('oc-legacy', 'ou-1', 'legacy', 'now');
+      DROP INDEX turns_idempotency_key_idx;
+      ALTER TABLE turns DROP COLUMN idempotency_key;
       PRAGMA user_version = 5;
     `);
     assert.equal(readSchemaVersion(database), 5);
@@ -556,6 +565,8 @@ test("migrates a version 7 database to version 8 with turn attachments", async (
     // 构造版本 7 存量库：删除新增表并把版本降回 7。
     database.exec(`
       DROP TABLE turn_attachments;
+      DROP INDEX turns_idempotency_key_idx;
+      ALTER TABLE turns DROP COLUMN idempotency_key;
       PRAGMA user_version = 7;
       INSERT INTO conversations (id, workspace_root, execution_mode, created_at, updated_at)
       VALUES ('kept', '/project', 'workspace_sandbox', 'created', 'updated');
@@ -574,5 +585,36 @@ test("migrates a version 7 database to version 8 with turn attachments", async (
       database.prepare("SELECT id FROM conversations WHERE id = 'kept'").get()?.id,
       "kept",
     );
+  });
+});
+
+test("migrates a populated v8 database and leaves existing turns unkeyed", async () => {
+  await withTemporaryDatabase((database) => {
+    initializeSqliteSchema(database);
+    const store = new SQLiteConversationStore(database);
+    const { id } = store.createConversation("/workspace", "workspace_sandbox");
+    const started = store.beginRunWithAttachments(id, "existing", "existing-run", [{
+      id: "existing-image",
+      name: "pixel.png",
+      mediaType: "image/png",
+      width: 1,
+      height: 1,
+      data: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC", "base64"),
+    }]);
+    const before = store.getConversation(id);
+    database.exec(`
+      DROP INDEX turns_idempotency_key_idx;
+      ALTER TABLE turns DROP COLUMN idempotency_key;
+      PRAGMA user_version = 8;
+    `);
+
+    assert.equal(migrateSqliteSchema(database), 8);
+    assert.equal(readSchemaVersion(database), 9);
+    assert.equal(database.prepare("SELECT idempotency_key FROM turns WHERE id = ?")
+      .get(started.turnId)?.idempotency_key, null);
+    assert.deepEqual(store.getConversation(id), before);
+    assert.ok(database.prepare(
+      "SELECT 1 FROM pragma_index_list('turns') WHERE name = 'turns_idempotency_key_idx' AND [unique] = 1 AND partial = 1",
+    ).get());
   });
 });

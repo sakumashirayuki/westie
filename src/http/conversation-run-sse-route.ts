@@ -19,6 +19,7 @@ import {
   writeConversationNotFound,
   writeFullAccessRequiresLoopback,
   writeHttpError,
+  writeJson,
   writeUntrustedFullAccessOrigin,
 } from "./http-response.js";
 import { evaluateFullAccessRequest } from "./origin-policy.js";
@@ -40,15 +41,31 @@ const attachmentRequestSchema = z.strictObject({
 const runRequestSchema = z.strictObject({
   input: z.string().trim(),
   runId: z.uuidv4().optional(),
+  idempotencyKey: z.string().min(1).max(128)
+    .refine((value) => value.trim() !== "", "idempotencyKey must not be blank")
+    .optional(),
   attachments: z.array(attachmentRequestSchema).min(1).max(4).optional(),
   maxSteps: z.number().int().positive().max(512).optional(),
-}).refine(({ input, runId, attachments }) =>
-  attachments === undefined
-    ? input.length > 0 && runId === undefined
-    : runId !== undefined,
-);
+}).refine(({ input, runId, idempotencyKey, attachments }) => {
+  if (runId !== undefined && idempotencyKey !== undefined) return false;
+  if (attachments === undefined) return input.length > 0 && runId === undefined;
+  return runId !== undefined || idempotencyKey !== undefined;
+});
 
 type ParsedRunRequest = z.infer<typeof runRequestSchema>;
+
+function writeRunAlreadyAccepted(response: ServerResponse, runId?: string): void {
+  const error = {
+    code: "RUN_ALREADY_ACCEPTED",
+    message: "This run has already been accepted.",
+  };
+  if (runId !== undefined) {
+    response.setHeader("X-Run-Id", runId);
+    writeJson(response, 409, { error, runId });
+    return;
+  }
+  writeHttpError(response, { status: 409, ...error });
+}
 
 export interface ConversationRunSseRouteOptions {
   readonly conversationService: ConversationService;
@@ -124,6 +141,17 @@ export class ConversationRunSseRoute {
       return;
     }
 
+    if (body.idempotencyKey !== undefined) {
+      const existing = this.options.conversationStore?.findIdempotentRun(
+        conversationId,
+        body.idempotencyKey,
+      );
+      if (existing !== undefined) {
+        writeRunAlreadyAccepted(response, existing);
+        return;
+      }
+    }
+
     if (body.attachments !== undefined) {
       if (this.options.supportsImageInput !== true) {
         writeHttpError(response, {
@@ -135,16 +163,12 @@ export class ConversationRunSseRoute {
       }
     }
 
-    const runId = body.runId ?? crypto.randomUUID();
+    const runId = body.runId;
     if (
       this.options.conversationStore !== undefined &&
-      this.options.conversationStore.isRunAccepted(conversationId, runId)
+      runId !== undefined && this.options.conversationStore.isRunAccepted(conversationId, runId)
     ) {
-      writeHttpError(response, {
-        status: 409,
-        code: "RUN_ALREADY_ACCEPTED",
-        message: "This run has already been accepted.",
-      });
+      writeRunAlreadyAccepted(response);
       return;
     }
 
@@ -159,9 +183,10 @@ export class ConversationRunSseRoute {
         ...(body.attachments === undefined
           ? {}
           : {
-              runId,
+              ...(runId === undefined ? {} : { runId }),
               attachments: await validateAttachments(body.attachments),
             }),
+        ...(body.idempotencyKey === undefined ? {} : { idempotencyKey: body.idempotencyKey }),
       }));
     } catch (error) {
       if (error instanceof ConversationNotFoundError) {
@@ -169,11 +194,10 @@ export class ConversationRunSseRoute {
         return;
       }
       if (error instanceof RunAlreadyAcceptedError) {
-        writeHttpError(response, {
-          status: 409,
-          code: "RUN_ALREADY_ACCEPTED",
-          message: "This run has already been accepted.",
-        });
+        writeRunAlreadyAccepted(
+          response,
+          body.idempotencyKey === undefined ? undefined : error.existingRunId,
+        );
         return;
       }
       if (error instanceof AttachmentValidationError) {

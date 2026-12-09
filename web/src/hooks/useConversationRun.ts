@@ -63,7 +63,7 @@ export function useConversationRun(onRunSettled: () => void) {
   const attachmentReadEpoch = useRef(0);
   const retrySubmission = useRef<{
     turnId: string;
-    runId?: string;
+    idempotencyKey: string;
     input: string;
     attachments: AttachmentDraft[];
   } | undefined>(undefined);
@@ -183,10 +183,7 @@ export function useConversationRun(onRunSettled: () => void) {
         return name === attachment?.name && mediaType === attachment.mediaType && data === attachment.data;
       });
     const turnId = sameRetry ? retry.turnId : crypto.randomUUID();
-    let runId: string | undefined;
-    if (draft.length > 0) {
-      runId = (sameRetry ? retry.runId : undefined) ?? crypto.randomUUID();
-    }
+    const idempotencyKey = sameRetry ? retry.idempotencyKey : crypto.randomUUID();
     retrySubmission.current = undefined;
     const controller = new AbortController();
     setStopping(false);
@@ -194,7 +191,6 @@ export function useConversationRun(onRunSettled: () => void) {
       controller,
       turnId,
       conversationId,
-      runId,
       accepted: false,
       lastSeq: 0,
       terminated: false,
@@ -220,7 +216,7 @@ export function useConversationRun(onRunSettled: () => void) {
     void executeRun(
       conversationId,
       trimmed,
-      runId,
+      idempotencyKey,
       draft,
       turnId,
       controller,
@@ -230,20 +226,21 @@ export function useConversationRun(onRunSettled: () => void) {
   async function executeRun(
     conversationId: string,
     input: string,
-    runId: string | undefined,
+    idempotencyKey: string,
     draft: readonly AttachmentDraft[],
     turnId: string,
     controller: AbortController,
+    attempt = 0,
   ): Promise<void> {
     try {
       await streamConversationRun(
         conversationId,
         {
           input,
+          idempotencyKey,
           ...(draft.length === 0
             ? {}
             : {
-                runId,
                 attachments: draft.map(({ data, mediaType, name }) => ({
                   data,
                   mediaType,
@@ -283,10 +280,14 @@ export function useConversationRun(onRunSettled: () => void) {
       const active = activeRef.current;
       if (active === null || active.controller !== controller) return;
       const unknownSubmission = !(error instanceof HttpRunError) || error.status >= 500;
-      const alreadyAccepted = error instanceof HttpRunError && error.code === "RUN_ALREADY_ACCEPTED";
-      if (alreadyAccepted) active.accepted = true;
-      if (active.runId !== undefined && (alreadyAccepted || (!active.accepted && unknownSubmission))) {
-        if (await reconcileAcceptedRun(active, active.runId) || activeRef.current !== active) return;
+      if (error instanceof HttpRunError && error.code === "RUN_ALREADY_ACCEPTED" && error.runId !== undefined) {
+        active.runId = error.runId;
+        active.accepted = true;
+        if (await reconcileAcceptedRun(active, error.runId) || activeRef.current !== active) return;
+      }
+      if (!active.accepted && unknownSubmission && attempt === 0) {
+        await executeRun(conversationId, input, idempotencyKey, draft, turnId, controller, 1);
+        return;
       }
       if (active.accepted && active.runId !== undefined) {
         const acceptedRunId = active.runId;
@@ -294,7 +295,7 @@ export function useConversationRun(onRunSettled: () => void) {
           subscribeActiveRun(active, acceptedRunId, snapshot));
         return;
       }
-      restoreSubmittedDraft(active, unknownSubmission);
+      restoreSubmittedDraft(active, idempotencyKey);
       failTurn(turnId, error instanceof HttpRunError
         ? { kind: "http", code: error.code, message: error.message }
         : {
@@ -477,12 +478,12 @@ export function useConversationRun(onRunSettled: () => void) {
     onRunSettled();
   }
 
-  function restoreSubmittedDraft(active: ActiveRun, preserveRunId: boolean): void {
+  function restoreSubmittedDraft(active: ActiveRun, idempotencyKey: string): void {
     if (active.submittedInput !== "") restoreInput(active.submittedInput);
     setAttachments((current) => [...active.submittedAttachments, ...current]);
     retrySubmission.current = {
       turnId: active.turnId,
-      runId: preserveRunId ? active.runId : undefined,
+      idempotencyKey,
       input: active.submittedInput,
       attachments: active.submittedAttachments,
     };

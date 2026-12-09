@@ -22,12 +22,12 @@
 
 用户选择一张 PNG 并输入「图中短码是什么？」。浏览器用当前会话的启动接口提交同一条图文消息。服务端验证图片并保存原图，SSE 返回这次 Run 的 ID，模型收到文字与图片。重新打开会话时，详情 JSON 返回图片元数据，界面按需请求图片原文。
 
-以下是仅发图的最小请求。示例图片是有效的 1×1 PNG。响应头中的 `X-Run-Id` 等于请求中的 `runId`。
+以下是仅发图的最小请求。示例图片是有效的 1×1 PNG。Web 为这次发送生成 `idempotencyKey`，服务端受理后生成独立的 Run ID，并在 `X-Run-Id` 返回。纯文本发送使用相同流程，只省略 `attachments`。
 
 ```json
 {
   "input": "",
-  "runId": "cd6ac31f-ec46-4d6e-90e6-cbf7349ce41a",
+  "idempotencyKey": "cd6ac31f-ec46-4d6e-90e6-cbf7349ce41a",
   "attachments": [{
     "name": "pixel.png",
     "mediaType": "image/png",
@@ -36,10 +36,23 @@
 }
 ```
 
+如果首次受理生成了 Run ID `7fff43f2-895a-47a0-99d8-d73a558a828f`，客户端用同一幂等键重试时收到 HTTP 409，响应头 `X-Run-Id` 和响应体顶层 `runId` 均返回该值。
+
+```json
+{
+  "error": {
+    "code": "RUN_ALREADY_ACCEPTED",
+    "message": "This run has already been accepted."
+  },
+  "runId": "7fff43f2-895a-47a0-99d8-d73a558a828f"
+}
+```
+
 ### 选型
 
 - 会话请求、历史和存储统一使用附件结构，以 `mediaType`（文件的 MIME 类型）区分内容。首版允许 JPEG 和 PNG。未来支持其他文件类型时，沿用同一字段和读取路径，按需增加该类型的校验、展示和处理规则。
 - 复用启动接口，发送时一次提交有界的 JSON 和 Base64，省去预上传、临时附件状态和超时清理。在现有 SQLite 事务中保存二进制，消息与附件同进同退，删除沿用外键级联。Codex 将文字和图片作为同一轮的结构化输入，并在模型请求边界使用图片项。Westie 采用相同的消息边界，原图字节由本地会话库持有。 [Codex 输入协议](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/user_input.rs) · [Codex 请求映射](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/models.rs)
+- 幂等键由客户端生成，重试时沿用原值。服务端按会话保存已受理的键，通过 Run ID 接续现有 SSE。键随轮次保存，首次受理以 SQLite 事务提交为准。 [Stripe 幂等请求设计](https://docs.stripe.com/api/idempotent_requests)
 - 首版接入 OpenAI GPT-5.2 和 DeepSeek Flash。两者复用附件上传、SQLite 存储和上下文投影，分别沿用仓库已有的 Responses 和 Chat Completions adapter。按 Provider 和模型的组合启用图片输入。
 
 | Provider 与模型配置 | 现有模型端点 | 图片内容项 |
@@ -80,7 +93,7 @@ Web / Electron 渲染页面 ── 图文 POST、图片 GET ───── Node
 
 | 接口 | 客户端请求 | 服务端响应 |
 | --- | --- | --- |
-| `POST /runs:stream` | 图文 JSON 新增 `attachments` 和 `runId`，允许纯图消息的 `input` 为空串。纯文本 JSON 沿用现有格式。 | 成功仍返回 `200` 和 SSE，响应头 `X-Run-Id` 对于图文请求取提交的 `runId`。JSON 错误响应新增附件校验失败、模型不支持图片及同一 Run 已接受等分支。 |
+| `POST /runs:stream` | 纯文本和图文发送均支持 `idempotencyKey`。有图时允许 `input` 为空串。 | 首次受理返回 `200` 和 SSE，`X-Run-Id` 由服务端生成。重试命中已受理的键时返回 `409 RUN_ALREADY_ACCEPTED`，响应头和 JSON 返回原 Run ID。 |
 | `GET` 会话详情（前缀本身） | 沿用原请求，只传路径中的会话 ID，无请求体。 | `200` JSON 顶层新增 `supportsImageInput`。有附件的轮次新增 `turns[].attachments`，按选择顺序返回 `{id, name, mediaType, width, height}`。 |
 | `GET /attachments/:attachmentId` | 新接口，在路径中传会话 ID 和附件 ID，无请求体。 | `200` 响应体是附件原始字节。以校验后的 MIME 设置 `Content-Type`，同时设置 `Content-Length`、`Cache-Control: no-store` 和 `X-Content-Type-Options: nosniff`。会话或归属不符返回 404。 |
 | `GET /runs/:runId/events` | 沿用现有 Run ID 和续传参数，无请求体。 | 沿用实时 SSE、回放及 snapshot 续传。 |
@@ -94,7 +107,8 @@ Web / Electron 渲染页面 ── 图文 POST、图片 GET ───── Node
 | `attachments[].name` | 浏览器提交的文件名，只用于展示 | 每项必填。以普通文字渲染。 |
 | `attachments[].mediaType` | 客户端声明的 MIME 类型，服务端用实际文件内容校验 | 每项必填。首版接受 `image/jpeg` 和 `image/png`。 |
 | `attachments[].data` | 原始文件的标准 Base64 字符串 | 每项必填。 |
-| `runId` | Web 为本次图文提交生成的 UUID v4。同一次提交的重试沿用该值。 | 有图时必填。纯文本请求沿用服务端生成 ID。 |
+| `idempotencyKey` | 客户端为一次发送生成的非空字符串。同一份提交重试时沿用原值。Web 为新发送生成 UUID v4。 | 公共接口可省略。纯文本和图文 Web 请求均填写。 |
+| `runId` | 旧图文客户端发送的 UUID v4。 | 仅兼容未提供 `idempotencyKey` 的旧图文请求。两字段互斥。 |
 | `maxSteps` | 现有调用方选填 | 沿用现有默认和校验。 |
 
 ### 请求校验与模型能力
@@ -106,19 +120,20 @@ Web / Electron 渲染页面 ── 图文 POST、图片 GET ───── Node
 | 单张解码尺寸 | 像素 | 16,777,216 总像素，单边 8,192 | 前端预览时检查，服务端拒绝并说明原因。 |
 | 图片文件名 | 字符 | 255 | 返回 422 并指出对应文件。 |
 | 启动请求的图文 JSON | MiB | 27 | 边读边计数，超过上限返回 413。4 张最大图片的 Base64 合计约 26.67 MiB。 |
-| 图文请求的非图片 JSON | KiB | 64 | 移除图片数组和客户端 Run ID 后按序列化大小计算，超过上限返回 413。 |
+| 启动请求的非图片 JSON | KiB | 64 | 按 `input` 和 `maxSteps` 的序列化大小计算，超过上限返回 413。 |
+| 幂等键 | 字符 | 128 | 空白键、超限键以及与旧 `runId` 同时出现均返回 422。 |
 | 纯文本及其他路由的 JSON | KiB | 64 | 沿用现有 413 处理。 |
 
-`runs:stream` 单独使用扩展读取上限，其他路由继续用现有默认值。启动路由在扩大读体和解码前执行现有会话和 Origin 访问检查。对纯文本 body 仍用原始请求体字节数执行旧限制。Base64 按字符集、填充和预估解码大小先做校验；解码结果经 PNG/JPEG 文件签名过滤，再逐张用 `sharp` 校验单边尺寸和总像素并实际解码，保留原始字节。声明类型不受支持、与实际类型不符或解码失败均返回 422，响应提供失败附件的数组下标及原因。桌面后端依赖沿用现有生产依赖打包流程，在打包验收中验证原生模块可加载。 [sharp 解码选项](https://sharp.pixelplumbing.com/api-constructor/) · [sharp 安装](https://sharp.pixelplumbing.com/install/) · [桌面运行时装配](../../scripts/prepare-desktop.mjs)
+`runs:stream` 单独使用扩展读取上限，其他路由继续用现有默认值。纯文本和图文启动请求均校验非图片 JSON 的大小。启动路由通过会话和 Origin 访问检查后查询已受理的键，再按需解码新图片。Base64 按字符集、填充和预估解码大小先做校验；解码结果经 PNG/JPEG 文件签名过滤，再逐张用 `sharp` 校验单边尺寸和总像素并实际解码，保留原始字节。声明类型不受支持、与实际类型不符或解码失败均返回 422。桌面后端依赖沿用现有生产依赖打包流程，在打包验收中验证原生模块可加载。 [sharp 解码选项](https://sharp.pixelplumbing.com/api-constructor/) · [sharp 安装](https://sharp.pixelplumbing.com/install/) · [桌面运行时装配](../../scripts/prepare-desktop.mjs)
 
 由运行时根据实际 Provider 和模型得出 `supportsImageInput`，重试包装层透传。会话详情和启动服务读取同一值，服务端无能力时返回 422 `IMAGE_INPUT_UNSUPPORTED`。附件读取路由沿用会话可信 Origin 和现有 Run 访问条件，归档会话可读取图片。浏览器用同源请求展示图片，开发代理沿用现有 API 转发。
 
 ### 提交与恢复
 
-1. Web 保存本次提交的原样快照及 `runId`，提交期间禁用重复发送。服务器在校验与解码完成后检查连接状态，随后在现有事务中创建轮次、Run、开场消息和全部附件。已接受的标志是事务提交，SSE 响应头在提交后返回。
-2. 以 `runs.id` 主键实现幂等。在 `beginRun` 事务中先查该 ID，已归属于当前会话时返回 409 `RUN_ALREADY_ACCEPTED`，新请求继续检查会话忙碌与归档状态。路由在解码前也可查询已接受的 ID，减少重复解码；事务内检查仍保留。其他会话占用同一 ID 时拒绝请求且不返回其详情。同一 ID 代表同一次提交，前端用原样快照重试。
-3. 收到 `X-Run-Id` 或 `RUN_ALREADY_ACCEPTED` 后清空对应草稿。SSE 中断或重复提交恢复时，复用 `/events` 续传。返回 410 时读取会话详情，使用数据库中的轮次与终态渲染。服务端重启后的中断运行沿用现有启动恢复。
-4. 响应头前中断时，用客户端生成的 ID 查询 `/events`。若暂时查不到，保留原样快照并允许使用同一 ID 重试。404 只表示查询时尚无记录，旧请求与重试即使并发也只能提交一次。明确被拒绝的请求恢复可编辑的图文草稿。已接受后的模型失败、停止或客户端断线保留原图。
+1. Web 保存本次发送的文字、图片和 `idempotencyKey`。服务端通过会话权限检查后，在校验新图片前查询该会话里的键。查不到时继续校验请求并尝试启动。
+2. 在同一个 SQLite 写事务里再次检查键，然后写入轮次、首个 Run、开场消息和全部附件。该事务保存 `turns.idempotency_key`，同一会话和键的组合只能出现一次。事务提交是受理标志。服务端用该轮 `attempt = 1` 的 Run 作为这次发送的原 Run。
+3. 首次受理时客户端从 `X-Run-Id` 接收 Run ID。连接中断且客户端已有 Run ID 时沿用 `/events` 续传。客户端尚无 Run ID 时，用原键和原样快照重试一次。命中已受理的键时，从 `RUN_ALREADY_ACCEPTED` 响应读取 Run ID 后接入 `/events`。回放记录已过期时，从会话详情恢复原轮次。
+4. 重试也无法确认结果时，保留草稿。手动原样重试沿用原键，编辑后发送使用新键。服务端明确拒绝时，恢复图文草稿并显示服务端错误。服务端已受理后的模型失败和主动停止保留原消息与附件。旧请求省略幂等键时沿用之前的请求与受理规则。
 5. 发送中使用当前草稿缩略图作为本地展示。落库后通过会话详情替换为基于附件 ID 的展示，按 Run ID 合并轮次。刷新和切回会话读取持久化历史。切换会话清空未提交草稿，已发起的请求结果按原会话归属处理。创建的预览 object URL 在移除图片、替换或卸载时释放。
 
 ### 历史图片加载
@@ -134,7 +149,7 @@ JPEG 的宽高按应用 EXIF 方向后的显示尺寸记录，原始文件字节
 
 ### 数据库迁移
 
-当前 `turn_attachments` 表不存在，物理列为 0。目标表有 8 个物理列，分别是 `id`、`turn_id`、`position`、`filename`、`media_type`、`width`、`height`、`data`。现有 `turns` 有 8 列，保持 `id`、`conversation_id`、`position`、`user_message`、`opening_seq`、`status`、`created_at`、`updated_at`。现有 `transcript_messages` 有 5 列，保持 `conversation_id`、`seq`、`run_id`、`role`、`message_json`。去重使用现有 `runs.id` 主键。
+当前 `turn_attachments` 表不存在，物理列为 0。目标表有 8 个物理列，分别是 `id`、`turn_id`、`position`、`filename`、`media_type`、`width`、`height`、`data`。现有 `transcript_messages` 有 5 列，分别为 `conversation_id`、`seq`、`run_id`、`role`、`message_json`。
 
 ```sql
 CREATE TABLE turn_attachments (
@@ -174,6 +189,7 @@ erDiagram
   TURNS {
     TEXT id PK
     TEXT conversation_id FK
+    TEXT idempotency_key "新增"
   }
   TURN_ATTACHMENTS {
     TEXT id PK "新增"
@@ -187,7 +203,19 @@ erDiagram
   }
 ```
 
-图中父表只展示关系涉及的列。迁移从 7 升至 8，现有库通过 `migrations.ts` 在事务内执行上述 DDL 并更新 `PRAGMA user_version`。新库直接建为 8。存量轮次无附件行，文本与转录原样读取。v7 代码按已有高版本保护拒绝打开 v8 库。 [迁移驱动](../../src/infrastructure/sqlite/migrations.ts) · [建库定义](../../src/infrastructure/sqlite/schema.ts)
+图中父表只展示关系涉及的列。v7 到 v8 的迁移创建附件表，存量轮次无附件行。v8 到 v9 的迁移为 `turns` 添加幂等键。SQLite 迁移在事务内执行 DDL 并更新 `PRAGMA user_version`。新库直接建为 v9，现有 v8 轮次的幂等键为 `NULL`，v8 代码拒绝打开 v9 库。
+
+v8 的 `turns` 共 8 个物理列，分别为 `id`、`conversation_id`、`position`、`user_message`、`opening_seq`、`status`、`created_at`、`updated_at`。v9 的 `turns` 共 9 个物理列，分别为 `id`、`conversation_id`、`position`、`user_message`、`opening_seq`、`status`、`created_at`、`updated_at`、`idempotency_key`。新增列为可空 `TEXT`，保存普通文本。
+
+```sql
+ALTER TABLE turns ADD COLUMN idempotency_key TEXT NULL
+  CHECK (idempotency_key IS NULL OR length(idempotency_key) BETWEEN 1 AND 128);
+CREATE UNIQUE INDEX turns_idempotency_key_idx
+  ON turns(conversation_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+```
+
+`turns.id` 仍为主键，`turns.conversation_id` 仍引用 `conversations.id` 并级联删除。新增部分唯一索引约束会话内已记录的键。查到对应轮次后，使用现有的 `runs(turn_id, attempt)` 唯一约束定位首个 Run。 [迁移驱动](../../src/infrastructure/sqlite/migrations.ts) · [建库定义](../../src/infrastructure/sqlite/schema.ts)
 
 详情查询按会话批量读取各轮附件元数据，附件 GET 通过 `turn_attachments → turns` 检查归属。原图通过独立附件响应和模型请求传输。
 
@@ -265,22 +293,7 @@ Provider 根据 `content` 数组识别文字和图片属于同一条用户消息
 
 ### 关键接入片段
 
-以下两处是审阅片段，展示当前启动校验和转录映射的扩展位置。涉及的存储写入、恢复和投影步骤按上文接入。
-
-`src/http/conversation-run-sse-route.ts` 中扩展图文请求。
-
-```diff
- const runRequestSchema = z.strictObject({
--  input: z.string().trim().min(1),
-+  input: z.string().trim(),
-+  runId: z.uuidv4().optional(),
-+  attachments: z.array(attachmentRequestSchema).min(1).max(4).optional(),
-   maxSteps: z.number().int().positive().max(512).optional(),
--});
-+}).refine(({ input, runId, attachments }) =>
-+  attachments === undefined ? input.length > 0 && runId === undefined : runId !== undefined
-+);
-```
+[启动接口](../../src/http/conversation-run-sse-route.ts)校验幂等键与旧 `runId` 互斥，并在返回 `RUN_ALREADY_ACCEPTED` 时给出已受理的 Run ID。
 
 `src/infrastructure/sqlite/sqlite-conversation-store.ts` 中在开场序列化处保留有序引用，`attachmentIds` 来自同一事务插入的附件行。
 
@@ -294,13 +307,13 @@ Provider 根据 `content` 数组识别文字和图片属于同一条用户消息
 
 ## 保持不变
 
-纯文本 Web、CLI、飞书、steering 和子 Agent 继续走原有文字入口。SSE 事件类型、停止运行和回放协议沿用现有行为。归档保留历史，删除沿用会话级联。工具执行与项目工作区权限不变。
+纯文本 Web 使用原启动入口并携带幂等键。CLI、飞书、steering 和子 Agent 继续走原有入口。SSE 事件类型、停止运行和回放协议沿用现有行为。归档保留历史，删除沿用会话级联。工具执行与项目工作区权限不变。
 
 ## 验收
 
 | 层级 | 待执行检查 |
 | --- | --- |
-| 迁移与事务 | 用含已有会话的 v7 副本做迁移、对照 v8 新库。核对旧会话与用量，验证 v7 代码拒绝打开 v8。模拟附件写入失败，确认轮次、Run、转录及附件全部回滚。删除会话后附件 GET 返回 404。 |
-| 请求与恢复 | 覆盖纯图、图文、旧文本 JSON、64 KiB 旧限制、27 MiB 图文限制、不支持的附件 MIME、声明与文件内容不符、损坏图片、像素和张数超限、能力关闭、跨会话读取和归档读取。模拟提交前丢包、提交后 SSE 响应头丢失、并发重试和服务器重启。每个 Run ID 对应最多一个轮次，确认前草稿可恢复。 |
+| 迁移与事务 | 用含已有会话的 v7 和 v8 副本做迁移、对照 v9 新库。核对旧会话、附件和用量，验证 v8 代码拒绝打开 v9。模拟附件写入失败，确认轮次、Run、转录及附件全部回滚。删除会话后附件 GET 返回 404。 |
+| 请求与恢复 | 覆盖纯图、图文、旧文本 JSON、64 KiB 旧限制、27 MiB 图文限制、不支持的附件 MIME、声明与文件内容不符、损坏图片、像素和张数超限、能力关闭、跨会话读取和归档读取。模拟提交前丢包、提交后 SSE 响应头丢失、并发重试和服务器重启。同一会话里的同一幂等键最多创建一个 Run，跨会话使用相同的键各自受理。确认前草稿可恢复。 |
 | 模型与上下文 | 分别用 Stub 捕获 OpenAI Responses 和 DeepSeek Chat Completions 请求，校验内容项、顺序、图片原字节和纯文本映射。分别实时调用 GPT-5.2 和 `deepseek-flash` 识别测试图随机短码并做纯文本追问。覆盖历史压缩、按体积和张数裁剪、DeepSeek 请求体超限、切换到 `deepseek-v4-pro` 后继续文本会话和实际 usage。 |
 | Web 和桌面 | 在两端验证多选、移除、仅发图、运行中插话、提交失败、刷新与归档查看。打开包含多屏图片的活动或归档会话，检查远处图片滚动接近后才发出请求。对横图、竖图和带 EXIF 旋转的 JPEG，检查宽高元数据与显示方向一致，缩略图完整显示，加载前后的占位尺寸一致。打包 macOS 桌面版，验证自带后端可解码 JPEG 和 PNG。 |

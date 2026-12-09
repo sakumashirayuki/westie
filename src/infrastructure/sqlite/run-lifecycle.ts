@@ -19,6 +19,7 @@ export function openNewTurn(
   conversationId: string,
   input: string,
   now: string,
+  idempotencyKey?: string,
 ): OpenedTurn {
   const positionRow = database.prepare(`
     SELECT COALESCE(MAX(position), -1) + 1 AS next_position
@@ -43,7 +44,8 @@ export function openNewTurn(
       opening_seq,
       status,
       created_at,
-      updated_at
+      updated_at,
+      idempotency_key
     ) VALUES (
       $id,
       $conversationId,
@@ -52,7 +54,8 @@ export function openNewTurn(
       $openingSeq,
       'running',
       $now,
-      $now
+      $now,
+      $idempotencyKey
     )
   `).run({
     "$id": turnId,
@@ -61,6 +64,7 @@ export function openNewTurn(
     "$input": input,
     "$openingSeq": openingSeq,
     "$now": now,
+    "$idempotencyKey": idempotencyKey ?? null,
   });
   return { turnId, openingSeq };
 }

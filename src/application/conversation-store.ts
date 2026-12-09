@@ -172,6 +172,7 @@ export interface ConversationStore {
     input: string,
     runId: string,
     attempt?: number,
+    idempotencyKey?: string,
   ): BegunConversationRun;
   /**
    * 在同一个事务里创建轮次、Run、开场用户消息与全部附件。附件按传入顺序
@@ -183,6 +184,7 @@ export interface ConversationStore {
     input: string,
     runId: string,
     attachments: readonly ValidatedAttachment[],
+    idempotencyKey?: string,
   ): BegunConversationRun;
   /** 会话详情读取各轮附件元数据；没有附件的轮次不携带该字段。 */
   listTurnAttachments(
@@ -202,6 +204,7 @@ export interface ConversationStore {
   ): number | undefined;
   /** 以 `runs.id` 主键判断该 Run 是否已归属给定会话。 */
   isRunAccepted(conversationId: string, runId: string): boolean;
+  findIdempotentRun(conversationId: string, idempotencyKey: string): string | undefined;
   recordRunSystemPrompt(
     conversationId: string,
     turnId: string,
