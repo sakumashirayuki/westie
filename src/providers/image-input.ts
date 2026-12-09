@@ -16,14 +16,24 @@ const DEEPSEEK_IMAGE_MODELS = new Set([
  * 关闭图片入口。
  */
 export function supportsImageInput(provider: LlmProvider): boolean {
+  return resolveImageInputPolicy(provider) !== undefined;
+}
+
+interface ImageInputPolicy {
+  readonly tokensPerImage: number;
+  readonly maxImages?: number;
+  readonly maxRequestBytes?: number;
+}
+
+export function resolveImageInputPolicy(provider: LlmProvider): ImageInputPolicy | undefined {
   const model = provider.model.trim().toLowerCase();
-  if (isOpenAIProvider(provider)) {
-    return OPENAI_IMAGE_MODELS.has(model);
+  if (isOpenAIProvider(provider) && OPENAI_IMAGE_MODELS.has(model)) {
+    return { tokensPerImage: 7_373 };
   }
-  if (isDeepSeekProvider(provider)) {
-    return DEEPSEEK_IMAGE_MODELS.has(model);
+  if (isDeepSeekProvider(provider) && DEEPSEEK_IMAGE_MODELS.has(model)) {
+    return { tokensPerImage: 1_024, maxImages: 14, maxRequestBytes: 48 * 1024 * 1024 };
   }
-  return false;
+  return undefined;
 }
 
 /** Provider 类型来自运行时装配；通过 `model` 前缀无法区分时退回构造标记。 */

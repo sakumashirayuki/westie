@@ -1,7 +1,7 @@
 import type { TranscriptMessage } from "../transcript.js";
 import type { ProviderAttachment } from "../provider-protocol.js";
 
-/** 图片找不到或媒体类型不被支持时显式抛出的内部错误。 */
+/** 模型请求引用的图片找不到时抛出的内部错误。 */
 export class AttachmentImageUnavailableError extends Error {
   constructor(message: string) {
     super(message);
@@ -19,9 +19,8 @@ export function collectProviderAttachments(
 ): Map<string, ProviderAttachment> {
   const collected = new Map<string, ProviderAttachment>();
   for (const message of transcript) {
-    if (message.role !== "user") continue;
-    const ids = "attachmentIds" in message ? message.attachmentIds : [];
-    for (const id of ids) {
+    if (message.role !== "user" || !("attachmentIds" in message)) continue;
+    for (const id of message.attachmentIds) {
       if (collected.has(id)) continue;
       const attachment = load(id);
       if (attachment === undefined) {
@@ -33,4 +32,51 @@ export function collectProviderAttachments(
     }
   }
   return collected;
+}
+
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+export function projectImageContext(
+  transcript: readonly TranscriptMessage[],
+  loadSize: (id: string) => number | undefined,
+  policy: { readonly tokensPerImage: number; readonly maxImages?: number } | undefined,
+): { readonly transcript: readonly TranscriptMessage[]; readonly imageTokens: number } {
+  const retained = new Set<TranscriptMessage>();
+  let bytes = 0;
+  let count = 0;
+  if (policy !== undefined) {
+    for (let index = transcript.length - 1; index >= 0; index -= 1) {
+      const message = transcript[index];
+      if (message?.role !== "user" || !("attachmentIds" in message)) continue;
+      const ids = message.attachmentIds;
+      if (policy.maxImages !== undefined && count + ids.length > policy.maxImages) break;
+      let groupBytes = 0;
+      for (const id of ids) {
+        const size = loadSize(id);
+        if (size === undefined) {
+          throw new AttachmentImageUnavailableError(`Attachment ${id} is unavailable.`);
+        }
+        groupBytes += size;
+      }
+      if (bytes + groupBytes > MAX_IMAGE_BYTES) break;
+      retained.add(message);
+      bytes += groupBytes;
+      count += ids.length;
+    }
+  }
+  return {
+    transcript: transcript.map((message) =>
+      retained.has(message) ? message : omitAttachmentImages(message)),
+    imageTokens: count * (policy?.tokensPerImage ?? 0),
+  };
+}
+
+export function omitAttachmentImages(message: TranscriptMessage): TranscriptMessage {
+  if (message.role !== "user" || !("attachmentIds" in message)) return message;
+  const { attachmentIds, ...textMessage } = message;
+  const placeholder = `[图片附件已省略：${attachmentIds.length} 张]`;
+  return {
+    ...textMessage,
+    content: message.content === "" ? placeholder : `${message.content}\n${placeholder}`,
+  };
 }

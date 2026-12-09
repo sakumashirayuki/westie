@@ -186,6 +186,8 @@ export async function startAgentServer(
       loadStopHookConfig,
       loadAttachment: (attachmentId) =>
         conversationStore.loadAttachment(attachmentId),
+      loadAttachmentSize: (attachmentId) =>
+        conversationStore.loadAttachmentSize(attachmentId),
       async discoverWorkspaceSkills(canonicalWorkspaceRoot) {
         const registry = await discoverWorkspaceSkills(canonicalWorkspaceRoot, {
           homeDir: homedir(),

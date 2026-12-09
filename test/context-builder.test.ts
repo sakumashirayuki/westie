@@ -72,6 +72,68 @@ function inputLimit(
 
 const TEST_SYSTEM_PROMPT = "Test system prompt.";
 
+test("replaces image history with text for a model without image input", async () => {
+  const provider = createProvider({ contextWindowTokens: 32_768, maxOutputTokens: 4_096 });
+  const builder = new ContextBuilder({
+    provider,
+    loadAttachmentSize: () => assert.fail("must not load image metadata"),
+    loadAttachment: () => assert.fail("must not load image bytes"),
+  });
+  const image: TranscriptMessage = { role: "user", content: "", attachmentIds: ["image"] };
+  const currentTranscript = [image, message("ok", "assistant"), message("follow-up")];
+  const result = await builder.buildContext({ systemPrompt: "", currentTranscript, tools: [] });
+  assert.deepEqual(result.transcript[0], message("[图片附件已省略：1 张]"));
+  assert.equal(result.attachments, undefined);
+  assert.deepEqual(image.attachmentIds, ["image"]);
+});
+
+test("loads only the newest complete image groups that fit the raw size limit", async () => {
+  const provider = {
+    ...createProvider({ contextWindowTokens: 32_768, maxOutputTokens: 4_096 }),
+    model: "deepseek-flash",
+    imageInputKind: "chat_completions",
+  };
+  const loaded: string[] = [];
+  const builder = new ContextBuilder({
+    provider,
+    loadAttachmentSize: () => 5 * 1024 * 1024,
+    loadAttachment(id) {
+      loaded.push(id);
+      return { mediaType: "image/png", data: Buffer.from(id) };
+    },
+  });
+  const currentTranscript: TranscriptMessage[] = [
+    { role: "user", content: "oldest", attachmentIds: ["oldest"] },
+    message("ok", "assistant"),
+    { role: "user", content: "older", attachmentIds: ["a", "b", "c"] },
+    message("ok", "assistant"),
+    { role: "user", content: "latest", attachmentIds: ["d", "e"] },
+  ];
+  const result = await builder.buildContext({ systemPrompt: "", currentTranscript, tools: [] });
+  assert.deepEqual(loaded, ["d", "e"]);
+  assert.deepEqual([...result.attachments!.keys()], loaded);
+  assert.deepEqual(result.transcript[0], message("oldest\n[图片附件已省略：1 张]"));
+  assert.deepEqual(result.transcript[2], message("older\n[图片附件已省略：3 张]"));
+});
+
+test("charges retained images against the current turn's input token budget", async () => {
+  const provider = {
+    ...createProvider({ contextWindowTokens: 7_000, maxOutputTokens: 1_000 }),
+    model: "deepseek-flash",
+    imageInputKind: "chat_completions",
+  };
+  const builder = new ContextBuilder({
+    provider,
+    loadAttachmentSize: () => 100,
+    loadAttachment: () => assert.fail("must stop before loading image bytes"),
+  });
+  await assert.rejects(builder.buildContext({
+    systemPrompt: "",
+    currentTranscript: [{ role: "user", content: "", attachmentIds: ["a", "b", "c", "d"] }],
+    tools: [],
+  }), ContextLimitExceededError);
+});
+
 test("reports the request estimate with the step for usage reconciliation", async () => {
   const contextWindowTokens = 128 * 1_024;
   const maxOutputTokens = 4_096;

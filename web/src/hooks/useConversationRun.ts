@@ -13,8 +13,8 @@ import {
   AgentRunError,
   cancelConversationRun,
   cancelSubAgentRun,
+  getConversation,
   HttpRunError,
-  RunProtocolError,
   steerConversationRun,
   streamConversationRun,
   subscribeConversationRun,
@@ -41,6 +41,8 @@ interface ActiveRun {
   terminated: boolean;
   undeliveredSteering: { seq: number; content: string }[];
   appliedSteering: Set<number>;
+  submittedInput: string;
+  submittedAttachments: AttachmentDraft[];
 }
 
 const RECONNECT_BACKOFF_MS = [500, 1_000, 2_000, 4_000];
@@ -58,7 +60,13 @@ export function useConversationRun(onRunSettled: () => void) {
   const [attachmentFailures, setAttachmentFailures] = useState<string[]>([]);
   // 已发送的消息在会话状态重置前继续使用这些预览地址。
   const submittedAttachmentPreviews = useRef(new Set<string>());
-  const draftText = useRef("");
+  const attachmentReadEpoch = useRef(0);
+  const retrySubmission = useRef<{
+    turnId: string;
+    runId?: string;
+    input: string;
+    attachments: AttachmentDraft[];
+  } | undefined>(undefined);
   const activeRef = useRef<ActiveRun | null>(null);
   const interactions = useRunInteractions(isActive);
 
@@ -66,7 +74,12 @@ export function useConversationRun(onRunSettled: () => void) {
     submittedAttachmentPreviews.current.forEach((url) => URL.revokeObjectURL(url));
     submittedAttachmentPreviews.current.clear();
   }, []);
-  useEffect(() => releaseSubmittedAttachmentPreviews, [releaseSubmittedAttachmentPreviews]);
+  useEffect(() => () => {
+    attachmentReadEpoch.current += 1;
+    activeRef.current?.controller.abort();
+    activeRef.current = null;
+    releaseSubmittedAttachmentPreviews();
+  }, [releaseSubmittedAttachmentPreviews]);
 
   const activeTurn = state.turns.find(
     (turn) => turn.id === state.activeTurnId,
@@ -75,7 +88,7 @@ export function useConversationRun(onRunSettled: () => void) {
   const status = activeTurn?.run.status ?? latestTurn?.run.status ?? "idle";
   const pendingInteractions: PendingInteraction[] =
     selectPendingInteractions(activeTurn);
-  const canSteer = activeRef.current?.runId !== undefined;
+  const canSteer = activeRef.current?.accepted === true && activeRef.current.runId !== undefined;
   const isStopping = stopping;
 
   function isActive(): boolean {
@@ -90,16 +103,24 @@ export function useConversationRun(onRunSettled: () => void) {
   }
 
   function clearDraft(): void {
-    for (const attachment of attachments) releaseAttachmentDraft(attachment);
+    for (const attachment of attachments) {
+      if (!submittedAttachmentPreviews.current.has(attachment.previewUrl)) {
+        releaseAttachmentDraft(attachment);
+      }
+    }
     setAttachments([]);
     setInput("");
     setAttachmentFailures([]);
-    draftText.current = "";
   }
 
   /** 从文件选择器读取并预览图片；仅预览校验，服务端仍会做最终校验。 */
   function selectImages(files: readonly File[]): void {
+    const epoch = attachmentReadEpoch.current;
     void readAttachments(files).then(({ attachments: added, failures }) => {
+      if (epoch !== attachmentReadEpoch.current) {
+        for (const item of added) releaseAttachmentDraft(item);
+        return;
+      }
       setAttachments((current) => {
         const available = MAX_ATTACHMENTS_PER_MESSAGE - current.length;
         const accepted = available <= 0 ? [] : added.slice(0, available);
@@ -122,12 +143,16 @@ export function useConversationRun(onRunSettled: () => void) {
   function removeAttachment(index: number): void {
     setAttachments((current) => {
       const target = current[index];
-      if (target !== undefined) releaseAttachmentDraft(target);
+      if (target !== undefined && !submittedAttachmentPreviews.current.has(target.previewUrl)) {
+        releaseAttachmentDraft(target);
+      }
       return current.filter((_, currentIndex) => currentIndex !== index);
     });
   }
 
   function reset(): void {
+    attachmentReadEpoch.current += 1;
+    retrySubmission.current = undefined;
     clearActiveRun();
     clearDraft();
     releaseSubmittedAttachmentPreviews();
@@ -135,6 +160,8 @@ export function useConversationRun(onRunSettled: () => void) {
   }
 
   function hydrate(conversation: ConversationDetail): void {
+    attachmentReadEpoch.current += 1;
+    retrySubmission.current = undefined;
     clearActiveRun();
     clearDraft();
     releaseSubmittedAttachmentPreviews();
@@ -147,10 +174,20 @@ export function useConversationRun(onRunSettled: () => void) {
     if ((!trimmed && draft.length === 0) || blocked || activeRef.current !== null) {
       return;
     }
-    draftText.current = trimmed;
 
-    const turnId = crypto.randomUUID();
-    const runId = draft.length === 0 ? undefined : crypto.randomUUID();
+    const retry = retrySubmission.current;
+    const sameRetry = retry !== undefined && retry.input === trimmed &&
+      retry.attachments.length === draft.length &&
+      retry.attachments.every(({ name, mediaType, data }, index) => {
+        const attachment = draft[index];
+        return name === attachment?.name && mediaType === attachment.mediaType && data === attachment.data;
+      });
+    const turnId = sameRetry ? retry.turnId : crypto.randomUUID();
+    let runId: string | undefined;
+    if (draft.length > 0) {
+      runId = (sameRetry ? retry.runId : undefined) ?? crypto.randomUUID();
+    }
+    retrySubmission.current = undefined;
     const controller = new AbortController();
     setStopping(false);
     activeRef.current = {
@@ -163,6 +200,8 @@ export function useConversationRun(onRunSettled: () => void) {
       terminated: false,
       undeliveredSteering: [],
       appliedSteering: new Set(),
+      submittedInput: trimmed,
+      submittedAttachments: draft,
     };
     dispatch({
       type: "start",
@@ -172,7 +211,6 @@ export function useConversationRun(onRunSettled: () => void) {
       attachments: toTurnAttachments(draft),
     });
     setInput("");
-    draftText.current = "";
     for (const attachment of draft) {
       submittedAttachmentPreviews.current.add(attachment.previewUrl);
     }
@@ -230,52 +268,39 @@ export function useConversationRun(onRunSettled: () => void) {
           onStreamSeq: (seq) => {
             if (activeRef.current?.controller === controller) activeRef.current.lastSeq = seq;
           },
-          onSnapshot: (snapshot) => dispatch({ type: "snapshot", turnId, snapshot }),
+          onSnapshot: (snapshot) => {
+            const active = activeRef.current;
+            if (active?.controller === controller) {
+              active.accepted = true;
+              dispatch({ type: "snapshot", turnId, snapshot });
+            }
+          },
         },
       );
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof AgentRunError) return;
       const active = activeRef.current;
-      if (active !== null && active.controller === controller) {
-        if (active.accepted) {
-          await resumeWithReconnect(active, (snapshot) =>
-            subscribeConversationRun(active.conversationId, active.runId!, {
-              signal: active.controller.signal,
-              ...(snapshot === true ? { snapshot: true } : { after: active.lastSeq }),
-              onEvent: (event, source) => {
-                if (activeRef.current === active) {
-                  handleEvent(active.turnId, event, source);
-                }
-              },
-              onStreamSeq: (seq) => { if (activeRef.current === active) active.lastSeq = seq; },
-              onSnapshot: (snapshot) => dispatch({ type: "snapshot", turnId: active.turnId, snapshot }),
-            })
-          );
-          return;
-        }
-        // 响应头前断线，提交结果未知：恢复草稿并释放该 Turn，随后按会话详情
-        // 判断服务端是否已经接受；已接受的用户消息只显示一次。
-        dispatch({
-          type: "fail",
-          turnId,
-          error: restoreDraftWithTransportError(),
-        });
-        finishActive();
+      if (active === null || active.controller !== controller) return;
+      const unknownSubmission = !(error instanceof HttpRunError) || error.status >= 500;
+      const alreadyAccepted = error instanceof HttpRunError && error.code === "RUN_ALREADY_ACCEPTED";
+      if (alreadyAccepted) active.accepted = true;
+      if (active.runId !== undefined && (alreadyAccepted || (!active.accepted && unknownSubmission))) {
+        if (await reconcileAcceptedRun(active, active.runId) || activeRef.current !== active) return;
+      }
+      if (active.accepted && active.runId !== undefined) {
+        const acceptedRunId = active.runId;
+        await resumeWithReconnect(active, (snapshot) =>
+          subscribeActiveRun(active, acceptedRunId, snapshot));
         return;
       }
-      failTurn(
-        turnId,
-        error instanceof HttpRunError
-          ? { kind: "http", code: error.code, message: error.message }
-          : {
-              kind: "transport",
-              message:
-                error instanceof RunProtocolError
-                  ? error.message
-                  : "无法连接到 Agent 服务。",
-            },
-      );
+      restoreSubmittedDraft(active, unknownSubmission);
+      failTurn(turnId, error instanceof HttpRunError
+        ? { kind: "http", code: error.code, message: error.message }
+        : {
+            kind: "transport",
+            message: "提交结果未知，已保留草稿，请确认后重试。",
+          });
       finishActive();
     } finally {
       const active = activeRef.current;
@@ -287,6 +312,69 @@ export function useConversationRun(onRunSettled: () => void) {
       ) {
         finishActive();
       }
+    }
+  }
+
+  function subscribeActiveRun(active: ActiveRun, runId: string, snapshot = false): Promise<void> {
+    return subscribeConversationRun(active.conversationId, runId, {
+      signal: active.controller.signal,
+      ...(snapshot ? { snapshot: true } : { after: active.lastSeq }),
+      onRunId: () => {
+        if (activeRef.current === active) active.accepted = true;
+      },
+      onEvent: (event, source) => {
+        if (activeRef.current === active) handleEvent(active.turnId, event, source);
+      },
+      onStreamSeq: (seq) => {
+        if (activeRef.current === active) active.lastSeq = seq;
+      },
+      onSnapshot: (snapshot) => {
+        if (activeRef.current !== active) return;
+        active.accepted = true;
+        dispatch({ type: "snapshot", turnId: active.turnId, snapshot });
+        if (snapshot.terminal !== undefined) active.terminated = true;
+      },
+    });
+  }
+
+  async function reconcileAcceptedRun(active: ActiveRun, runId: string): Promise<boolean> {
+    try {
+      await subscribeActiveRun(active, runId);
+      if (activeRef.current !== active) return true;
+      if (!active.terminated) return false;
+      finishActive();
+      return true;
+    } catch (error) {
+      if (activeRef.current !== active) return true;
+      if (error instanceof HttpRunError && error.status === 410) {
+        active.accepted = true;
+        if (error.code === "RUN_STREAM_ENDED") return restorePersistedTurn(active, runId);
+      }
+      if (error instanceof AgentRunError) {
+        finishActive();
+        return true;
+      }
+      return false;
+    }
+  }
+
+  async function restorePersistedTurn(active: ActiveRun, runId: string): Promise<boolean> {
+    try {
+      const conversation = await getConversation(active.conversationId, { signal: active.controller.signal });
+      if (activeRef.current !== active) return true;
+      const turn = conversation.turns.find((item) => item.runs.at(-1)?.id === runId);
+      if (turn === undefined || turn.runs.at(-1)?.status === "running") return false;
+      dispatch({
+        type: "restoreTurn",
+        turnId: active.turnId,
+        turn,
+        conversationId: conversation.id,
+        usage: conversation.usage,
+      });
+      finishActive();
+      return true;
+    } catch {
+      return activeRef.current !== active;
     }
   }
 
@@ -308,10 +396,12 @@ export function useConversationRun(onRunSettled: () => void) {
           setTimeout(resolve, RECONNECT_BACKOFF_MS[attempt - 1])
         );
       }
+      if (activeRef.current !== active) return;
       const controller = new AbortController();
       active.controller = controller;
       try {
         await subscribe();
+        if (activeRef.current !== active) return;
         // 读到终态才到这里。
         active.terminated = true;
         finishActive();
@@ -321,6 +411,7 @@ export function useConversationRun(onRunSettled: () => void) {
         if (error instanceof HttpRunError && error.status === 410 && error.code === "RUN_STREAM_NOT_REPLAYABLE") {
           try {
             await subscribe(true);
+            if (activeRef.current !== active) return;
             active.terminated = true;
             finishActive();
             return;
@@ -329,12 +420,17 @@ export function useConversationRun(onRunSettled: () => void) {
             error = snapshotError;
           }
         }
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || activeRef.current !== active) return;
         if (error instanceof AgentRunError) {
           finishActive();
           return;
         }
         if (error instanceof HttpRunError && error.status === 410) {
+          if (
+            active.submittedAttachments.length > 0 &&
+            active.runId !== undefined &&
+            await restorePersistedTurn(active, active.runId)
+          ) return;
           dispatch({
             type: "fail",
             turnId: active.turnId,
@@ -381,18 +477,14 @@ export function useConversationRun(onRunSettled: () => void) {
     onRunSettled();
   }
 
-  /** 未确认的提交失败时把草稿原样放回输入区，用户可直接重试。 */
-  function restoreDraftWithTransportError(): {
-    kind: "transport";
-    message: string;
-  } {
-    setInput((current) =>
-      current.trim() === "" ? draftText.current : `${draftText.current}\n\n${current}`
-    );
-    draftText.current = "";
-    return {
-      kind: "transport",
-      message: "提交结果未知，已保留草稿，请确认后重试。",
+  function restoreSubmittedDraft(active: ActiveRun, preserveRunId: boolean): void {
+    if (active.submittedInput !== "") restoreInput(active.submittedInput);
+    setAttachments((current) => [...active.submittedAttachments, ...current]);
+    retrySubmission.current = {
+      turnId: active.turnId,
+      runId: preserveRunId ? active.runId : undefined,
+      input: active.submittedInput,
+      attachments: active.submittedAttachments,
     };
   }
 
@@ -401,6 +493,7 @@ export function useConversationRun(onRunSettled: () => void) {
     const active = activeRef.current;
     if (active !== null && source === undefined && event.type === "run.started") {
       active.runId = event.runId;
+      active.accepted = true;
     }
     // lastSeq is the transport stream cursor, advanced by the stream parser.
     if (
@@ -426,7 +519,7 @@ export function useConversationRun(onRunSettled: () => void) {
   async function steer(): Promise<void> {
     const active = activeRef.current;
     const trimmed = input.trim();
-    if (active === null || active.runId === undefined || trimmed === "") return;
+    if (active === null || !active.accepted || active.runId === undefined || trimmed === "") return;
     setInput("");
     try {
       const { seq } = await steerConversationRun(
@@ -463,7 +556,7 @@ export function useConversationRun(onRunSettled: () => void) {
   /** 通过 cancel 接口停止 Run。 */
   function stop(): void {
     const active = activeRef.current;
-    if (active === null || active.runId === undefined) return;
+    if (active === null || !active.accepted || active.runId === undefined) return;
     setStopping(true);
     void cancelConversationRun(active.conversationId, active.runId).catch(() => {
       if (activeRef.current === active) {
@@ -507,6 +600,8 @@ export function useConversationRun(onRunSettled: () => void) {
         terminated: false,
         undeliveredSteering: [],
         appliedSteering: new Set(),
+        submittedInput: "",
+        submittedAttachments: [],
       };
       activeRef.current = active;
       void (async () => {

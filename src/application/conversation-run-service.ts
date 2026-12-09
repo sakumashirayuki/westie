@@ -115,6 +115,9 @@ export interface ConversationRunServiceOptions {
   readonly loadAttachment?: (
     attachmentId: string,
   ) => { readonly mediaType: string; readonly data: Buffer } | undefined;
+  readonly loadAttachmentSize?: (
+    attachmentId: string,
+  ) => number | undefined;
   /**
    * 每个 Run 开始时拉取本 workspace 的 MCP 工具（已包成 Tool，名字互不重复）；
    * 返回 undefined 表示没有 MCP 工具。抛出错误时 Run 照常跑，只是没有 MCP 工具。
@@ -580,6 +583,9 @@ export class ConversationRunService {
       ...(this.options.loadAttachment === undefined
         ? {}
         : { loadAttachment: this.options.loadAttachment }),
+      ...(this.options.loadAttachmentSize === undefined
+        ? {}
+        : { loadAttachmentSize: this.options.loadAttachmentSize }),
     });
   }
 

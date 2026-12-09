@@ -48,6 +48,13 @@ export type ConversationAction =
   | { type: "reset" }
   /** 根据接口返回的会话详情，恢复各轮对话、父子 Run 和累计用量。 */
   | { type: "hydrate"; conversation: ConversationDetail }
+  | {
+      type: "restoreTurn";
+      turnId: string;
+      conversationId: string;
+      turn: ConversationTurn;
+      usage: RunUsageTotals;
+    }
   /** 在界面中新增一轮用户消息，并将该轮标记为运行中。 */
   | {
       type: "start";
@@ -123,12 +130,19 @@ export function conversationReducer(
   if (action.type === "hydrate") {
     return hydrateConversation(action.conversation);
   }
+  if (action.type === "restoreTurn") {
+    const restored = hydrateTurn(action.turn, action.conversationId);
+    return {
+      turns: state.turns.map((turn) => turn.id === action.turnId ? restored : turn),
+      usage: action.usage,
+    };
+  }
 
   if (action.type === "start") {
     return {
       usage: state.usage,
       turns: [
-        ...state.turns,
+        ...state.turns.filter((turn) => turn.id !== action.turnId),
         {
           id: action.turnId,
           conversationId: action.conversationId,

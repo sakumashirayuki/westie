@@ -866,6 +866,16 @@ export class SQLiteConversationStore implements ConversationStore {
     return { mediaType, data: Buffer.from(data) };
   }
 
+  loadAttachmentSize(
+    attachmentId: string,
+  ): number | undefined {
+    const row = this.database.prepare(`
+      SELECT length(data) AS size
+      FROM turn_attachments WHERE id = $attachmentId
+    `).get({ "$attachmentId": attachmentId });
+    return row === undefined ? undefined : expectInteger(row.size, "size");
+  }
+
   isRunAccepted(conversationId: string, runId: string): boolean {
     this.getConversationRow(conversationId);
     const row = this.database.prepare(`

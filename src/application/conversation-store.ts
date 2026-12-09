@@ -197,6 +197,9 @@ export interface ConversationStore {
   loadAttachment(
     attachmentId: string,
   ): { readonly mediaType: string; readonly data: Buffer } | undefined;
+  loadAttachmentSize(
+    attachmentId: string,
+  ): number | undefined;
   /** 以 `runs.id` 主键判断该 Run 是否已归属给定会话。 */
   isRunAccepted(conversationId: string, runId: string): boolean;
   recordRunSystemPrompt(

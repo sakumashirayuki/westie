@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { z } from "zod";
 
+import { ContextLimitExceededError } from "../src/agent-run-errors.js";
 import {
   OpenAICompatibleProvider,
   OpenAICompatibleProviderError,
@@ -59,6 +60,24 @@ test("rejects an empty baseURL", () => {
     () => new OpenAICompatibleProvider({ apiKey: "k", model: "m", baseURL: "" }),
     /baseURL/,
   );
+});
+
+test("rejects oversized DeepSeek image requests before calling the endpoint", async () => {
+  const provider = new OpenAICompatibleProvider({
+    apiKey: "test-key",
+    model: "DeepSeek-V4.1-Flash",
+    baseURL: "http://127.0.0.1:9000/v1",
+    createStreamingChatCompletion: async () => assert.fail("must not send the request"),
+  });
+  await assert.rejects(collect(provider.stream({
+    systemPrompt: TEST_SYSTEM_PROMPT,
+    transcript: [{ role: "user", content: "", attachmentIds: ["large"] }],
+    attachments: new Map([["large", {
+      mediaType: "image/png",
+      data: Buffer.alloc(36 * 1024 * 1024),
+    }]]),
+    tools: [],
+  })), ContextLimitExceededError);
 });
 
 test("streams final text through the generic Chat Completions path", async () => {

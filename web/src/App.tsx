@@ -284,7 +284,7 @@ function ConversationPage() {
               projectSelecting={
                 projectOpen.state.status === "submitting" || deletionOpen
               }
-              canSteer={run.canSteer}
+              canControlRun={run.canSteer}
               hasPendingInteraction={run.pendingInteractions.length > 0}
               supportsImageInput={conversation?.supportsImageInput}
               attachments={run.attachments}

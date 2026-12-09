@@ -689,6 +689,7 @@ export async function subscribeConversationRun(
   if (!response.body) throw new RunProtocolError("响应没有可读取的事件流。");
 
   let lastSeq = parseLastEventId(options.lastEventId, runId) ?? options.after ?? 0;
+  options.onRunId?.(runId);
   for await (const message of parseSseStream(response.body)) {
     let value: unknown;
     try {

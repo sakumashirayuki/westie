@@ -1,3 +1,4 @@
+import { ContextLimitExceededError } from "../agent-run-errors.js";
 import OpenAI from "openai";
 import type {
   ChatCompletionChunk,
@@ -25,6 +26,7 @@ import {
 import type { Tool } from "../tools.js";
 import type { ProviderAttachment } from "../provider-protocol.js";
 import { classifyProviderError } from "./provider-errors.js";
+import { resolveImageInputPolicy } from "./image-input.js";
 import { StreamAttempt } from "./stream-attempt.js";
 import {
   serializeStopHookResultForModel,
@@ -177,27 +179,39 @@ export class OpenAICompatibleProvider implements LlmProvider {
       request.attachments,
     );
     try {
+      const body: ChatCompletionsRequestBody = {
+        model: this.model,
+        messages,
+        ...(request.tools.length === 0
+          ? {}
+          : {
+              tools: createTools(request.tools),
+              tool_choice: "auto" as const,
+              parallel_tool_calls: true,
+            }),
+        ...(request.maxOutputTokens === undefined &&
+            this.maxOutputTokens === undefined
+          ? {}
+          : {
+              max_tokens: request.maxOutputTokens ?? this.maxOutputTokens,
+            }),
+        stream: true,
+        stream_options: { include_usage: true },
+        ...this.#extraRequestBody,
+      };
+      const maxRequestBytes = resolveImageInputPolicy(this)?.maxRequestBytes;
+      if (
+        maxRequestBytes !== undefined &&
+        request.attachments !== undefined &&
+        request.attachments.size > 0 &&
+        Buffer.byteLength(JSON.stringify(body), "utf8") > maxRequestBytes
+      ) {
+        throw new ContextLimitExceededError(
+          "The DeepSeek image request exceeds 48 MiB. Reduce the input size or start a new conversation.",
+        );
+      }
       const stream = await this.#createStreamingChatCompletion(
-        {
-          model: this.model,
-          messages,
-          ...(request.tools.length === 0
-            ? {}
-            : {
-                tools: createTools(request.tools),
-                tool_choice: "auto" as const,
-                parallel_tool_calls: true,
-              }),
-          ...(request.maxOutputTokens === undefined &&
-              this.maxOutputTokens === undefined
-            ? {}
-            : {
-                max_tokens: request.maxOutputTokens ?? this.maxOutputTokens,
-              }),
-          stream: true,
-          stream_options: { include_usage: true },
-          ...this.#extraRequestBody,
-        },
+        body,
         {
           timeout: REQUEST_TIMEOUT_MS,
           maxRetries: STREAM_MAX_RETRIES,
@@ -262,6 +276,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
       if (transient !== undefined) throw transient;
       if (
         error instanceof ProviderOutputError ||
+        error instanceof ContextLimitExceededError ||
         error instanceof ProviderTruncatedOutputError
       ) {
         throw error;

@@ -21,7 +21,7 @@ export function ConversationComposer({
   hasConversation,
   hasTurns,
   projectSelecting,
-  canSteer,
+  canControlRun,
   hasPendingInteraction,
   supportsImageInput,
   attachments,
@@ -38,7 +38,7 @@ export function ConversationComposer({
   hasConversation: boolean;
   hasTurns: boolean;
   projectSelecting: boolean;
-  canSteer: boolean;
+  canControlRun: boolean;
   hasPendingInteraction: boolean;
   supportsImageInput?: boolean;
   attachments: readonly AttachmentDraft[];
@@ -63,14 +63,15 @@ export function ConversationComposer({
     hasConversation &&
     !projectSelecting &&
     (input.trim().length > 0 || attachments.length > 0);
+  const canSteer = running && canControlRun && !!input.trim() && !projectSelecting;
 
   return (
     <form
       className={`${surfaceClasses} rounded-[18px] p-2.5 max-[600px]:rounded-[14px]`}
       onSubmit={(event) => {
         event.preventDefault();
-        if (running) onSteer();
-        else onSubmit();
+        if (canSteer) onSteer();
+        else if (!running && !stopping && canSubmit) onSubmit();
       }}
     >
       <label className="sr-only" htmlFor="task">
@@ -84,12 +85,19 @@ export function ConversationComposer({
               key={attachment.previewUrl}
               className="relative overflow-hidden rounded-[10px] border border-[#d9dbd3] bg-[#fcfcf9]"
             >
-              <img
-                src={attachment.previewUrl}
-                alt={attachment.name}
-                className="block h-[72px] w-[96px] object-cover"
-              />
-              <span className="absolute inset-x-0 bottom-0 truncate bg-[rgba(20,32,27,0.62)] px-1 py-0.5 text-[10px] text-white">
+              <a
+                href={attachment.previewUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="block focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#176b4d]"
+              >
+                <img
+                  src={attachment.previewUrl}
+                  alt={attachment.name}
+                  className="block h-[72px] w-[96px] object-cover"
+                />
+              </a>
+              <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-[rgba(20,32,27,0.62)] px-1 py-0.5 text-[10px] text-white">
                 {attachment.name}
               </span>
               <button
@@ -156,9 +164,7 @@ export function ConversationComposer({
             <button
               type="submit"
               className="min-w-[80px] cursor-pointer rounded-full bg-[#176b4d] px-4 py-1.5 font-bold text-white hover:bg-[#0d593d] disabled:cursor-not-allowed disabled:opacity-45"
-              disabled={
-                stopping || !canSteer || !input.trim() || projectSelecting
-              }
+              disabled={!canSteer}
             >
               插话
             </button>
@@ -166,7 +172,7 @@ export function ConversationComposer({
               type="button"
               className="min-w-[80px] cursor-pointer rounded-full border border-[#d4d7d0] bg-[#f7f7f3] px-4 py-1.5 font-bold text-[#3c4741] hover:bg-[#edede8]"
               onClick={onStop}
-              disabled={stopping}
+              disabled={!canControlRun || stopping}
             >
               {stopping ? "正在停止…" : "停止"}
             </button>
