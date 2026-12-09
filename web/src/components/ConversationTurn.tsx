@@ -4,6 +4,7 @@ import type {
   InteractionResponder,
   WorkspaceGrantSelector,
 } from "../interaction-ui";
+import { AttachmentThumbnails } from "./AttachmentThumbnails";
 import { RunResult } from "./RunResult";
 import { RunTrace } from "./RunTrace";
 import { SteeringMessages } from "./SteeringMessages";
@@ -41,6 +42,12 @@ export function ConversationTurn({
           </span>
         </div>
         <p className="leading-[1.65] whitespace-pre-wrap">{turn.userMessage}</p>
+        {turn.attachments.length > 0 && (
+          <AttachmentThumbnails
+            attachments={turn.attachments}
+            conversationId={turn.conversationId}
+          />
+        )}
         <SteeringMessages messages={turn.run.steeringMessages} />
         {todo !== undefined && <TodoList list={todo} />}
       </div>

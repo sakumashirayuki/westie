@@ -37,6 +37,7 @@ export class DeepSeekProvider implements LlmProvider {
   readonly model: string;
   readonly contextWindowTokens?: number;
   readonly maxOutputTokens?: number;
+  readonly imageInputKind = "chat_completions" as const;
   readonly #inner: OpenAICompatibleProvider;
 
   constructor(options: DeepSeekProviderOptions) {

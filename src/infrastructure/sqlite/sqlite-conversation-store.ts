@@ -7,9 +7,11 @@ import {
   transcriptBytes,
   type TranscriptMessage,
 } from "../../transcript.js";
+import type { ValidatedAttachment } from "../../attachments.js";
 import {
   MAX_RUN_TRANSCRIPT_BYTES,
   type AppendRunMessagesOutcome,
+  type ConversationAttachmentView,
   type ConversationProjectAssignment,
   type BegunConversationRun,
   type ConversationListQuery,
@@ -29,6 +31,7 @@ import {
   ConversationArchivedError,
   ConversationBusyError,
   ConversationStateError,
+  RunAlreadyAcceptedError,
   type ConversationSummaryView,
   type ConversationView,
   type ExecutionMode,
@@ -271,6 +274,7 @@ export class SQLiteConversationStore implements ConversationStore {
       conversationId,
     );
     const subAgentRuns = this.#subAgentRuns.listByConversation(conversationId);
+    const attachmentsByTurn = this.listTurnAttachments(conversationId);
 
     return {
       id: conversation.id,
@@ -296,9 +300,13 @@ export class SQLiteConversationStore implements ConversationStore {
       turns: turns.map((turn) => {
         const runs = runsByTurn.get(turn.id) ?? [];
         const completedRun = findLatestCompletedRun(runs);
+        const attachments = attachmentsByTurn.get(turn.id);
         return {
           id: turn.id,
           userMessage: turn.userMessage,
+          ...(attachments === undefined
+            ? {}
+            : { attachments }),
           ...(completedRun?.finalAnswer === null ||
               completedRun?.finalAnswer === undefined
             ? {}
@@ -621,6 +629,253 @@ export class SQLiteConversationStore implements ConversationStore {
         workspaceKind: conversation.workspaceKind,
       };
     });
+  }
+
+  beginRunWithAttachments(
+    conversationId: string,
+    input: string,
+    runId: string,
+    attachments: readonly ValidatedAttachment[],
+  ): BegunConversationRun {
+    if (
+      !attachments.every((attachment) => attachment.data.byteLength > 0)
+    ) {
+      throw new Error("Attachments must contain non-empty image data.");
+    }
+    const attachmentIds = attachments.map((attachment) => attachment.id);
+    return immediateTransaction(this.database, () => {
+      const existing = readRunRow(this.database, runId);
+      if (existing !== undefined) {
+        const belongs = this.database.prepare(`
+          SELECT id
+          FROM turns
+          WHERE id = $turnId
+            AND conversation_id = $conversationId
+        `).get({
+          "$turnId": existing.turnId,
+          "$conversationId": conversationId,
+        });
+        if (belongs !== undefined) {
+          throw new RunAlreadyAcceptedError(conversationId, runId);
+        }
+        throw new RunAlreadyAcceptedError(conversationId, runId);
+      }
+
+      const conversation = this.getConversationRow(conversationId);
+      if (conversation.archived) {
+        throw new ConversationArchivedError(conversationId);
+      }
+      if (conversation.activeRunId !== null) {
+        throw new ConversationBusyError(conversationId);
+      }
+
+      const now = new Date().toISOString();
+      const opened = openNewTurn(this.database, conversationId, input, now);
+
+      this.database.prepare(`
+        INSERT INTO runs (
+          id,
+          turn_id,
+          attempt,
+          status,
+          final_answer,
+          message_count,
+          transcript_bytes,
+          created_at,
+          updated_at
+        ) VALUES (
+          $id,
+          $turnId,
+          1,
+          'running',
+          NULL,
+          NULL,
+          NULL,
+          $now,
+          $now
+        )
+      `).run({
+        "$id": runId,
+        "$turnId": opened.turnId,
+        "$now": now,
+      });
+
+      const insertAttachment = this.database.prepare(`
+        INSERT INTO turn_attachments (
+          id,
+          turn_id,
+          position,
+          filename,
+          media_type,
+          width,
+          height,
+          data
+        ) VALUES (
+          $id,
+          $turnId,
+          $position,
+          $filename,
+          $mediaType,
+          $width,
+          $height,
+          $data
+        )
+      `);
+      attachments.forEach((attachment, position) => {
+        insertAttachment.run({
+          "$id": attachment.id,
+          "$turnId": opened.turnId,
+          "$position": position,
+          "$filename": attachment.name,
+          "$mediaType": attachment.mediaType,
+          "$width": attachment.width,
+          "$height": attachment.height,
+          "$data": attachment.data,
+        });
+      });
+
+      this.database.prepare(`
+        INSERT INTO transcript_messages (
+          conversation_id,
+          seq,
+          run_id,
+          role,
+          message_json
+        ) VALUES (
+          $conversationId,
+          $seq,
+          $runId,
+          'user',
+          $messageJson
+        )
+      `).run({
+        "$conversationId": conversationId,
+        "$seq": opened.openingSeq,
+        "$runId": runId,
+        "$messageJson": serializeTranscriptMessage({
+          role: "user",
+          content: input,
+          ...(attachmentIds.length === 0
+            ? {}
+            : { attachmentIds }),
+        }),
+      });
+
+      const updated = this.database.prepare(`
+        UPDATE conversations
+        SET
+          active_run_id = $runId,
+          revision = revision + 1,
+          updated_at = $now
+        WHERE id = $conversationId
+          AND active_run_id IS NULL
+      `).run({
+        "$runId": runId,
+        "$now": now,
+        "$conversationId": conversationId,
+      });
+      if (updated.changes !== 1) {
+        throw new ConversationBusyError(conversationId);
+      }
+
+      return {
+        conversationId,
+        turnId: opened.turnId,
+        runId,
+        workspaceRoot: conversation.workspaceRoot,
+        executionMode: conversation.executionMode,
+        projectKey: conversation.projectKey,
+        projectRoot: conversation.projectRoot,
+        workspaceKind: conversation.workspaceKind,
+      };
+    });
+  }
+
+  listTurnAttachments(
+    conversationId: string,
+  ): Map<string, readonly ConversationAttachmentView[]> {
+    this.getConversationRow(conversationId);
+    const rows = this.database.prepare(`
+      SELECT
+        turn_attachments.id,
+        turn_attachments.turn_id,
+        turn_attachments.position,
+        turn_attachments.filename,
+        turn_attachments.media_type,
+        turn_attachments.width,
+        turn_attachments.height
+      FROM turn_attachments
+      INNER JOIN turns ON turns.id = turn_attachments.turn_id
+      WHERE turns.conversation_id = $conversationId
+      ORDER BY turn_attachments.turn_id ASC, turn_attachments.position ASC
+    `).all({ "$conversationId": conversationId });
+    const result = new Map<string, ConversationAttachmentView[]>();
+    for (const row of rows) {
+      const turnId = expectString(row.turn_id, "turn_id");
+      const attachments = result.get(turnId) ?? [];
+      attachments.push({
+        id: expectString(row.id, "id"),
+        name: expectString(row.filename, "filename"),
+        mediaType: expectString(row.media_type, "media_type"),
+        width: expectInteger(row.width, "width"),
+        height: expectInteger(row.height, "height"),
+      });
+      result.set(turnId, attachments);
+    }
+    return result;
+  }
+
+  readAttachment(
+    conversationId: string,
+    attachmentId: string,
+  ): { readonly mediaType: string; readonly data: Buffer } | undefined {
+    this.getConversationRow(conversationId);
+    const row = this.database.prepare(`
+      SELECT turn_attachments.media_type, turn_attachments.data
+      FROM turn_attachments
+      INNER JOIN turns ON turns.id = turn_attachments.turn_id
+      WHERE turns.conversation_id = $conversationId
+        AND turn_attachments.id = $attachmentId
+    `).get({
+      "$conversationId": conversationId,
+      "$attachmentId": attachmentId,
+    });
+    if (row === undefined) return undefined;
+    const mediaType = expectString(row.media_type, "media_type");
+    const data = row.data;
+    if (!(data instanceof Uint8Array)) {
+      throw new Error("SQLite column data has an invalid value.");
+    }
+    return { mediaType, data: Buffer.from(data) };
+  }
+
+  loadAttachment(
+    attachmentId: string,
+  ): { readonly mediaType: string; readonly data: Buffer } | undefined {
+    const row = this.database.prepare(`
+      SELECT media_type, data
+      FROM turn_attachments
+      WHERE id = $attachmentId
+    `).get({ "$attachmentId": attachmentId });
+    if (row === undefined) return undefined;
+    const mediaType = expectString(row.media_type, "media_type");
+    const data = row.data;
+    if (!(data instanceof Uint8Array)) {
+      throw new Error("SQLite column data has an invalid value.");
+    }
+    return { mediaType, data: Buffer.from(data) };
+  }
+
+  isRunAccepted(conversationId: string, runId: string): boolean {
+    this.getConversationRow(conversationId);
+    const row = this.database.prepare(`
+      SELECT runs.id
+      FROM runs
+      INNER JOIN turns ON turns.id = runs.turn_id
+      WHERE runs.id = $runId
+        AND turns.conversation_id = $conversationId
+    `).get({ "$runId": runId, "$conversationId": conversationId });
+    return row !== undefined;
   }
 
   recordRunSystemPrompt(

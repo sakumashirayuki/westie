@@ -52,6 +52,11 @@ export class RetryingProvider implements LlmProvider {
   ) => Promise<void>;
   readonly #random: () => number;
 
+  /** 转发内层 Provider 的运行时标记（如 `imageInputKind`），供能力探测使用。 */
+  get imageInputKind(): unknown {
+    return (this.#inner as { readonly imageInputKind?: unknown }).imageInputKind;
+  }
+
   constructor(
     inner: LlmProvider,
     policy: RetryPolicy = DEFAULT_RETRY_POLICY,

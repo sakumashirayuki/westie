@@ -3,18 +3,20 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { z } from "zod";
 
 import { createServiceTool } from "../src/tools/service.js";
 import { ToolExecutionError } from "../src/tools.js";
 import type { ServiceProcessManager } from "../src/application/service-process-manager.js";
 
-test("service tool validates inputs per action", async () => {
+test("service tool declares object parameters and validates inputs per action", async () => {
   const tool = createServiceTool("/workspace", "workspace_sandbox", {
     list() {
       return [];
     },
   } as unknown as ServiceProcessManager);
 
+  assert.equal(z.toJSONSchema(tool.inputSchema).type, "object");
   await assert.rejects(
     tool.execute({ action: "start", command: "" }, {}),
     (error: unknown) =>

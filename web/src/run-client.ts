@@ -12,6 +12,14 @@ import { parseSseStream } from "./sse";
 export interface RunRequest {
   input: string;
   maxSteps?: number;
+  runId?: string;
+  attachments?: RunAttachment[];
+}
+
+export interface RunAttachment {
+  name: string;
+  mediaType: string;
+  data: string;
 }
 
 export type ExecutionMode = "workspace_sandbox" | "full_access";
@@ -130,6 +138,16 @@ export interface RunUsageTotals {
   reasoningTokens: number;
 }
 
+export interface ConversationAttachment {
+  id: string;
+  name: string;
+  mediaType: string;
+  width: number;
+  height: number;
+  /** 本地草稿的预览地址；服务端历史不携带，界面回退到附件 GET。 */
+  previewUrl?: string;
+}
+
 export interface ConversationTurn {
   id: string;
   userMessage: string;
@@ -138,6 +156,7 @@ export interface ConversationTurn {
   createdAt: string;
   updatedAt: string;
   runs: ConversationRun[];
+  attachments?: ConversationAttachment[];
 }
 
 export interface ConversationDetail extends ConversationSummary {
@@ -149,6 +168,8 @@ export interface ConversationDetail extends ConversationSummary {
   /** 该会话全部 Run（含失败重试）的用量合计。 */
   usage: RunUsageTotals;
   turns: ConversationTurn[];
+  /** 当前模型是否支持图片输入；false 时禁用添加入口。 */
+  supportsImageInput?: boolean;
 }
 
 export type Conversation = ConversationDetail;
@@ -390,7 +411,11 @@ function parseConversationDetail(value: unknown): ConversationDetail {
     value.workspace.canonicalPath.length === 0 ||
     !isWorkspaceStatus(value.workspaceStatus) ||
     !Array.isArray(value.turns) ||
-    !isRunUsageTotals(value.usage)
+    !isRunUsageTotals(value.usage) ||
+    (
+      value.supportsImageInput !== undefined &&
+      typeof value.supportsImageInput !== "boolean"
+    )
   ) {
     throw new RunProtocolError("服务端返回了无效的会话数据。");
   }
@@ -403,6 +428,9 @@ function parseConversationDetail(value: unknown): ConversationDetail {
     workspaceStatus: parseWorkspaceStatus(value.workspaceStatus),
     usage: { ...value.usage },
     turns: value.turns.map(parseConversationTurn),
+    ...(value.supportsImageInput === undefined
+      ? {}
+      : { supportsImageInput: value.supportsImageInput }),
   };
 }
 
@@ -436,6 +464,11 @@ function parseConversationTurn(value: unknown): ConversationTurn {
     !(
       value.assistantMessage === undefined ||
       typeof value.assistantMessage === "string"
+    ) ||
+    (
+      value.attachments !== undefined &&
+      (!Array.isArray(value.attachments) ||
+        !value.attachments.every(isConversationAttachment))
     )
   ) {
     throw new RunProtocolError("服务端返回了无效的会话数据。");
@@ -450,7 +483,35 @@ function parseConversationTurn(value: unknown): ConversationTurn {
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     runs: value.runs.map(parseConversationRun),
+    ...(value.attachments === undefined
+      ? {}
+      : {
+          attachments: (value.attachments as ConversationAttachment[]).map(
+            (attachment) => ({
+              id: attachment.id,
+              name: attachment.name,
+              mediaType: attachment.mediaType,
+              width: attachment.width,
+              height: attachment.height,
+              ...(typeof attachment.previewUrl === "string"
+                ? { previewUrl: attachment.previewUrl }
+                : {}),
+            }),
+          ),
+        }),
   };
+}
+
+function isConversationAttachment(value: unknown): value is ConversationAttachment {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    value.id.length > 0 &&
+    typeof value.name === "string" &&
+    typeof value.mediaType === "string" &&
+    isNonNegativeInteger(value.width) &&
+    isNonNegativeInteger(value.height)
+  );
 }
 
 function parseConversationRun(value: unknown): ConversationRun {

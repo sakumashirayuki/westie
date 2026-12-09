@@ -114,7 +114,7 @@ export async function startDeepSeekModelMock(): Promise<DeepSeekModelMock> {
       id: "chatcmpl-e2e",
       object: "chat.completion.chunk",
       created: 0,
-      model: "deepseek-e2e",
+      model: "deepseek-flash",
       choices: [],
       usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
     })}\n\n`);
@@ -150,7 +150,7 @@ function chunk(delta: Record<string, unknown>, finish_reason: string | null): st
     id: "chatcmpl-e2e",
     object: "chat.completion.chunk",
     created: 0,
-    model: "deepseek-e2e",
+    model: "deepseek-flash",
     choices: [{ index: 0, delta, finish_reason }],
   })}\n\n`;
 }

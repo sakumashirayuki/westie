@@ -3,10 +3,15 @@ import {
   ContextLimitExceededError,
   type AgentContextBuilder,
 } from "../agent-loop.js";
-import type { LlmProvider, ProviderUsage } from "../provider-protocol.js";
+import type {
+  LlmProvider,
+  ProviderAttachment,
+  ProviderUsage,
+} from "../provider-protocol.js";
 import type { RunUsageLog, SummaryUsageRecord } from "../run-usage.js";
 import { transcriptBytes, type TranscriptMessage } from "../transcript.js";
 import type { Tool } from "../tools.js";
+import { collectProviderAttachments } from "./attachment-collector.js";
 import {
   ContextBudget,
   estimateRequestBytes,
@@ -36,6 +41,10 @@ export interface ContextBuilderOptions {
   readonly initialCompactions?: readonly RunContextCompaction[];
   readonly onRequestEstimate?: (report: RequestEstimateReport) => void;
   readonly usageLog?: RunUsageLog;
+  /** 按附件 ID 加载图片字节；缺省时带图片的转录在投影后按读取失败处理。 */
+  readonly loadAttachment?: (
+    id: string,
+  ) => { readonly mediaType: string; readonly data: Buffer } | undefined;
 }
 
 /**
@@ -67,8 +76,10 @@ export class ContextBuilder implements AgentContextBuilder {
   readonly #usageLog?: RunUsageLog;
   readonly #runId?: string;
   readonly #onRequestEstimate?: (report: RequestEstimateReport) => void;
+  readonly #loadAttachment: NonNullable<ContextBuilderOptions["loadAttachment"]>;
 
   constructor(options: ContextBuilderOptions) {
+    this.#loadAttachment = options.loadAttachment ?? (() => undefined);
     const initialCompactions = options.initialCompactions ?? [];
     const latestCompaction = initialCompactions.at(-1);
     this.#budget = new ContextBudget({
@@ -124,7 +135,10 @@ export class ContextBuilder implements AgentContextBuilder {
       readonly step?: number;
       readonly signal?: AbortSignal;
     },
-  ): Promise<{ readonly transcript: readonly TranscriptMessage[] }> {
+  ): Promise<{
+    readonly transcript: readonly TranscriptMessage[];
+    readonly attachments?: ReadonlyMap<string, ProviderAttachment>;
+  }> {
     request.signal?.throwIfAborted();
     const estimate = (transcript: readonly TranscriptMessage[]) =>
       this.#budget.estimateTokens({
@@ -155,7 +169,13 @@ export class ContextBuilder implements AgentContextBuilder {
       triggerTokens: this.#budget.triggerTokens,
       compactions: this.#compactor.compactions.length,
     });
-    return { transcript };
+    const attachments = collectProviderAttachments(
+      transcript,
+      this.#loadAttachment,
+    );
+    return attachments.size === 0
+      ? { transcript }
+      : { transcript, attachments };
   }
 
   /** 用上一步的真实 usage 校准字节/token 系数，供之后的估算使用。 */

@@ -5,10 +5,12 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import type { ConversationView } from "../src/domain/conversation.js";
 import {
   ConversationBusyError,
   ConversationNotFoundError,
   ConversationStateError,
+  RunAlreadyAcceptedError,
 } from "../src/domain/conversation.js";
 import {
   initializeSqliteSchema,
@@ -1050,5 +1052,53 @@ test("SQLite child persistence writes usage prefixes once and rejects divergence
     const unknown = database.prepare("SELECT input_tokens, output_tokens FROM run_model_calls WHERE run_id = ? AND seq = 2").get(parent.runId);
     assert.equal(unknown?.input_tokens, null);
     assert.equal(unknown?.output_tokens, null);
+  });
+});
+
+test("SQLite store persists attachment rows with the opening message", async () => {
+  await withStore(({ database, store }) => {
+    const conversation = store.createConversation("/workspace", "workspace_sandbox");
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC",
+      "base64",
+    );
+    const begun = store.beginRunWithAttachments(
+      conversation.id,
+      "看这张图",
+      "run-attach",
+      [{
+        id: "att-1",
+        name: "pixel.png",
+        mediaType: "image/png",
+        width: 1,
+        height: 1,
+        data: png,
+      }],
+    );
+    assert.equal(begun.turnId.length > 0, true);
+    assert.deepEqual(store.loadConversationTranscript(conversation.id), [{
+      role: "user",
+      content: "看这张图",
+      attachmentIds: ["att-1"],
+    }]);
+    assert.deepEqual(store.getConversation(conversation.id).turns[0]?.attachments, [{
+      id: "att-1",
+      name: "pixel.png",
+      mediaType: "image/png",
+      width: 1,
+      height: 1,
+    }]);
+    assert.deepEqual(store.readAttachment(conversation.id, "att-1")?.data, png);
+    assert.equal(store.isRunAccepted(conversation.id, "run-attach"), true);
+    assert.throws(
+      () => store.beginRunWithAttachments(conversation.id, "again", "run-attach", []),
+      RunAlreadyAcceptedError,
+    );
+
+    database.exec("DELETE FROM conversations WHERE id = '" + conversation.id + "'");
+    assert.equal(
+      database.prepare("SELECT COUNT(*) AS n FROM turn_attachments").get()?.n,
+      0,
+    );
   });
 });

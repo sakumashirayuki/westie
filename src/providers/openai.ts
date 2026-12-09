@@ -13,6 +13,7 @@ import {
   ProviderTruncatedOutputError,
   validateProviderUsage,
   type LlmProvider,
+  type ProviderAttachment,
   type ProviderRequest,
   type ProviderStreamEvent,
   type ProviderUsage,
@@ -62,6 +63,7 @@ export class OpenAIProvider implements LlmProvider {
   readonly model: string;
   readonly contextWindowTokens?: number;
   readonly maxOutputTokens?: number;
+  readonly imageInputKind = "responses" as const;
   readonly #createStreamingResponse: CreateStreamingResponse;
 
   constructor(options: OpenAIProviderOptions) {
@@ -106,7 +108,7 @@ export class OpenAIProvider implements LlmProvider {
       STREAM_IDLE_TIMEOUT_MS,
       "OpenAI",
     );
-    const input = createInput(request.transcript);
+    const input = createInput(request.transcript, request.attachments);
     try {
       const stream = await this.#createStreamingResponse(
         {
@@ -328,7 +330,10 @@ function validateOptionalPositiveInteger(
   }
 }
 
-function createInput(transcript: readonly TranscriptMessage[]): ResponseInput {
+function createInput(
+  transcript: readonly TranscriptMessage[],
+  attachments?: ReadonlyMap<string, ProviderAttachment>,
+): ResponseInput {
   validateTranscriptBatches(transcript);
   const input: ResponseInput = [];
   for (const message of transcript) {
@@ -341,7 +346,23 @@ function createInput(transcript: readonly TranscriptMessage[]): ResponseInput {
           content = serializeStopHookResultForModel(message);
         }
       }
-      input.push({ role: "user", content });
+      const imageItems = ("attachmentIds" in message
+        ? message.attachmentIds
+        : []
+      )
+        .map((id) => providerImageInput(id, attachments))
+        .filter((item): item is NonNullable<typeof item> => item !== undefined);
+      if (imageItems.length === 0) {
+        input.push({ role: "user", content });
+        continue;
+      }
+      input.push({
+        role: "user",
+        content: [
+          ...(content === "" ? [] : [{ type: "input_text" as const, text: content }]),
+          ...imageItems,
+        ],
+      });
       continue;
     }
     if (message.role === "tool") {
@@ -368,4 +389,17 @@ function createInput(transcript: readonly TranscriptMessage[]): ResponseInput {
     );
   }
   return input;
+}
+
+function providerImageInput(
+  id: string,
+  attachments: ReadonlyMap<string, ProviderAttachment> | undefined,
+) {
+  const attachment = attachments?.get(id);
+  if (attachment === undefined) return undefined;
+  return {
+    type: "input_image" as const,
+    image_url: `data:${attachment.mediaType};base64,${attachment.data.toString("base64")}`,
+    detail: "high" as const,
+  };
 }

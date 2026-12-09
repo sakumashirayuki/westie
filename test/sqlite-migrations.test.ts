@@ -549,3 +549,30 @@ test("repairs a legacy version 5 lark database by adding the archived column", a
     assert.equal(migrateSqliteSchema(database), LATEST_SCHEMA_VERSION);
   });
 });
+
+test("migrates a version 7 database to version 8 with turn attachments", async () => {
+  await withTemporaryDatabase((database) => {
+    initializeSqliteSchema(database);
+    // 构造版本 7 存量库：删除新增表并把版本降回 7。
+    database.exec(`
+      DROP TABLE turn_attachments;
+      PRAGMA user_version = 7;
+      INSERT INTO conversations (id, workspace_root, execution_mode, created_at, updated_at)
+      VALUES ('kept', '/project', 'workspace_sandbox', 'created', 'updated');
+    `);
+    assert.equal(readSchemaVersion(database), 7);
+
+    assert.equal(migrateSqliteSchema(database), 7);
+    assert.equal(readSchemaVersion(database), LATEST_SCHEMA_VERSION);
+    assert.deepEqual(
+      database.prepare(`
+        SELECT name FROM pragma_table_info('turn_attachments') ORDER BY cid
+      `).all().map((row) => String(row.name)),
+      ["id", "turn_id", "position", "filename", "media_type", "width", "height", "data"],
+    );
+    assert.equal(
+      database.prepare("SELECT id FROM conversations WHERE id = 'kept'").get()?.id,
+      "kept",
+    );
+  });
+});

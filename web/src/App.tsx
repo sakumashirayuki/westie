@@ -250,6 +250,15 @@ function ConversationPage() {
                 {run.subAgentStopError}
               </p>
             )}
+            {run.attachmentFailures.length > 0 && (
+              <div className="mb-2.5 rounded-[9px] border border-[#e1b9b4] bg-[#fff5f3] px-3 py-2 text-xs text-[#a33d35]" role="alert">
+                <ul className="list-disc pl-4">
+                  {run.attachmentFailures.map((failure) => (
+                    <li key={failure}>{failure}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <PendingInteractionDock
               interactions={run.pendingInteractions}
@@ -277,6 +286,8 @@ function ConversationPage() {
               }
               canSteer={run.canSteer}
               hasPendingInteraction={run.pendingInteractions.length > 0}
+              supportsImageInput={conversation?.supportsImageInput}
+              attachments={run.attachments}
               onInputChange={run.setInput}
               onSubmit={() => {
                 if (conversation !== null) {
@@ -288,6 +299,8 @@ function ConversationPage() {
               }}
               onSteer={() => void run.steer()}
               onStop={run.stop}
+              onSelectImages={run.selectImages}
+              onRemoveAttachment={run.removeAttachment}
               isStopping={run.isStopping}
             />
           </div>

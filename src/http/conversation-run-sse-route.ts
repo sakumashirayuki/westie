@@ -2,12 +2,18 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { z } from "zod";
 
+import {
+  validateAttachments,
+  AttachmentValidationError,
+} from "../attachments.js";
+import type { ConversationStore } from "../application/conversation-store.js";
 import type { ConversationService } from "../application/conversation-service.js";
 import type { RunRegistry } from "../application/run-registry.js";
 import {
   ConversationArchivedError,
   ConversationBusyError,
   ConversationNotFoundError,
+  RunAlreadyAcceptedError,
 } from "../domain/conversation.js";
 import {
   writeConversationNotFound,
@@ -20,16 +26,39 @@ import { parseJsonRequest } from "./request-json.js";
 import { watchClientDisconnect } from "./client-disconnect.js";
 import { writeSseEvent } from "./sse.js";
 
-const runRequestSchema = z.strictObject({
-  input: z.string().trim().min(1),
-  maxSteps: z.number().int().positive().max(512).optional(),
+/** 图文请求允许的 JSON 上限；Base64 展开后四张 5 MiB 图片约 26.67 MiB。 */
+const MAX_RUN_JSON_BYTES = 27 * 1024 * 1024;
+/** 移除图片数组和客户端 Run ID 后，非图片 JSON 的序列化字节上限。 */
+const MAX_RUN_NON_IMAGE_JSON_BYTES = 64 * 1024;
+
+const attachmentRequestSchema = z.strictObject({
+  name: z.string(),
+  mediaType: z.string(),
+  data: z.string(),
 });
+
+const runRequestSchema = z.strictObject({
+  input: z.string().trim(),
+  runId: z.uuidv4().optional(),
+  attachments: z.array(attachmentRequestSchema).min(1).max(4).optional(),
+  maxSteps: z.number().int().positive().max(512).optional(),
+}).refine(({ input, runId, attachments }) =>
+  attachments === undefined
+    ? input.length > 0 && runId === undefined
+    : runId !== undefined,
+);
+
+type ParsedRunRequest = z.infer<typeof runRequestSchema>;
 
 export interface ConversationRunSseRouteOptions {
   readonly conversationService: ConversationService;
+  /** 缺省时跳过启动前的幂等预检查；事务内的去重仍由存储层保证。 */
+  readonly conversationStore?: ConversationStore;
   readonly registry: RunRegistry;
   readonly allowedOrigin?: string;
   readonly fullAccessAvailable?: boolean;
+  /** 当前 Provider 与模型是否支持图片输入。 */
+  readonly supportsImageInput?: boolean;
 }
 
 export class ConversationRunSseRoute {
@@ -40,12 +69,30 @@ export class ConversationRunSseRoute {
     response: ServerResponse,
     conversationId: string,
   ): Promise<void> {
-    const parsed = await parseJsonRequest(request, runRequestSchema, {
-      code: "INVALID_REQUEST",
-      message: "Request body does not match the run schema.",
-    });
+    const parsed = await parseJsonRequest(
+      request,
+      runRequestSchema,
+      {
+        code: "INVALID_REQUEST",
+        message: "Request body does not match the run schema.",
+      },
+      { maxBytes: MAX_RUN_JSON_BYTES },
+    );
     if (!parsed.ok) {
       writeHttpError(response, parsed.error);
+      return;
+    }
+
+    const body = parsed.data;
+    const nonImageBytes = nonImageJsonBytes(body);
+    if (nonImageBytes > MAX_RUN_NON_IMAGE_JSON_BYTES) {
+      writeHttpError(response, {
+        status: 413,
+        code: "REQUEST_TOO_LARGE",
+        message:
+          `Request body exceeds ${MAX_RUN_NON_IMAGE_JSON_BYTES} bytes ` +
+          "excluding image data.",
+      });
       return;
     }
 
@@ -77,18 +124,64 @@ export class ConversationRunSseRoute {
       return;
     }
 
-    let runId: string;
+    if (body.attachments !== undefined) {
+      if (this.options.supportsImageInput !== true) {
+        writeHttpError(response, {
+          status: 422,
+          code: "IMAGE_INPUT_UNSUPPORTED",
+          message: "The current model does not support image input.",
+        });
+        return;
+      }
+    }
+
+    const runId = body.runId ?? crypto.randomUUID();
+    if (
+      this.options.conversationStore !== undefined &&
+      this.options.conversationStore.isRunAccepted(conversationId, runId)
+    ) {
+      writeHttpError(response, {
+        status: 409,
+        code: "RUN_ALREADY_ACCEPTED",
+        message: "This run has already been accepted.",
+      });
+      return;
+    }
+
+    let startedRunId: string;
     try {
-      ({ runId } = this.options.registry.start({
+      ({ runId: startedRunId } = this.options.registry.start({
         conversationId,
-        input: parsed.data.input,
-        ...(parsed.data.maxSteps === undefined
+        input: body.input,
+        ...(body.maxSteps === undefined
           ? {}
-          : { maxSteps: parsed.data.maxSteps }),
+          : { maxSteps: body.maxSteps }),
+        ...(body.attachments === undefined
+          ? {}
+          : {
+              runId,
+              attachments: await validateAttachments(body.attachments),
+            }),
       }));
     } catch (error) {
       if (error instanceof ConversationNotFoundError) {
         writeConversationNotFound(response);
+        return;
+      }
+      if (error instanceof RunAlreadyAcceptedError) {
+        writeHttpError(response, {
+          status: 409,
+          code: "RUN_ALREADY_ACCEPTED",
+          message: "This run has already been accepted.",
+        });
+        return;
+      }
+      if (error instanceof AttachmentValidationError) {
+        writeHttpError(response, {
+          status: 422,
+          code: "ATTACHMENT_INVALID",
+          message: "One or more attachments are invalid.",
+        });
         return;
       }
       if (error instanceof ConversationBusyError) {
@@ -115,7 +208,7 @@ export class ConversationRunSseRoute {
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
-      "X-Run-Id": runId,
+      "X-Run-Id": startedRunId,
     });
     response.flushHeaders();
 
@@ -123,16 +216,26 @@ export class ConversationRunSseRoute {
     const watcher = watchClientDisconnect(request, response);
     try {
       const iterable = this.options.registry.subscribe(
-        runId,
+        startedRunId,
         0,
         watcher.signal,
       );
       for await (const event of iterable) {
-        await writeSseEvent(response, event, watcher.signal, runId);
+        await writeSseEvent(response, event, watcher.signal, startedRunId);
       }
       if (!response.destroyed) response.end();
     } finally {
       watcher.release();
     }
   }
+}
+
+export type { ParsedRunRequest };
+
+function nonImageJsonBytes(body: ParsedRunRequest): number {
+  const nonImage = {
+    input: body.input,
+    ...(body.maxSteps === undefined ? {} : { maxSteps: body.maxSteps }),
+  };
+  return Buffer.byteLength(JSON.stringify(nonImage), "utf8");
 }

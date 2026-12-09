@@ -129,6 +129,19 @@ export function initializeSqliteSchema(database: DatabaseSync): void {
         UNIQUE (conversation_id, covered_through_seq)
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS turn_attachments (
+        id TEXT NOT NULL PRIMARY KEY,
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 3),
+        filename TEXT NOT NULL CHECK (length(filename) BETWEEN 1 AND 255),
+        media_type TEXT NOT NULL CHECK (media_type IN ('image/jpeg', 'image/png')),
+        width INTEGER NOT NULL CHECK (width BETWEEN 1 AND 8192),
+        height INTEGER NOT NULL CHECK (height BETWEEN 1 AND 8192),
+        data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 5242880),
+        CHECK (width * height <= 16777216),
+        UNIQUE (turn_id, position)
+      ) STRICT;
+
       CREATE TABLE IF NOT EXISTS sub_agent_runs (
         id TEXT PRIMARY KEY,
         parent_run_id TEXT NOT NULL

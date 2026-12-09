@@ -5,6 +5,7 @@ import type {
   ConversationTurn,
   RunUsageTotals,
   SubAgentRun,
+  ConversationAttachment,
 } from "./run-client";
 import { describeSubAgent } from "./pending-interactions";
 import {
@@ -16,7 +17,11 @@ import {
 
 export interface ConversationTurnState {
   id: string;
+  /** 归属会话 ID，用于拼接附件原图地址。 */
+  conversationId: string;
   userMessage: string;
+  /** 用户消息的图片附件，按上传顺序；本地发送的消息使用预览地址。 */
+  attachments: ConversationAttachment[];
   run: RunState;
   /** 本 Turn 内每个 agent 调用的子 Run 轨迹，按父 Run 的 toolCallId 索引。 */
   subAgentRuns: Record<string, RunState>;
@@ -44,7 +49,13 @@ export type ConversationAction =
   /** 根据接口返回的会话详情，恢复各轮对话、父子 Run 和累计用量。 */
   | { type: "hydrate"; conversation: ConversationDetail }
   /** 在界面中新增一轮用户消息，并将该轮标记为运行中。 */
-  | { type: "start"; turnId: string; userMessage: string }
+  | {
+      type: "start";
+      turnId: string;
+      conversationId: string;
+      userMessage: string;
+      attachments: ConversationAttachment[];
+    }
   /** 应用一条实时或回放事件；source 指明子任务归属，省略时更新父任务。 */
   | {
       type: "event";
@@ -120,7 +131,9 @@ export function conversationReducer(
         ...state.turns,
         {
           id: action.turnId,
+          conversationId: action.conversationId,
           userMessage: action.userMessage,
+          attachments: action.attachments,
           run: runReducer(initialRunState, { type: "start" }),
           subAgentRuns: {},
           subAgentDescriptions: {},
@@ -322,7 +335,9 @@ export function subAgentDescription(
 export function hydrateConversation(
   conversation: ConversationDetail,
 ): ConversationState {
-  const turns = conversation.turns.map(hydrateTurn);
+  const turns = conversation.turns.map((turn) =>
+    hydrateTurn(turn, conversation.id)
+  );
   const lastTurn = turns.at(-1);
   const persistedRunningUsage = conversation.turns
     .flatMap((turn) => turn.runs)
@@ -348,14 +363,20 @@ function hydrateSteering(run: ConversationRun): SteeringTrace[] {
   }));
 }
 
-function hydrateTurn(turn: ConversationTurn): ConversationTurnState {
+function hydrateTurn(
+  turn: ConversationTurn,
+  conversationId: string,
+): ConversationTurnState {
+  const attachments = turn.attachments ?? [];
   const run = turn.runs.at(-1);
   const answer = turn.assistantMessage ?? "";
   const answerStatus = answer === "" ? "idle" : "completed";
   if (run === undefined) {
     return {
       id: turn.id,
+      conversationId,
       userMessage: turn.userMessage,
+      attachments,
       run: { ...initialRunState },
       subAgentRuns: {},
       subAgentDescriptions: {},
@@ -364,7 +385,9 @@ function hydrateTurn(turn: ConversationTurn): ConversationTurnState {
   if (run.status === "completed") {
     return {
       id: turn.id,
+      conversationId,
       userMessage: turn.userMessage,
+      attachments,
       subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
       subAgentDescriptions: describeSubAgentRuns(run.subAgentRuns),
       run: {
@@ -382,7 +405,9 @@ function hydrateTurn(turn: ConversationTurn): ConversationTurnState {
   if (run.status === "cancelled") {
     return {
       id: turn.id,
+      conversationId,
       userMessage: turn.userMessage,
+      attachments,
       subAgentRuns: cancelRunningSubAgents(hydrateSubAgentRuns(run.subAgentRuns)),
       subAgentDescriptions: describeSubAgentRuns(run.subAgentRuns),
       run: {
@@ -402,7 +427,9 @@ function hydrateTurn(turn: ConversationTurn): ConversationTurnState {
     // （running 的 Run 在数据库里还没有 transcript，基本只有用户消息）先渲染。
     return {
       id: turn.id,
+      conversationId,
       userMessage: turn.userMessage,
+      attachments,
       subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
       subAgentDescriptions: describeSubAgentRuns(run.subAgentRuns),
       run: {
@@ -419,7 +446,9 @@ function hydrateTurn(turn: ConversationTurn): ConversationTurnState {
   }
   return {
     id: turn.id,
+    conversationId,
     userMessage: turn.userMessage,
+    attachments,
     subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
     subAgentDescriptions: describeSubAgentRuns(run.subAgentRuns),
     run: {

@@ -1,4 +1,5 @@
 import { AgentEventType, type AgentEvent, type RunSnapshotData } from "../agent-events.js";
+import type { ValidatedAttachment } from "../attachments.js";
 import type { StartedConversationRun, SubAgentRunHandle } from "./conversation-run-service.js";
 import {
   RunEventLog,
@@ -13,6 +14,10 @@ export interface StartRunCommand {
   readonly conversationId: string;
   readonly input: string;
   readonly maxSteps?: number;
+  /** 客户端生成的 Run ID；仅图文提交携带，用于幂等去重。 */
+  readonly runId?: string;
+  /** 已校验的图片附件；有附件时走带附件的事务入口。 */
+  readonly attachments?: readonly ValidatedAttachment[];
 }
 
 export type RunActivityState = "running" | "awaiting_interaction" | "waiting_sub_agents" | "ended";
@@ -72,6 +77,8 @@ export interface RunRegistryDeps {
       readonly conversationId: string;
       readonly input: string;
       readonly maxSteps?: number;
+      readonly runId?: string;
+      readonly attachments?: readonly ValidatedAttachment[];
       readonly signal: AbortSignal;
     }): StartedConversationRun;
   };
@@ -118,6 +125,10 @@ export class RunRegistry {
         ...(command.maxSteps === undefined
           ? {}
           : { maxSteps: command.maxSteps }),
+        ...(command.runId === undefined ? {} : { runId: command.runId }),
+        ...(command.attachments === undefined
+          ? {}
+          : { attachments: command.attachments }),
         signal: controller.signal,
       });
     } catch (error) {

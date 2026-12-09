@@ -3,6 +3,7 @@ import {
   createProviderFromEnvironment,
   type SandboxRunnerFactory,
 } from "./runtime.js";
+import { resolveSupportsImageInput } from "./application/image-input-policy.js";
 import { createAgentServer } from "./server.js";
 import { initializeServiceProcessManager } from "./service-process-bootstrap.js";
 import {
@@ -183,6 +184,8 @@ export async function startAgentServer(
       workspaceRuntimeProvider,
       loadWorkspaceInstructions,
       loadStopHookConfig,
+      loadAttachment: (attachmentId) =>
+        conversationStore.loadAttachment(attachmentId),
       async discoverWorkspaceSkills(canonicalWorkspaceRoot) {
         const registry = await discoverWorkspaceSkills(canonicalWorkspaceRoot, {
           homeDir: homedir(),
@@ -226,8 +229,10 @@ export async function startAgentServer(
     await bridge.start();
     const controller = new AgentController({
       conversationService,
+      conversationStore,
       conversationRunService,
       registry: runRegistry,
+      supportsImageInput: resolveSupportsImageInput(provider),
       interactionBroker,
       steeringQueue,
       getActiveRunId: (conversationId) =>

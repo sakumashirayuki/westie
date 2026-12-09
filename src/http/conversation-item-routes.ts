@@ -30,6 +30,8 @@ export interface ConversationItemRoutesOptions {
   readonly allowedOrigin?: string;
   /** 详情装饰 `larkBound` 字段；缺省时不查绑定（false）。 */
   readonly larkBindingStore?: LarkBindingStore;
+  /** 当前 Provider 与模型是否支持图片输入；缺省视为 false。 */
+  readonly supportsImageInput?: boolean;
 }
 
 /**
@@ -90,7 +92,11 @@ export class ConversationItemRoutes {
       const larkBound = this.options.larkBindingStore?.findByConversationId(
         conversationId,
       ) !== undefined;
-      writeJson(response, 200, { ...conversation, larkBound });
+      writeJson(response, 200, {
+        ...conversation,
+        larkBound,
+        supportsImageInput: this.options.supportsImageInput === true,
+      });
     } catch (error) {
       if (error instanceof ConversationNotFoundError) {
         writeConversationNotFound(response);

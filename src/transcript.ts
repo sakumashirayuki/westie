@@ -96,6 +96,12 @@ export type TranscriptMessage =
   | {
       readonly role: "user";
       readonly content: string;
+      /** 本轮开场用户消息携带的图片附件 ID，顺序与上传一致。 */
+      readonly attachmentIds: readonly string[];
+    }
+  | {
+      readonly role: "user";
+      readonly content: string;
       /** harness 自动交付的子任务结果。 */
       readonly source: "sub_agent";
       readonly subAgentRunId: string;
@@ -136,6 +142,11 @@ export const transcriptMessageSchema: z.ZodType<TranscriptMessage> = z.union([
   z.strictObject({
     role: z.literal("user"),
     content: z.string(),
+  }),
+  z.strictObject({
+    role: z.literal("user"),
+    content: z.string(),
+    attachmentIds: z.array(z.string().min(1)).min(1),
   }),
   z.strictObject({
     role: z.literal("user"),

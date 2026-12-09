@@ -72,6 +72,14 @@ export interface ProviderRequest {
   readonly tools: readonly Tool[];
   readonly maxOutputTokens?: number;
   readonly signal?: AbortSignal;
+  /** 按附件 UUID 索引的内存图片映射，供 adapter 在请求边界生成图片内容项。 */
+  readonly attachments?: ReadonlyMap<string, ProviderAttachment>;
+}
+
+/** 服务端校验后的图片字节；UUID 映射只存在一次模型请求内部。 */
+export interface ProviderAttachment {
+  readonly mediaType: string;
+  readonly data: Buffer;
 }
 
 export interface LlmProvider {

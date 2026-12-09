@@ -23,6 +23,7 @@ import {
   validateTranscriptBatches,
 } from "../transcript.js";
 import type { Tool } from "../tools.js";
+import type { ProviderAttachment } from "../provider-protocol.js";
 import { classifyProviderError } from "./provider-errors.js";
 import { StreamAttempt } from "./stream-attempt.js";
 import {
@@ -108,6 +109,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
   readonly model: string;
   readonly contextWindowTokens?: number;
   readonly maxOutputTokens?: number;
+  readonly imageInputKind = "chat_completions" as const;
   readonly #createStreamingChatCompletion: CreateStreamingChatCompletion;
   readonly #extraRequestBody: Readonly<Record<string, unknown>>;
   readonly #transientFinishReasons: ReadonlySet<string>;
@@ -169,7 +171,11 @@ export class OpenAICompatibleProvider implements LlmProvider {
       STREAM_IDLE_TIMEOUT_MS,
       "OpenAICompatible",
     );
-    const messages = createMessages(request.systemPrompt, request.transcript);
+    const messages = createMessages(
+      request.systemPrompt,
+      request.transcript,
+      request.attachments,
+    );
     try {
       const stream = await this.#createStreamingChatCompletion(
         {
@@ -385,6 +391,7 @@ function validateOptionalPositiveInteger(
 function createMessages(
   systemPrompt: string,
   transcript: readonly TranscriptMessage[],
+  attachments?: ReadonlyMap<string, ProviderAttachment>,
 ): ChatCompletionMessageParam[] {
   validateTranscriptBatches(transcript);
   return [
@@ -399,7 +406,20 @@ function createMessages(
             content = serializeStopHookResultForModel(message);
           }
         }
-        return [{ role: "user", content }];
+        const imageItems = ("attachmentIds" in message
+          ? message.attachmentIds
+          : []
+        )
+          .map((id) => chatImagePart(id, attachments))
+          .filter((item): item is NonNullable<typeof item> => item !== undefined);
+        if (imageItems.length === 0) {
+          return [{ role: "user", content }];
+        }
+        const parts = [
+          ...(content === "" ? [] : [{ type: "text" as const, text: content }]),
+          ...imageItems,
+        ];
+        return [{ role: "user", content: parts }];
       }
       if (message.role === "tool") {
         return message.results.map(({ toolCallId, result }) => ({
@@ -437,4 +457,19 @@ function createTools(tools: readonly Tool[]): ChatCompletionTool[] {
       strict: false,
     },
   }));
+}
+
+function chatImagePart(
+  id: string,
+  attachments: ReadonlyMap<string, ProviderAttachment> | undefined,
+) {
+  const attachment = attachments?.get(id);
+  if (attachment === undefined) return undefined;
+  return {
+    type: "image_url" as const,
+    image_url: {
+      url: `data:${attachment.mediaType};base64,${attachment.data.toString("base64")}`,
+      detail: "high" as const,
+    },
+  };
 }

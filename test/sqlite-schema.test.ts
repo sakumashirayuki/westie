@@ -536,3 +536,50 @@ async function withTemporaryDatabase(
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+test("turn attachments enforce turn ownership, order, and pixel limits", async () => {
+  await withTemporaryDatabase((database) => {
+    initializeSqliteSchema(database);
+    database.exec(`
+      INSERT INTO conversations (
+        id, revision, workspace_root, execution_mode, active_run_id, created_at, updated_at
+      ) VALUES ('conversation', 0, '/workspace', 'workspace_sandbox', NULL, 'now', 'now');
+      INSERT INTO turns (
+        id, conversation_id, position, user_message, opening_seq, status, created_at, updated_at
+      ) VALUES ('turn', 'conversation', 0, 'question', 0, 'running', 'now', 'now');
+      INSERT INTO runs (id, turn_id, attempt, status, created_at, updated_at)
+      VALUES ('run', 'turn', 1, 'running', 'now', 'now');
+    `);
+    const insert = database.prepare(`
+      INSERT INTO turn_attachments (
+        id, turn_id, position, filename, media_type, width, height, data
+      ) VALUES ($id, $turnId, $position, $filename, $mediaType, $width, $height, $data)
+    `);
+    const blob = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    insert.run({
+      "$id": "att-1", "$turnId": "turn", "$position": 0,
+      "$filename": "pixel.png", "$mediaType": "image/png",
+      "$width": 1, "$height": 1, "$data": blob,
+    });
+    assert.throws(() => insert.run({
+      "$id": "att-2", "$turnId": "turn", "$position": 0,
+      "$filename": "dup.png", "$mediaType": "image/png",
+      "$width": 1, "$height": 1, "$data": blob,
+    }), /UNIQUE constraint failed/);
+    assert.throws(() => insert.run({
+      "$id": "att-3", "$turnId": "turn", "$position": 1,
+      "$filename": "wide.png", "$mediaType": "image/png",
+      "$width": 8192, "$height": 2049, "$data": blob,
+    }), /CHECK constraint failed/);
+    assert.throws(() => insert.run({
+      "$id": "att-4", "$turnId": "missing", "$position": 0,
+      "$filename": "orphan.png", "$mediaType": "image/png",
+      "$width": 1, "$height": 1, "$data": blob,
+    }), /FOREIGN KEY constraint failed/);
+    database.exec("DELETE FROM conversations WHERE id = 'conversation'");
+    assert.equal(
+      database.prepare("SELECT COUNT(*) AS n FROM turn_attachments").get()?.n,
+      0,
+    );
+  });
+});

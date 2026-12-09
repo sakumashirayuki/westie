@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { RunEventSource } from "../run-stream.js";
+import type { ValidatedAttachment } from "../attachments.js";
 
 import {
   AgentEventType,
@@ -46,6 +47,10 @@ export interface StartConversationRunCommand {
   readonly input: string;
   readonly maxSteps?: number;
   readonly signal?: AbortSignal;
+  /** 客户端生成的 Run ID；仅图文提交携带，用于幂等去重。 */
+  readonly runId?: string;
+  /** 已校验的图片附件；有附件时走带附件的事务入口。 */
+  readonly attachments?: readonly ValidatedAttachment[];
 }
 
 /**
@@ -106,6 +111,10 @@ export interface ConversationRunServiceOptions {
   readonly compactionRecentPairs?: number;
   readonly steeringSource?: (runId: string) => SteeringSource;
   readonly toolGrantStore?: ToolGrantStore;
+  /** 模型请求边界按附件 ID 加载图片字节；缺省时带图消息无法进入模型请求。 */
+  readonly loadAttachment?: (
+    attachmentId: string,
+  ) => { readonly mediaType: string; readonly data: Buffer } | undefined;
   /**
    * 每个 Run 开始时拉取本 workspace 的 MCP 工具（已包成 Tool，名字互不重复）；
    * 返回 undefined 表示没有 MCP 工具。抛出错误时 Run 照常跑，只是没有 MCP 工具。
@@ -129,12 +138,19 @@ export class ConversationRunService {
   startRun(
     command: StartConversationRunCommand,
   ): StartedConversationRun {
-    const runId = randomUUID();
-    const begunRun = this.options.conversationStore.beginRun(
-      command.conversationId,
-      command.input,
-      runId,
-    );
+    const runId = command.runId ?? randomUUID();
+    const begunRun = command.attachments === undefined
+      ? this.options.conversationStore.beginRun(
+          command.conversationId,
+          command.input,
+          runId,
+        )
+      : this.options.conversationStore.beginRunWithAttachments(
+          command.conversationId,
+          command.input,
+          runId,
+          command.attachments,
+        );
     const prepared = this.#prepareRun(command, runId, begunRun);
 
     return {
@@ -561,6 +577,9 @@ export class ConversationRunService {
       ...(this.options.compactionRecentPairs === undefined
         ? {}
         : { compactionRecentPairs: this.options.compactionRecentPairs }),
+      ...(this.options.loadAttachment === undefined
+        ? {}
+        : { loadAttachment: this.options.loadAttachment }),
     });
   }
 

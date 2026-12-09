@@ -1,4 +1,5 @@
 import type { TranscriptMessage } from "../transcript.js";
+import type { ValidatedAttachment } from "../attachments.js";
 import type { RunModelCall, RunUsageTotals } from "../run-usage.js";
 import type {
   ConversationSummaryView,
@@ -31,6 +32,15 @@ export interface BegunConversationRun {
   readonly projectRoot: string | null;
   /** 会话工作目录的已知类型；历史会话可能为 null。 */
   readonly workspaceKind: StoredWorkspaceKind | null;
+}
+
+/** 详情读取时按轮次返回的附件展示元数据；原始字节由附件 GET 单独返回。 */
+export interface ConversationAttachmentView {
+  readonly id: string;
+  readonly name: string;
+  readonly mediaType: string;
+  readonly width: number;
+  readonly height: number;
 }
 
 export interface StoredRunUsage {
@@ -163,6 +173,32 @@ export interface ConversationStore {
     runId: string,
     attempt?: number,
   ): BegunConversationRun;
+  /**
+   * 在同一个事务里创建轮次、Run、开场用户消息与全部附件。附件按传入顺序
+   * 从 position 0 开始写入，并生成对应的 attachmentIds 写进开场转录消息。
+   * 同一 `runId` 已归属当前会话时抛 `RunAlreadyAcceptedError`。
+   */
+  beginRunWithAttachments(
+    conversationId: string,
+    input: string,
+    runId: string,
+    attachments: readonly ValidatedAttachment[],
+  ): BegunConversationRun;
+  /** 会话详情读取各轮附件元数据；没有附件的轮次不携带该字段。 */
+  listTurnAttachments(
+    conversationId: string,
+  ): Map<string, readonly ConversationAttachmentView[]>;
+  /** 按附件 ID 校验会话归属并返回原始字节与展示 MIME。 */
+  readAttachment(
+    conversationId: string,
+    attachmentId: string,
+  ): { readonly mediaType: string; readonly data: Buffer } | undefined;
+  /** 按附件 ID 返回图片字节与媒体类型；用于模型请求边界加载。 */
+  loadAttachment(
+    attachmentId: string,
+  ): { readonly mediaType: string; readonly data: Buffer } | undefined;
+  /** 以 `runs.id` 主键判断该 Run 是否已归属给定会话。 */
+  isRunAccepted(conversationId: string, runId: string): boolean;
   recordRunSystemPrompt(
     conversationId: string,
     turnId: string,

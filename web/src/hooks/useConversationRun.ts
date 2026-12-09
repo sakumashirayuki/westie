@@ -1,4 +1,4 @@
-import { useCallback, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
 import {
   conversationReducer,
@@ -18,8 +18,16 @@ import {
   steerConversationRun,
   streamConversationRun,
   subscribeConversationRun,
+  type ConversationAttachment,
   type ConversationDetail,
 } from "../run-client";
+import {
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  releaseAttachmentDraft,
+  readAttachments,
+  toTurnAttachments,
+  type AttachmentDraft,
+} from "../attachments";
 
 import { useRunInteractions } from "./useRunInteractions";
 
@@ -28,6 +36,7 @@ interface ActiveRun {
   turnId: string;
   conversationId: string;
   runId?: string;
+  accepted: boolean;
   lastSeq: number;
   terminated: boolean;
   undeliveredSteering: { seq: number; content: string }[];
@@ -45,8 +54,19 @@ export function useConversationRun(onRunSettled: () => void) {
   );
   const [stopping, setStopping] = useState(false);
   const [subAgentStopError, setSubAgentStopError] = useState<string | undefined>();
+  const [attachments, setAttachments] = useState<AttachmentDraft[]>([]);
+  const [attachmentFailures, setAttachmentFailures] = useState<string[]>([]);
+  // 已发送的消息在会话状态重置前继续使用这些预览地址。
+  const submittedAttachmentPreviews = useRef(new Set<string>());
+  const draftText = useRef("");
   const activeRef = useRef<ActiveRun | null>(null);
   const interactions = useRunInteractions(isActive);
+
+  const releaseSubmittedAttachmentPreviews = useCallback(() => {
+    submittedAttachmentPreviews.current.forEach((url) => URL.revokeObjectURL(url));
+    submittedAttachmentPreviews.current.clear();
+  }, []);
+  useEffect(() => releaseSubmittedAttachmentPreviews, [releaseSubmittedAttachmentPreviews]);
 
   const activeTurn = state.turns.find(
     (turn) => turn.id === state.activeTurnId,
@@ -69,47 +89,130 @@ export function useConversationRun(onRunSettled: () => void) {
     interactions.reset();
   }
 
+  function clearDraft(): void {
+    for (const attachment of attachments) releaseAttachmentDraft(attachment);
+    setAttachments([]);
+    setInput("");
+    setAttachmentFailures([]);
+    draftText.current = "";
+  }
+
+  /** 从文件选择器读取并预览图片；仅预览校验，服务端仍会做最终校验。 */
+  function selectImages(files: readonly File[]): void {
+    void readAttachments(files).then(({ attachments: added, failures }) => {
+      setAttachments((current) => {
+        const available = MAX_ATTACHMENTS_PER_MESSAGE - current.length;
+        const accepted = available <= 0 ? [] : added.slice(0, available);
+        const overflow = available <= 0 ? added : added.slice(available);
+        for (const item of overflow) {
+          releaseAttachmentDraft(item);
+          failures.push({
+            name: item.name,
+            reason: `每条消息最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片。`,
+          });
+        }
+        setAttachmentFailures(failures.map((failure) =>
+          `${failure.name}：${failure.reason}`
+        ));
+        return [...current, ...accepted];
+      });
+    });
+  }
+
+  function removeAttachment(index: number): void {
+    setAttachments((current) => {
+      const target = current[index];
+      if (target !== undefined) releaseAttachmentDraft(target);
+      return current.filter((_, currentIndex) => currentIndex !== index);
+    });
+  }
+
   function reset(): void {
     clearActiveRun();
+    clearDraft();
+    releaseSubmittedAttachmentPreviews();
     dispatch({ type: "reset" });
   }
 
   function hydrate(conversation: ConversationDetail): void {
     clearActiveRun();
+    clearDraft();
+    releaseSubmittedAttachmentPreviews();
     dispatch({ type: "hydrate", conversation });
   }
 
   function start(conversationId: string, blocked: boolean): void {
     const trimmed = input.trim();
-    if (!trimmed || blocked || activeRef.current !== null) return;
+    const draft = [...attachments];
+    if ((!trimmed && draft.length === 0) || blocked || activeRef.current !== null) {
+      return;
+    }
+    draftText.current = trimmed;
 
     const turnId = crypto.randomUUID();
+    const runId = draft.length === 0 ? undefined : crypto.randomUUID();
     const controller = new AbortController();
     setStopping(false);
     activeRef.current = {
       controller,
       turnId,
       conversationId,
+      runId,
+      accepted: false,
       lastSeq: 0,
       terminated: false,
       undeliveredSteering: [],
       appliedSteering: new Set(),
     };
-    dispatch({ type: "start", turnId, userMessage: trimmed });
+    dispatch({
+      type: "start",
+      turnId,
+      conversationId,
+      userMessage: trimmed,
+      attachments: toTurnAttachments(draft),
+    });
     setInput("");
-    void executeRun(conversationId, trimmed, turnId, controller);
+    draftText.current = "";
+    for (const attachment of draft) {
+      submittedAttachmentPreviews.current.add(attachment.previewUrl);
+    }
+    setAttachments((current) =>
+      current.filter((attachment) => !draft.includes(attachment)),
+    );
+    void executeRun(
+      conversationId,
+      trimmed,
+      runId,
+      draft,
+      turnId,
+      controller,
+    );
   }
 
   async function executeRun(
     conversationId: string,
     input: string,
+    runId: string | undefined,
+    draft: readonly AttachmentDraft[],
     turnId: string,
     controller: AbortController,
   ): Promise<void> {
     try {
       await streamConversationRun(
         conversationId,
-        { input },
+        {
+          input,
+          ...(draft.length === 0
+            ? {}
+            : {
+                runId,
+                attachments: draft.map(({ data, mediaType, name }) => ({
+                  data,
+                  mediaType,
+                  name,
+                })),
+              }),
+        },
         {
           signal: controller.signal,
           onEvent: (event, source) => {
@@ -117,10 +220,11 @@ export function useConversationRun(onRunSettled: () => void) {
               handleEvent(turnId, event, source);
             }
           },
-          onRunId: (runId) => {
+          onRunId: (receivedRunId) => {
             const active = activeRef.current;
             if (active !== null && active.controller === controller) {
-              active.runId = runId;
+              active.runId = receivedRunId;
+              active.accepted = true;
             }
           },
           onStreamSeq: (seq) => {
@@ -134,29 +238,30 @@ export function useConversationRun(onRunSettled: () => void) {
       if (error instanceof AgentRunError) return;
       const active = activeRef.current;
       if (active !== null && active.controller === controller) {
-        // 首条事件前断线：runId 仍应为 undefined（无 X-Run-Id），重新 GET 会话
-        // 按数据库状态渲染。
-        if (active.runId === undefined) {
-          failTurn(turnId, {
-            kind: "transport",
-            message: "无法连接到 Agent 服务。",
-          });
-          finishActive();
+        if (active.accepted) {
+          await resumeWithReconnect(active, (snapshot) =>
+            subscribeConversationRun(active.conversationId, active.runId!, {
+              signal: active.controller.signal,
+              ...(snapshot === true ? { snapshot: true } : { after: active.lastSeq }),
+              onEvent: (event, source) => {
+                if (activeRef.current === active) {
+                  handleEvent(active.turnId, event, source);
+                }
+              },
+              onStreamSeq: (seq) => { if (activeRef.current === active) active.lastSeq = seq; },
+              onSnapshot: (snapshot) => dispatch({ type: "snapshot", turnId: active.turnId, snapshot }),
+            })
+          );
           return;
         }
-        await resumeWithReconnect(active, (snapshot) =>
-          subscribeConversationRun(active.conversationId, active.runId!, {
-            signal: active.controller.signal,
-            ...(snapshot === true ? { snapshot: true } : { after: active.lastSeq }),
-            onEvent: (event, source) => {
-              if (activeRef.current === active) {
-                handleEvent(active.turnId, event, source);
-              }
-            },
-            onStreamSeq: (seq) => { if (activeRef.current === active) active.lastSeq = seq; },
-            onSnapshot: (snapshot) => dispatch({ type: "snapshot", turnId: active.turnId, snapshot }),
-          })
-        );
+        // 响应头前断线，提交结果未知：恢复草稿并释放该 Turn，随后按会话详情
+        // 判断服务端是否已经接受；已接受的用户消息只显示一次。
+        dispatch({
+          type: "fail",
+          turnId,
+          error: restoreDraftWithTransportError(),
+        });
+        finishActive();
         return;
       }
       failTurn(
@@ -276,6 +381,21 @@ export function useConversationRun(onRunSettled: () => void) {
     onRunSettled();
   }
 
+  /** 未确认的提交失败时把草稿原样放回输入区，用户可直接重试。 */
+  function restoreDraftWithTransportError(): {
+    kind: "transport";
+    message: string;
+  } {
+    setInput((current) =>
+      current.trim() === "" ? draftText.current : `${draftText.current}\n\n${current}`
+    );
+    draftText.current = "";
+    return {
+      kind: "transport",
+      message: "提交结果未知，已保留草稿，请确认后重试。",
+    };
+  }
+
   function handleEvent(turnId: string, event: AgentEvent, source?: RunEventSource["subAgent"]): void {
     dispatch({ type: "event", turnId, event, source });
     const active = activeRef.current;
@@ -382,6 +502,7 @@ export function useConversationRun(onRunSettled: () => void) {
         turnId,
         conversationId,
         runId,
+        accepted: true,
         lastSeq: 0,
         terminated: false,
         undeliveredSteering: [],
@@ -470,6 +591,11 @@ export function useConversationRun(onRunSettled: () => void) {
     canSteer,
     isActive,
     isStopping,
+    attachments,
+    attachmentFailures,
+    setAttachments,
+    selectImages,
+    removeAttachment,
     reset,
     hydrate,
     start,

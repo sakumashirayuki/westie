@@ -54,7 +54,7 @@ const serviceToolInputSchema = z.discriminatedUnion("action", [
   statusSchema,
   logsSchema,
   stopSchema,
-]);
+]).meta({ type: "object" });
 
 type ServiceToolInput = z.infer<typeof serviceToolInputSchema>;
 
