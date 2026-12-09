@@ -1,4 +1,4 @@
-import type { ConversationAttachment } from "./run-client";
+import type { ConversationAttachment, RunAttachment } from "./run-client";
 
 export const MAX_ATTACHMENTS_PER_MESSAGE = 4;
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
@@ -97,6 +97,21 @@ export function toTurnAttachments(
     height: draft.height,
     previewUrl: draft.previewUrl,
   }));
+}
+
+export function toRunAttachments(drafts: readonly AttachmentDraft[]): RunAttachment[] {
+  return drafts.map(({ data, mediaType, name }) => ({ data, mediaType, name }));
+}
+
+export function sameAttachmentContent(
+  left: readonly AttachmentDraft[],
+  right: readonly AttachmentDraft[],
+): boolean {
+  return left.length === right.length && left.every(({ name, mediaType, data }, index) => {
+    const attachment = right[index];
+    return attachment !== undefined && name === attachment.name &&
+      mediaType === attachment.mediaType && data === attachment.data;
+  });
 }
 
 export function releaseAttachmentDraft(draft: AttachmentDraft): void {

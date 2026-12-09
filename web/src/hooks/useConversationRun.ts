@@ -18,17 +18,16 @@ import {
   steerConversationRun,
   streamConversationRun,
   subscribeConversationRun,
-  type ConversationAttachment,
   type ConversationDetail,
 } from "../run-client";
 import {
-  MAX_ATTACHMENTS_PER_MESSAGE,
-  releaseAttachmentDraft,
-  readAttachments,
+  sameAttachmentContent,
+  toRunAttachments,
   toTurnAttachments,
   type AttachmentDraft,
 } from "../attachments";
 
+import { useConversationAttachments } from "./useConversationAttachments";
 import { useRunInteractions } from "./useRunInteractions";
 
 interface ActiveRun {
@@ -42,7 +41,7 @@ interface ActiveRun {
   undeliveredSteering: { seq: number; content: string }[];
   appliedSteering: Set<number>;
   submittedInput: string;
-  submittedAttachments: AttachmentDraft[];
+  submittedAttachments: readonly AttachmentDraft[];
 }
 
 const RECONNECT_BACKOFF_MS = [500, 1_000, 2_000, 4_000];
@@ -57,41 +56,20 @@ export function useConversationRun(onRunSettled: () => void) {
   const [stopping, setStopping] = useState(false);
   const [canSteer, setCanSteer] = useState(false);
   const [subAgentStopError, setSubAgentStopError] = useState<string | undefined>();
-  const [attachments, setAttachments] = useState<AttachmentDraft[]>([]);
-  const attachmentsRef = useRef<AttachmentDraft[]>([]);
-  const [attachmentFailures, setAttachmentFailures] = useState<string[]>([]);
-  const [readingAttachments, setReadingAttachments] = useState(false);
-  const pendingAttachmentReads = useRef(0);
-  // 已发送的消息在会话状态重置前继续使用这些预览地址。
-  const submittedAttachmentPreviews = useRef(new Set<string>());
-  const attachmentReadEpoch = useRef(0);
+  const attachmentDrafts = useConversationAttachments();
   const retrySubmission = useRef<{
     turnId: string;
     idempotencyKey: string;
     input: string;
-    attachments: AttachmentDraft[];
+    attachments: readonly AttachmentDraft[];
   } | undefined>(undefined);
   const activeRef = useRef<ActiveRun | null>(null);
   const interactions = useRunInteractions(isActive);
 
-  const releaseSubmittedAttachmentPreviews = useCallback(() => {
-    submittedAttachmentPreviews.current.forEach((url) => URL.revokeObjectURL(url));
-    submittedAttachmentPreviews.current.clear();
-  }, []);
-  const releaseDraftAttachmentPreviews = useCallback(() => {
-    for (const attachment of attachmentsRef.current) {
-      if (!submittedAttachmentPreviews.current.has(attachment.previewUrl)) {
-        releaseAttachmentDraft(attachment);
-      }
-    }
-  }, []);
   useEffect(() => () => {
-    attachmentReadEpoch.current += 1;
     activeRef.current?.controller.abort();
     activeRef.current = null;
-    releaseDraftAttachmentPreviews();
-    releaseSubmittedAttachmentPreviews();
-  }, [releaseDraftAttachmentPreviews, releaseSubmittedAttachmentPreviews]);
+  }, []);
 
   const activeTurn = state.turns.find(
     (turn) => turn.id === state.activeTurnId,
@@ -114,63 +92,15 @@ export function useConversationRun(onRunSettled: () => void) {
     interactions.reset();
   }
 
-  function replaceAttachments(next: AttachmentDraft[]): void {
-    attachmentsRef.current = next;
-    setAttachments(next);
-  }
-
   function clearDraft(): void {
-    attachmentReadEpoch.current += 1;
-    pendingAttachmentReads.current = 0;
-    setReadingAttachments(false);
-    releaseDraftAttachmentPreviews();
-    replaceAttachments([]);
     setInput("");
-    setAttachmentFailures([]);
-  }
-
-  /** 从文件选择器读取并预览图片；仅预览校验，服务端仍会做最终校验。 */
-  function selectImages(files: readonly File[]): void {
-    const epoch = attachmentReadEpoch.current;
-    pendingAttachmentReads.current += 1;
-    setReadingAttachments(true);
-    void readAttachments(files).then(({ attachments: added, failures }) => {
-      if (epoch !== attachmentReadEpoch.current) {
-        for (const item of added) releaseAttachmentDraft(item);
-        return;
-      }
-      const current = attachmentsRef.current;
-      const available = Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - current.length);
-      for (const item of added.slice(available)) {
-        releaseAttachmentDraft(item);
-        failures.push({
-          name: item.name,
-          reason: `每条消息最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 张图片。`,
-        });
-      }
-      replaceAttachments([...current, ...added.slice(0, available)]);
-      setAttachmentFailures(failures.map((failure) => `${failure.name}：${failure.reason}`));
-    }).finally(() => {
-      if (epoch !== attachmentReadEpoch.current) return;
-      pendingAttachmentReads.current -= 1;
-      setReadingAttachments(pendingAttachmentReads.current > 0);
-    });
-  }
-
-  function removeAttachment(index: number): void {
-    const current = attachmentsRef.current;
-    const target = current[index];
-    if (target !== undefined && !submittedAttachmentPreviews.current.has(target.previewUrl)) {
-      releaseAttachmentDraft(target);
-    }
-    replaceAttachments(current.filter((_, currentIndex) => currentIndex !== index));
+    attachmentDrafts.reset();
   }
 
   function reset(): void {
     retrySubmission.current = undefined;
     clearActiveRun();
     clearDraft();
-    releaseSubmittedAttachmentPreviews();
     dispatch({ type: "reset" });
   }
 
@@ -178,23 +108,18 @@ export function useConversationRun(onRunSettled: () => void) {
     retrySubmission.current = undefined;
     clearActiveRun();
     clearDraft();
-    releaseSubmittedAttachmentPreviews();
     dispatch({ type: "hydrate", conversation });
   }
 
   function start(conversationId: string, blocked: boolean): void {
-    if (blocked || activeRef.current !== null || pendingAttachmentReads.current > 0) return;
+    if (blocked || activeRef.current !== null) return;
     const trimmed = input.trim();
-    const draft = attachmentsRef.current;
-    if (!trimmed && draft.length === 0) return;
+    const draft = attachmentDrafts.getReadyDraft();
+    if (draft === undefined || (!trimmed && draft.length === 0)) return;
 
     const retry = retrySubmission.current;
     const sameRetry = retry !== undefined && retry.input === trimmed &&
-      retry.attachments.length === draft.length &&
-      retry.attachments.every(({ name, mediaType, data }, index) => {
-        const attachment = draft[index];
-        return name === attachment?.name && mediaType === attachment.mediaType && data === attachment.data;
-      });
+      sameAttachmentContent(retry.attachments, draft);
     const turnId = sameRetry ? retry.turnId : crypto.randomUUID();
     const idempotencyKey = sameRetry ? retry.idempotencyKey : crypto.randomUUID();
     retrySubmission.current = undefined;
@@ -220,10 +145,7 @@ export function useConversationRun(onRunSettled: () => void) {
       attachments: toTurnAttachments(draft),
     });
     setInput("");
-    for (const attachment of draft) {
-      submittedAttachmentPreviews.current.add(attachment.previewUrl);
-    }
-    replaceAttachments([]);
+    attachmentDrafts.submitDraft();
     void executeRun(
       conversationId,
       trimmed,
@@ -249,15 +171,7 @@ export function useConversationRun(onRunSettled: () => void) {
         {
           input,
           idempotencyKey,
-          ...(draft.length === 0
-            ? {}
-            : {
-                attachments: draft.map(({ data, mediaType, name }) => ({
-                  data,
-                  mediaType,
-                  name,
-                })),
-              }),
+          ...(draft.length === 0 ? {} : { attachments: toRunAttachments(draft) }),
         },
         {
           signal: controller.signal,
@@ -490,7 +404,7 @@ export function useConversationRun(onRunSettled: () => void) {
 
   function restoreSubmittedDraft(active: ActiveRun, idempotencyKey: string): void {
     if (active.submittedInput !== "") restoreInput(active.submittedInput);
-    replaceAttachments([...active.submittedAttachments, ...attachmentsRef.current]);
+    attachmentDrafts.restoreDraft(active.submittedAttachments);
     retrySubmission.current = {
       turnId: active.turnId,
       idempotencyKey,
@@ -703,11 +617,11 @@ export function useConversationRun(onRunSettled: () => void) {
     canSteer,
     isActive,
     isStopping,
-    attachments,
-    attachmentFailures,
-    readingAttachments,
-    selectImages,
-    removeAttachment,
+    attachments: attachmentDrafts.attachments,
+    attachmentFailures: attachmentDrafts.attachmentFailures,
+    readingAttachments: attachmentDrafts.readingAttachments,
+    selectImages: attachmentDrafts.selectImages,
+    removeAttachment: attachmentDrafts.removeAttachment,
     reset,
     hydrate,
     start,
