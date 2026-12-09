@@ -341,35 +341,29 @@ test("reuses the service with an isolated workspace and tool response", async ({
     body: JSON.stringify({ input: "创建 README.md" }),
   });
   expect(response.ok).toBe(true);
+  expect(response.headers.get("x-run-id")).toMatch(/^[\da-f-]{36}$/);
   const events = await response.text();
   expect(events).toContain("event: run.completed");
   expect(await readFile(join(workspacePath, "README.md"), "utf8")).toBe("# 示例\n");
 });
 
-test("preserves the legacy attachment request and duplicate response without a key", async ({ testSession }) => {
+test("rejects client-generated run IDs on submission", async ({ testSession }) => {
   const { url, conversationId } = await testSession.prepare({
-    responses: [{ type: "text", chunks: ["已读取图片"] }],
+    responses: [],
   });
-  const runId = randomUUID();
   const endpoint = `${url}/v1/agent/conversations/${conversationId}/runs:stream`;
-  const request = {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      input: "",
-      runId,
-      attachments: [{ name: pixel.name, mediaType: pixel.mimeType, data: pixel.buffer.toString("base64") }],
-    }),
-  };
-  const first = await fetch(endpoint, request);
-  expect(first.status).toBe(200);
-  expect(first.headers.get("x-run-id")).toBe(runId);
-  expect(await first.text()).toContain("event: run.completed");
-
-  const duplicate = await fetch(endpoint, request);
-  expect(duplicate.status).toBe(409);
-  expect(duplicate.headers.get("x-run-id")).toBeNull();
-  const error = await duplicate.json();
-  expect(error).toMatchObject({ error: { code: "RUN_ALREADY_ACCEPTED" } });
-  expect(error).not.toHaveProperty("runId");
+  const attachment = { name: pixel.name, mediaType: pixel.mimeType, data: pixel.buffer.toString("base64") };
+  for (const body of [
+    { input: "这张图", attachments: [attachment], runId: randomUUID() },
+    { input: "这张图", attachments: [attachment], runId: randomUUID(), idempotencyKey: randomUUID() },
+  ]) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(response.status).toBe(422);
+    expect(response.headers.get("x-run-id")).toBeNull();
+    expect(await response.json()).toMatchObject({ error: { code: "INVALID_REQUEST" } });
+  }
 });

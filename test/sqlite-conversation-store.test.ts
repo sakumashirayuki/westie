@@ -1089,11 +1089,6 @@ test("SQLite store persists attachment rows with the opening message", async () 
       height: 1,
     }]);
     assert.deepEqual(store.readAttachment(conversation.id, "att-1")?.data, png);
-    assert.equal(store.isRunAccepted(conversation.id, "run-attach"), true);
-    assert.throws(
-      () => store.beginRunWithAttachments(conversation.id, "again", "run-attach", []),
-      RunAlreadyAcceptedError,
-    );
 
     database.exec("DELETE FROM conversations WHERE id = '" + conversation.id + "'");
     assert.equal(

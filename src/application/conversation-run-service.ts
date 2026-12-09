@@ -47,8 +47,6 @@ export interface StartConversationRunCommand {
   readonly input: string;
   readonly maxSteps?: number;
   readonly signal?: AbortSignal;
-  /** 客户端生成的 Run ID；仅图文提交携带，用于幂等去重。 */
-  readonly runId?: string;
   readonly idempotencyKey?: string;
   /** 已校验的图片附件；有附件时走带附件的事务入口。 */
   readonly attachments?: readonly ValidatedAttachment[];
@@ -142,7 +140,7 @@ export class ConversationRunService {
   startRun(
     command: StartConversationRunCommand,
   ): StartedConversationRun {
-    const runId = command.idempotencyKey !== undefined ? randomUUID() : command.runId ?? randomUUID();
+    const runId = randomUUID();
     const begunRun = command.attachments === undefined
       ? this.options.conversationStore.beginRun(
           command.conversationId,

@@ -107,8 +107,7 @@ Web / Electron 渲染页面 ── 图文 POST、图片 GET ───── Node
 | `attachments[].name` | 浏览器提交的文件名，只用于展示 | 每项必填。以普通文字渲染。 |
 | `attachments[].mediaType` | 客户端声明的 MIME 类型，服务端用实际文件内容校验 | 每项必填。首版接受 `image/jpeg` 和 `image/png`。 |
 | `attachments[].data` | 原始文件的标准 Base64 字符串 | 每项必填。 |
-| `idempotencyKey` | 客户端为一次发送生成的非空字符串。同一份提交重试时沿用原值。Web 为新发送生成 UUID v4。 | 公共接口可省略。纯文本和图文 Web 请求均填写。 |
-| `runId` | 旧图文客户端发送的 UUID v4。 | 仅兼容未提供 `idempotencyKey` 的旧图文请求。两字段互斥。 |
+| `idempotencyKey` | 客户端为一次发送生成的非空字符串。同一份提交重试时沿用原值。Web 为新发送生成 UUID v4。 | 含图片时必填。纯文本 Web 请求也填写，旧纯文本调用可省略。 |
 | `maxSteps` | 现有调用方选填 | 沿用现有默认和校验。 |
 
 ### 请求校验与模型能力
@@ -121,7 +120,7 @@ Web / Electron 渲染页面 ── 图文 POST、图片 GET ───── Node
 | 图片文件名 | 字符 | 255 | 返回 422 并指出对应文件。 |
 | 启动请求的图文 JSON | MiB | 27 | 边读边计数，超过上限返回 413。4 张最大图片的 Base64 合计约 26.67 MiB。 |
 | 启动请求的非图片 JSON | KiB | 64 | 按 `input` 和 `maxSteps` 的序列化大小计算，超过上限返回 413。 |
-| 幂等键 | 字符 | 128 | 空白键、超限键以及与旧 `runId` 同时出现均返回 422。 |
+| 幂等键 | 字符 | 128 | 空白键、超限键或含图片时缺少键均返回 422。 |
 | 纯文本及其他路由的 JSON | KiB | 64 | 沿用现有 413 处理。 |
 
 `runs:stream` 单独使用扩展读取上限，其他路由继续用现有默认值。纯文本和图文启动请求均校验非图片 JSON 的大小。启动路由通过会话和 Origin 访问检查后查询已受理的键，再按需解码新图片。Base64 按字符集、填充和预估解码大小先做校验；解码结果经 PNG/JPEG 文件签名过滤，再逐张用 `sharp` 校验单边尺寸和总像素并实际解码，保留原始字节。声明类型不受支持、与实际类型不符或解码失败均返回 422。桌面后端依赖沿用现有生产依赖打包流程，在打包验收中验证原生模块可加载。 [sharp 解码选项](https://sharp.pixelplumbing.com/api-constructor/) · [sharp 安装](https://sharp.pixelplumbing.com/install/) · [桌面运行时装配](../../scripts/prepare-desktop.mjs)
@@ -133,7 +132,7 @@ Web / Electron 渲染页面 ── 图文 POST、图片 GET ───── Node
 1. Web 保存本次发送的文字、图片和 `idempotencyKey`。服务端通过会话权限检查后，在校验新图片前查询该会话里的键。查不到时继续校验请求并尝试启动。
 2. 在同一个 SQLite 写事务里再次检查键，然后写入轮次、首个 Run、开场消息和全部附件。该事务保存 `turns.idempotency_key`，同一会话和键的组合只能出现一次。事务提交是受理标志。服务端用该轮 `attempt = 1` 的 Run 作为这次发送的原 Run。
 3. 首次受理时客户端从 `X-Run-Id` 接收 Run ID。连接中断且客户端已有 Run ID 时沿用 `/events` 续传。客户端尚无 Run ID 时，用原键和原样快照重试一次。命中已受理的键时，从 `RUN_ALREADY_ACCEPTED` 响应读取 Run ID 后接入 `/events`。回放记录已过期时，从会话详情恢复原轮次。
-4. 重试也无法确认结果时，保留草稿。手动原样重试沿用原键，编辑后发送使用新键。服务端明确拒绝时，恢复图文草稿并显示服务端错误。服务端已受理后的模型失败和主动停止保留原消息与附件。旧请求省略幂等键时沿用之前的请求与受理规则。
+4. 重试也无法确认结果时，保留草稿。手动原样重试沿用原键，编辑后发送使用新键。服务端明确拒绝时，恢复图文草稿并显示服务端错误。服务端已受理后的模型失败和主动停止保留原消息与附件。旧纯文本请求省略幂等键时沿用之前的受理规则，每次发送由服务端生成 Run ID。
 5. 发送中使用当前草稿缩略图作为本地展示。落库后通过会话详情替换为基于附件 ID 的展示，按 Run ID 合并轮次。刷新和切回会话读取持久化历史。切换会话清空未提交草稿，已发起的请求结果按原会话归属处理。创建的预览 object URL 在移除图片、替换或卸载时释放。
 
 ### 历史图片加载
@@ -293,7 +292,7 @@ Provider 根据 `content` 数组识别文字和图片属于同一条用户消息
 
 ### 关键接入片段
 
-[启动接口](../../src/http/conversation-run-sse-route.ts)校验幂等键与旧 `runId` 互斥，并在返回 `RUN_ALREADY_ACCEPTED` 时给出已受理的 Run ID。
+启动接口拒绝客户端提交的 `runId`，并在返回 `RUN_ALREADY_ACCEPTED` 时给出服务端已受理的 Run ID。 [启动接口](../../src/http/conversation-run-sse-route.ts)
 
 `src/infrastructure/sqlite/sqlite-conversation-store.ts` 中在开场序列化处保留有序引用，`attachmentIds` 来自同一事务插入的附件行。
 

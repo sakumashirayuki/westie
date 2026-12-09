@@ -177,7 +177,7 @@ export interface ConversationStore {
   /**
    * 在同一个事务里创建轮次、Run、开场用户消息与全部附件。附件按传入顺序
    * 从 position 0 开始写入，并生成对应的 attachmentIds 写进开场转录消息。
-   * 同一 `runId` 已归属当前会话时抛 `RunAlreadyAcceptedError`。
+   * 会话内的幂等键已受理时抛 `RunAlreadyAcceptedError`。
    */
   beginRunWithAttachments(
     conversationId: string,
@@ -202,8 +202,6 @@ export interface ConversationStore {
   loadAttachmentSize(
     attachmentId: string,
   ): number | undefined;
-  /** 以 `runs.id` 主键判断该 Run 是否已归属给定会话。 */
-  isRunAccepted(conversationId: string, runId: string): boolean;
   findIdempotentRun(conversationId: string, idempotencyKey: string): string | undefined;
   recordRunSystemPrompt(
     conversationId: string,

@@ -647,23 +647,6 @@ export class SQLiteConversationStore implements ConversationStore {
     }
     const attachmentIds = attachments.map((attachment) => attachment.id);
     return immediateTransaction(this.database, () => {
-      const existing = readRunRow(this.database, runId);
-      if (existing !== undefined) {
-        const belongs = this.database.prepare(`
-          SELECT id
-          FROM turns
-          WHERE id = $turnId
-            AND conversation_id = $conversationId
-        `).get({
-          "$turnId": existing.turnId,
-          "$conversationId": conversationId,
-        });
-        if (belongs !== undefined) {
-          throw new RunAlreadyAcceptedError(conversationId, runId);
-        }
-        throw new RunAlreadyAcceptedError(conversationId, runId);
-      }
-
       const conversation = this.getConversationRow(conversationId);
       this.#assertFreshIdempotencyKey(conversationId, idempotencyKey);
       if (conversation.archived) {
@@ -878,18 +861,6 @@ export class SQLiteConversationStore implements ConversationStore {
       FROM turn_attachments WHERE id = $attachmentId
     `).get({ "$attachmentId": attachmentId });
     return row === undefined ? undefined : expectInteger(row.size, "size");
-  }
-
-  isRunAccepted(conversationId: string, runId: string): boolean {
-    this.getConversationRow(conversationId);
-    const row = this.database.prepare(`
-      SELECT runs.id
-      FROM runs
-      INNER JOIN turns ON turns.id = runs.turn_id
-      WHERE runs.id = $runId
-        AND turns.conversation_id = $conversationId
-    `).get({ "$runId": runId, "$conversationId": conversationId });
-    return row !== undefined;
   }
 
   findIdempotentRun(conversationId: string, idempotencyKey: string): string | undefined {
