@@ -1,4 +1,4 @@
-import { useCallback, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
 import {
   conversationReducer,
@@ -13,14 +13,21 @@ import {
   AgentRunError,
   cancelConversationRun,
   cancelSubAgentRun,
+  getConversation,
   HttpRunError,
-  RunProtocolError,
   steerConversationRun,
   streamConversationRun,
   subscribeConversationRun,
   type ConversationDetail,
 } from "../run-client";
+import {
+  sameAttachmentContent,
+  toRunAttachments,
+  toTurnAttachments,
+  type AttachmentDraft,
+} from "../attachments";
 
+import { useConversationAttachments } from "./useConversationAttachments";
 import { useRunInteractions } from "./useRunInteractions";
 
 interface ActiveRun {
@@ -28,10 +35,13 @@ interface ActiveRun {
   turnId: string;
   conversationId: string;
   runId?: string;
+  accepted: boolean;
   lastSeq: number;
   terminated: boolean;
   undeliveredSteering: { seq: number; content: string }[];
   appliedSteering: Set<number>;
+  submittedInput: string;
+  submittedAttachments: readonly AttachmentDraft[];
 }
 
 const RECONNECT_BACKOFF_MS = [500, 1_000, 2_000, 4_000];
@@ -44,9 +54,22 @@ export function useConversationRun(onRunSettled: () => void) {
     initialConversationState,
   );
   const [stopping, setStopping] = useState(false);
+  const [canSteer, setCanSteer] = useState(false);
   const [subAgentStopError, setSubAgentStopError] = useState<string | undefined>();
+  const attachmentDrafts = useConversationAttachments();
+  const retrySubmission = useRef<{
+    turnId: string;
+    idempotencyKey: string;
+    input: string;
+    attachments: readonly AttachmentDraft[];
+  } | undefined>(undefined);
   const activeRef = useRef<ActiveRun | null>(null);
   const interactions = useRunInteractions(isActive);
+
+  useEffect(() => () => {
+    activeRef.current?.controller.abort();
+    activeRef.current = null;
+  }, []);
 
   const activeTurn = state.turns.find(
     (turn) => turn.id === state.activeTurnId,
@@ -55,7 +78,6 @@ export function useConversationRun(onRunSettled: () => void) {
   const status = activeTurn?.run.status ?? latestTurn?.run.status ?? "idle";
   const pendingInteractions: PendingInteraction[] =
     selectPendingInteractions(activeTurn);
-  const canSteer = activeRef.current?.runId !== undefined;
   const isStopping = stopping;
 
   function isActive(): boolean {
@@ -65,51 +87,92 @@ export function useConversationRun(onRunSettled: () => void) {
   function clearActiveRun(): void {
     activeRef.current?.controller.abort();
     activeRef.current = null;
+    setCanSteer(false);
     setStopping(false);
     interactions.reset();
   }
 
+  function clearDraft(): void {
+    setInput("");
+    attachmentDrafts.reset();
+  }
+
   function reset(): void {
+    retrySubmission.current = undefined;
     clearActiveRun();
+    clearDraft();
     dispatch({ type: "reset" });
   }
 
   function hydrate(conversation: ConversationDetail): void {
+    retrySubmission.current = undefined;
     clearActiveRun();
+    clearDraft();
     dispatch({ type: "hydrate", conversation });
   }
 
   function start(conversationId: string, blocked: boolean): void {
+    if (blocked || activeRef.current !== null) return;
     const trimmed = input.trim();
-    if (!trimmed || blocked || activeRef.current !== null) return;
+    const draft = attachmentDrafts.getReadyDraft();
+    if (draft === undefined || (!trimmed && draft.length === 0)) return;
 
-    const turnId = crypto.randomUUID();
+    const retry = retrySubmission.current;
+    const sameRetry = retry !== undefined && retry.input === trimmed &&
+      sameAttachmentContent(retry.attachments, draft);
+    const turnId = sameRetry ? retry.turnId : crypto.randomUUID();
+    const idempotencyKey = sameRetry ? retry.idempotencyKey : crypto.randomUUID();
+    retrySubmission.current = undefined;
     const controller = new AbortController();
     setStopping(false);
     activeRef.current = {
       controller,
       turnId,
       conversationId,
+      accepted: false,
       lastSeq: 0,
       terminated: false,
       undeliveredSteering: [],
       appliedSteering: new Set(),
+      submittedInput: trimmed,
+      submittedAttachments: draft,
     };
-    dispatch({ type: "start", turnId, userMessage: trimmed });
+    dispatch({
+      type: "start",
+      turnId,
+      conversationId,
+      userMessage: trimmed,
+      attachments: toTurnAttachments(draft),
+    });
     setInput("");
-    void executeRun(conversationId, trimmed, turnId, controller);
+    attachmentDrafts.submitDraft();
+    void executeRun(
+      conversationId,
+      trimmed,
+      idempotencyKey,
+      draft,
+      turnId,
+      controller,
+    );
   }
 
   async function executeRun(
     conversationId: string,
     input: string,
+    idempotencyKey: string,
+    draft: readonly AttachmentDraft[],
     turnId: string,
     controller: AbortController,
+    attempt = 0,
   ): Promise<void> {
     try {
       await streamConversationRun(
         conversationId,
-        { input },
+        {
+          input,
+          idempotencyKey,
+          ...(draft.length === 0 ? {} : { attachments: toRunAttachments(draft) }),
+        },
         {
           signal: controller.signal,
           onEvent: (event, source) => {
@@ -117,60 +180,51 @@ export function useConversationRun(onRunSettled: () => void) {
               handleEvent(turnId, event, source);
             }
           },
-          onRunId: (runId) => {
+          onRunId: (receivedRunId) => {
             const active = activeRef.current;
             if (active !== null && active.controller === controller) {
-              active.runId = runId;
+              acceptRun(active, receivedRunId);
             }
           },
           onStreamSeq: (seq) => {
             if (activeRef.current?.controller === controller) activeRef.current.lastSeq = seq;
           },
-          onSnapshot: (snapshot) => dispatch({ type: "snapshot", turnId, snapshot }),
+          onSnapshot: (snapshot) => {
+            const active = activeRef.current;
+            if (active?.controller === controller) {
+              active.accepted = true;
+              dispatch({ type: "snapshot", turnId, snapshot });
+            }
+          },
         },
       );
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof AgentRunError) return;
       const active = activeRef.current;
-      if (active !== null && active.controller === controller) {
-        // 首条事件前断线：runId 仍应为 undefined（无 X-Run-Id），重新 GET 会话
-        // 按数据库状态渲染。
-        if (active.runId === undefined) {
-          failTurn(turnId, {
-            kind: "transport",
-            message: "无法连接到 Agent 服务。",
-          });
-          finishActive();
-          return;
-        }
-        await resumeWithReconnect(active, (snapshot) =>
-          subscribeConversationRun(active.conversationId, active.runId!, {
-            signal: active.controller.signal,
-            ...(snapshot === true ? { snapshot: true } : { after: active.lastSeq }),
-            onEvent: (event, source) => {
-              if (activeRef.current === active) {
-                handleEvent(active.turnId, event, source);
-              }
-            },
-            onStreamSeq: (seq) => { if (activeRef.current === active) active.lastSeq = seq; },
-            onSnapshot: (snapshot) => dispatch({ type: "snapshot", turnId: active.turnId, snapshot }),
-          })
-        );
+      if (active === null || active.controller !== controller) return;
+      const unknownSubmission = !(error instanceof HttpRunError) || error.status >= 500;
+      if (error instanceof HttpRunError && error.code === "RUN_ALREADY_ACCEPTED" && error.runId !== undefined) {
+        acceptRun(active, error.runId);
+        if (await reconcileAcceptedRun(active, error.runId) || activeRef.current !== active) return;
+      }
+      if (!active.accepted && unknownSubmission && attempt === 0) {
+        await executeRun(conversationId, input, idempotencyKey, draft, turnId, controller, 1);
         return;
       }
-      failTurn(
-        turnId,
-        error instanceof HttpRunError
-          ? { kind: "http", code: error.code, message: error.message }
-          : {
-              kind: "transport",
-              message:
-                error instanceof RunProtocolError
-                  ? error.message
-                  : "无法连接到 Agent 服务。",
-            },
-      );
+      if (active.accepted && active.runId !== undefined) {
+        const acceptedRunId = active.runId;
+        await resumeWithReconnect(active, (snapshot) =>
+          subscribeActiveRun(active, acceptedRunId, snapshot));
+        return;
+      }
+      restoreSubmittedDraft(active, idempotencyKey);
+      failTurn(turnId, error instanceof HttpRunError
+        ? { kind: "http", code: error.code, message: error.message }
+        : {
+            kind: "transport",
+            message: "提交结果未知，已保留草稿，请确认后重试。",
+          });
       finishActive();
     } finally {
       const active = activeRef.current;
@@ -182,6 +236,69 @@ export function useConversationRun(onRunSettled: () => void) {
       ) {
         finishActive();
       }
+    }
+  }
+
+  function subscribeActiveRun(active: ActiveRun, runId: string, snapshot = false): Promise<void> {
+    return subscribeConversationRun(active.conversationId, runId, {
+      signal: active.controller.signal,
+      ...(snapshot ? { snapshot: true } : { after: active.lastSeq }),
+      onRunId: () => {
+        if (activeRef.current === active) acceptRun(active, runId);
+      },
+      onEvent: (event, source) => {
+        if (activeRef.current === active) handleEvent(active.turnId, event, source);
+      },
+      onStreamSeq: (seq) => {
+        if (activeRef.current === active) active.lastSeq = seq;
+      },
+      onSnapshot: (snapshot) => {
+        if (activeRef.current !== active) return;
+        active.accepted = true;
+        dispatch({ type: "snapshot", turnId: active.turnId, snapshot });
+        if (snapshot.terminal !== undefined) active.terminated = true;
+      },
+    });
+  }
+
+  async function reconcileAcceptedRun(active: ActiveRun, runId: string): Promise<boolean> {
+    try {
+      await subscribeActiveRun(active, runId);
+      if (activeRef.current !== active) return true;
+      if (!active.terminated) return false;
+      finishActive();
+      return true;
+    } catch (error) {
+      if (activeRef.current !== active) return true;
+      if (error instanceof HttpRunError && error.status === 410) {
+        active.accepted = true;
+        if (error.code === "RUN_STREAM_ENDED") return restorePersistedTurn(active, runId);
+      }
+      if (error instanceof AgentRunError) {
+        finishActive();
+        return true;
+      }
+      return false;
+    }
+  }
+
+  async function restorePersistedTurn(active: ActiveRun, runId: string): Promise<boolean> {
+    try {
+      const conversation = await getConversation(active.conversationId, { signal: active.controller.signal });
+      if (activeRef.current !== active) return true;
+      const turn = conversation.turns.find((item) => item.runs.at(-1)?.id === runId);
+      if (turn === undefined || turn.runs.at(-1)?.status === "running") return false;
+      dispatch({
+        type: "restoreTurn",
+        turnId: active.turnId,
+        turn,
+        conversationId: conversation.id,
+        usage: conversation.usage,
+      });
+      finishActive();
+      return true;
+    } catch {
+      return activeRef.current !== active;
     }
   }
 
@@ -203,33 +320,39 @@ export function useConversationRun(onRunSettled: () => void) {
           setTimeout(resolve, RECONNECT_BACKOFF_MS[attempt - 1])
         );
       }
+      if (activeRef.current !== active) return;
       const controller = new AbortController();
       active.controller = controller;
       try {
-        await subscribe();
+        await subscribe().catch((error: unknown) => {
+          if (
+            !controller.signal.aborted &&
+            error instanceof HttpRunError &&
+            error.status === 410 &&
+            error.code === "RUN_STREAM_NOT_REPLAYABLE"
+          ) {
+            return subscribe(true);
+          }
+          throw error;
+        });
+
+        if (activeRef.current !== active) return;
         // 读到终态才到这里。
         active.terminated = true;
         finishActive();
         return;
       } catch (error) {
-        if (controller.signal.aborted) return;
-        if (error instanceof HttpRunError && error.status === 410 && error.code === "RUN_STREAM_NOT_REPLAYABLE") {
-          try {
-            await subscribe(true);
-            active.terminated = true;
-            finishActive();
-            return;
-          } catch (snapshotError) {
-            // 使用快照订阅的错误决定重试或结束。
-            error = snapshotError;
-          }
-        }
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || activeRef.current !== active) return;
         if (error instanceof AgentRunError) {
           finishActive();
           return;
         }
         if (error instanceof HttpRunError && error.status === 410) {
+          if (
+            active.submittedAttachments.length > 0 &&
+            active.runId !== undefined &&
+            await restorePersistedTurn(active, active.runId)
+          ) return;
           dispatch({
             type: "fail",
             turnId: active.turnId,
@@ -272,15 +395,33 @@ export function useConversationRun(onRunSettled: () => void) {
     }
     active.undeliveredSteering = [];
     activeRef.current = null;
+    setCanSteer(false);
     setStopping(false);
     onRunSettled();
+  }
+
+  function restoreSubmittedDraft(active: ActiveRun, idempotencyKey: string): void {
+    if (active.submittedInput !== "") restoreInput(active.submittedInput);
+    attachmentDrafts.restoreDraft(active.submittedAttachments);
+    retrySubmission.current = {
+      turnId: active.turnId,
+      idempotencyKey,
+      input: active.submittedInput,
+      attachments: active.submittedAttachments,
+    };
+  }
+
+  function acceptRun(active: ActiveRun, runId: string): void {
+    active.runId = runId;
+    active.accepted = true;
+    setCanSteer(true);
   }
 
   function handleEvent(turnId: string, event: AgentEvent, source?: RunEventSource["subAgent"]): void {
     dispatch({ type: "event", turnId, event, source });
     const active = activeRef.current;
     if (active !== null && source === undefined && event.type === "run.started") {
-      active.runId = event.runId;
+      acceptRun(active, event.runId);
     }
     // lastSeq is the transport stream cursor, advanced by the stream parser.
     if (
@@ -306,7 +447,7 @@ export function useConversationRun(onRunSettled: () => void) {
   async function steer(): Promise<void> {
     const active = activeRef.current;
     const trimmed = input.trim();
-    if (active === null || active.runId === undefined || trimmed === "") return;
+    if (active === null || !active.accepted || active.runId === undefined || trimmed === "") return;
     setInput("");
     try {
       const { seq } = await steerConversationRun(
@@ -343,7 +484,7 @@ export function useConversationRun(onRunSettled: () => void) {
   /** 通过 cancel 接口停止 Run。 */
   function stop(): void {
     const active = activeRef.current;
-    if (active === null || active.runId === undefined) return;
+    if (active === null || !active.accepted || active.runId === undefined) return;
     setStopping(true);
     void cancelConversationRun(active.conversationId, active.runId).catch(() => {
       if (activeRef.current === active) {
@@ -382,12 +523,16 @@ export function useConversationRun(onRunSettled: () => void) {
         turnId,
         conversationId,
         runId,
+        accepted: true,
         lastSeq: 0,
         terminated: false,
         undeliveredSteering: [],
         appliedSteering: new Set(),
+        submittedInput: "",
+        submittedAttachments: [],
       };
       activeRef.current = active;
+      setCanSteer(true);
       void (async () => {
         try {
           await subscribeConversationRun(conversationId, runId, {
@@ -470,6 +615,11 @@ export function useConversationRun(onRunSettled: () => void) {
     canSteer,
     isActive,
     isStopping,
+    attachments: attachmentDrafts.attachments,
+    attachmentFailures: attachmentDrafts.attachmentFailures,
+    readingAttachments: attachmentDrafts.readingAttachments,
+    selectImages: attachmentDrafts.selectImages,
+    removeAttachment: attachmentDrafts.removeAttachment,
     reset,
     hydrate,
     start,

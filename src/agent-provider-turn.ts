@@ -103,13 +103,14 @@ export async function createProviderRequest(
     options.registry.tools,
     options.toolPermissionContext,
   );
-  const providerTranscript = (await options.contextBuilder.buildContext({
+  const built = await options.contextBuilder.buildContext({
     systemPrompt: options.systemPrompt,
     currentTranscript: transcript,
     tools: visibleTools,
     step: stepNumber,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
-  })).transcript;
+  });
+  const providerTranscript = built.transcript;
   return {
     systemPrompt: options.systemPrompt,
     transcript: forcesFinalAnswer
@@ -119,6 +120,9 @@ export async function createProviderRequest(
         ]
       : providerTranscript,
     tools: forcesFinalAnswer ? [] : visibleTools,
+    ...(built.attachments === undefined
+      ? {}
+      : { attachments: built.attachments }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   };
 }

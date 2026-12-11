@@ -48,13 +48,14 @@ const stopSchema = z.strictObject({
   force: z.boolean().optional(),
 });
 
+// DeepSeek Flash 要求工具参数的 JSON Schema 顶层显式声明 type: "object"。
 const serviceToolInputSchema = z.discriminatedUnion("action", [
   startSchema,
   listSchema,
   statusSchema,
   logsSchema,
   stopSchema,
-]);
+]).meta({ type: "object" });
 
 type ServiceToolInput = z.infer<typeof serviceToolInputSchema>;
 

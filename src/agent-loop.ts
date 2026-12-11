@@ -8,6 +8,7 @@ import {
 } from "./agent-events.js";
 import {
   type LlmProvider,
+  type ProviderAttachment,
   type ProviderUsage,
 } from "./provider-protocol.js";
 import { RunUsageLog } from "./run-usage.js";
@@ -72,7 +73,10 @@ export interface AgentContextBuilder {
     /** 用于把上下文预算估算值与该步的真实 usage 对账。 */
     readonly step?: number;
     readonly signal?: AbortSignal;
-  }): Promise<{ readonly transcript: readonly TranscriptMessage[] }>;
+  }): Promise<{
+    readonly transcript: readonly TranscriptMessage[];
+    readonly attachments?: ReadonlyMap<string, ProviderAttachment>;
+  }>;
   /** 某一步的真实 usage，对应该步最近一次 buildContext 的请求，供实现校准估算。 */
   observeUsage?(report: {
     readonly step: number;

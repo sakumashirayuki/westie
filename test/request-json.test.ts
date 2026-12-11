@@ -22,7 +22,11 @@ test("parses a valid JSON request with a charset content type", async () => {
     invalidRequest,
   );
 
-  assert.deepEqual(result, { ok: true, data: { value: "ok" } });
+  assert.deepEqual(result, {
+    ok: true,
+    data: { value: "ok" },
+    size: Buffer.byteLength('{"value":"ok"}'),
+  });
 });
 
 test("rejects missing and unsupported content types without reading the body", async (t) => {
@@ -104,6 +108,7 @@ test("accepts exactly 64 KiB and rejects one byte more across chunks", async () 
     invalidRequest,
   );
   assert.equal(exact.ok, true);
+  assert.equal(exact.ok && exact.size, 64 * 1024);
 
   const oversizedBody = JSON.stringify({
     value: "x".repeat(64 * 1024 - Buffer.byteLength(emptyBody) + 1),

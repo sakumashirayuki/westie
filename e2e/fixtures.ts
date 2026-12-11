@@ -54,7 +54,7 @@ export const test = base.extend<{ testSession: TestSession }, Worker>({
       AGENT_MODEL_CONTEXT_TOKENS: "32768",
       AGENT_MODEL_MAX_OUTPUT_TOKENS: "4096",
       DEEPSEEK_API_KEY: "e2e-test-key",
-      DEEPSEEK_MODEL: "deepseek-e2e",
+      DEEPSEEK_MODEL: "deepseek-flash",
       HOME: join(root, "home"),
       HOST: "127.0.0.1",
       LLM_PROVIDER: "deepseek",

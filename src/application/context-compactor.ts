@@ -1,3 +1,4 @@
+import { omitAttachmentImages } from "./attachment-collector.js";
 import type { LlmProvider } from "../provider-protocol.js";
 import type { RecordSummaryUsage } from "../run-usage.js";
 import {
@@ -262,7 +263,7 @@ export class ContextCompactor {
 
 // JSON 里 "/" 可以写成 "\/"，转义后消息正文里的 </history> 不会提前闭合边界。
 function serializeHistoryLine(message: TranscriptMessage): string {
-  return serializeTranscriptMessage(message).replaceAll(
+  return serializeTranscriptMessage(omitAttachmentImages(message)).replaceAll(
     "</history>",
     "<\\/history>",
   );

@@ -7,9 +7,12 @@ import {
   transcriptBytes,
   type TranscriptMessage,
 } from "../../transcript.js";
+import type { ValidatedAttachment } from "../../attachments.js";
 import {
   MAX_RUN_TRANSCRIPT_BYTES,
   type AppendRunMessagesOutcome,
+  type BeginRunOptions,
+  type ConversationAttachmentView,
   type ConversationProjectAssignment,
   type BegunConversationRun,
   type ConversationListQuery,
@@ -29,6 +32,7 @@ import {
   ConversationArchivedError,
   ConversationBusyError,
   ConversationStateError,
+  RunAlreadyAcceptedError,
   type ConversationSummaryView,
   type ConversationView,
   type ExecutionMode,
@@ -271,6 +275,7 @@ export class SQLiteConversationStore implements ConversationStore {
       conversationId,
     );
     const subAgentRuns = this.#subAgentRuns.listByConversation(conversationId);
+    const attachmentsByTurn = this.listTurnAttachments(conversationId);
 
     return {
       id: conversation.id,
@@ -296,9 +301,13 @@ export class SQLiteConversationStore implements ConversationStore {
       turns: turns.map((turn) => {
         const runs = runsByTurn.get(turn.id) ?? [];
         const completedRun = findLatestCompletedRun(runs);
+        const attachments = attachmentsByTurn.get(turn.id);
         return {
           id: turn.id,
           userMessage: turn.userMessage,
+          ...(attachments === undefined
+            ? {}
+            : { attachments }),
           ...(completedRun?.finalAnswer === null ||
               completedRun?.finalAnswer === undefined
             ? {}
@@ -509,13 +518,17 @@ export class SQLiteConversationStore implements ConversationStore {
     conversationId: string,
     input: string,
     runId: string,
-    attempt = 1,
+    { attempt = 1, attachments = [], idempotencyKey }: BeginRunOptions = {},
   ): BegunConversationRun {
     if (!Number.isInteger(attempt) || attempt < 1) {
       throw new Error("attempt must be a positive integer.");
     }
+    if (attempt === 1 && attachments.some((attachment) => attachment.data.byteLength === 0)) {
+      throw new Error("Attachments must contain non-empty image data.");
+    }
     return immediateTransaction(this.database, () => {
       const conversation = this.getConversationRow(conversationId);
+      if (attempt === 1) this.#assertFreshIdempotencyKey(conversationId, idempotencyKey);
       if (conversation.archived) {
         throw new ConversationArchivedError(conversationId);
       }
@@ -527,7 +540,7 @@ export class SQLiteConversationStore implements ConversationStore {
       // 开场 user 消息要等 runs 行落库后再插入：transcript_messages.run_id
       // 有指向 runs(id) 的外键。attempt >= 2 的重试沿用原有开场消息。
       const opened = attempt === 1
-        ? openNewTurn(this.database, conversationId, input, now)
+        ? openNewTurn(this.database, conversationId, input, now, idempotencyKey)
         : {
             turnId: reopenTurnForRetry(
               this.database,
@@ -568,6 +581,7 @@ export class SQLiteConversationStore implements ConversationStore {
       });
 
       if (opened.openingSeq !== undefined) {
+        const attachmentIds = this.#insertTurnAttachments(opened.turnId, attachments);
         this.database.prepare(`
           INSERT INTO transcript_messages (
             conversation_id,
@@ -589,6 +603,7 @@ export class SQLiteConversationStore implements ConversationStore {
           "$messageJson": serializeTranscriptMessage({
             role: "user",
             content: input,
+            ...(attachmentIds.length === 0 ? {} : { attachmentIds }),
           }),
         });
       }
@@ -621,6 +636,155 @@ export class SQLiteConversationStore implements ConversationStore {
         workspaceKind: conversation.workspaceKind,
       };
     });
+  }
+
+  #insertTurnAttachments(
+    turnId: string,
+    attachments: readonly ValidatedAttachment[],
+  ): string[] {
+    if (attachments.length === 0) return [];
+
+    const insertAttachment = this.database.prepare(`
+      INSERT INTO turn_attachments (
+        id,
+        turn_id,
+        position,
+        filename,
+        media_type,
+        width,
+        height,
+        data
+      ) VALUES (
+        $id,
+        $turnId,
+        $position,
+        $filename,
+        $mediaType,
+        $width,
+        $height,
+        $data
+      )
+    `);
+    const attachmentIds: string[] = [];
+    for (const [position, attachment] of attachments.entries()) {
+      insertAttachment.run({
+        "$id": attachment.id,
+        "$turnId": turnId,
+        "$position": position,
+        "$filename": attachment.name,
+        "$mediaType": attachment.mediaType,
+        "$width": attachment.width,
+        "$height": attachment.height,
+        "$data": attachment.data,
+      });
+      attachmentIds.push(attachment.id);
+    }
+    return attachmentIds;
+  }
+
+  listTurnAttachments(
+    conversationId: string,
+  ): Map<string, readonly ConversationAttachmentView[]> {
+    this.getConversationRow(conversationId);
+    const rows = this.database.prepare(`
+      SELECT
+        turn_attachments.id,
+        turn_attachments.turn_id,
+        turn_attachments.position,
+        turn_attachments.filename,
+        turn_attachments.media_type,
+        turn_attachments.width,
+        turn_attachments.height
+      FROM turn_attachments
+      INNER JOIN turns ON turns.id = turn_attachments.turn_id
+      WHERE turns.conversation_id = $conversationId
+      ORDER BY turn_attachments.turn_id ASC, turn_attachments.position ASC
+    `).all({ "$conversationId": conversationId });
+    const result = new Map<string, ConversationAttachmentView[]>();
+    for (const row of rows) {
+      const turnId = expectString(row.turn_id, "turn_id");
+      const attachments = result.get(turnId) ?? [];
+      attachments.push({
+        id: expectString(row.id, "id"),
+        name: expectString(row.filename, "filename"),
+        mediaType: expectString(row.media_type, "media_type"),
+        width: expectInteger(row.width, "width"),
+        height: expectInteger(row.height, "height"),
+      });
+      result.set(turnId, attachments);
+    }
+    return result;
+  }
+
+  readAttachment(
+    conversationId: string,
+    attachmentId: string,
+  ): { readonly mediaType: string; readonly data: Buffer } | undefined {
+    this.getConversationRow(conversationId);
+    const row = this.database.prepare(`
+      SELECT turn_attachments.media_type, turn_attachments.data
+      FROM turn_attachments
+      INNER JOIN turns ON turns.id = turn_attachments.turn_id
+      WHERE turns.conversation_id = $conversationId
+        AND turn_attachments.id = $attachmentId
+    `).get({
+      "$conversationId": conversationId,
+      "$attachmentId": attachmentId,
+    });
+    if (row === undefined) return undefined;
+    const mediaType = expectString(row.media_type, "media_type");
+    const data = row.data;
+    if (!(data instanceof Uint8Array)) {
+      throw new Error("SQLite column data has an invalid value.");
+    }
+    return { mediaType, data: Buffer.from(data) };
+  }
+
+  loadAttachment(
+    attachmentId: string,
+  ): { readonly mediaType: string; readonly data: Buffer } | undefined {
+    const row = this.database.prepare(`
+      SELECT media_type, data
+      FROM turn_attachments
+      WHERE id = $attachmentId
+    `).get({ "$attachmentId": attachmentId });
+    if (row === undefined) return undefined;
+    const mediaType = expectString(row.media_type, "media_type");
+    const data = row.data;
+    if (!(data instanceof Uint8Array)) {
+      throw new Error("SQLite column data has an invalid value.");
+    }
+    return { mediaType, data: Buffer.from(data) };
+  }
+
+  loadAttachmentSize(
+    attachmentId: string,
+  ): number | undefined {
+    const row = this.database.prepare(`
+      SELECT length(data) AS size
+      FROM turn_attachments WHERE id = $attachmentId
+    `).get({ "$attachmentId": attachmentId });
+    return row === undefined ? undefined : expectInteger(row.size, "size");
+  }
+
+  findIdempotentRun(conversationId: string, idempotencyKey: string): string | undefined {
+    const row = this.database.prepare(`
+      SELECT runs.id
+      FROM runs
+      INNER JOIN turns ON turns.id = runs.turn_id
+      WHERE turns.conversation_id = $conversationId
+        AND turns.idempotency_key = $idempotencyKey
+        AND runs.attempt = 1
+    `).get({ "$conversationId": conversationId, "$idempotencyKey": idempotencyKey });
+    return row === undefined ? undefined : expectString(row.id, "id");
+  }
+
+  #assertFreshIdempotencyKey(conversationId: string, idempotencyKey: string | undefined): void {
+    if (idempotencyKey === undefined) return;
+    const existingRunId = this.findIdempotentRun(conversationId, idempotencyKey);
+    if (existingRunId !== undefined) {
+      throw new RunAlreadyAcceptedError(conversationId, existingRunId);
+    }
   }
 
   recordRunSystemPrompt(

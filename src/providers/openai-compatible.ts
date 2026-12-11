@@ -1,3 +1,4 @@
+import { ContextLimitExceededError } from "../agent-run-errors.js";
 import OpenAI from "openai";
 import type {
   ChatCompletionChunk,
@@ -23,24 +24,20 @@ import {
   validateTranscriptBatches,
 } from "../transcript.js";
 import type { Tool } from "../tools.js";
+import type { ProviderAttachment } from "../provider-protocol.js";
+import { resolveImageInputPolicy } from "./image-input.js";
+import {
+  STREAM_IDLE_TIMEOUT_MS,
+  streamingRequestOptions,
+  validateTokenLimits,
+  type ProviderRequestOptions,
+} from "./openai-request-options.js";
 import { classifyProviderError } from "./provider-errors.js";
 import { StreamAttempt } from "./stream-attempt.js";
-import {
-  serializeStopHookResultForModel,
-  serializeSubAgentResultForModel,
-  serializeToolResultForModel,
-} from "./tool-result-boundary.js";
+import { serializeToolResultForModel } from "./tool-result-boundary.js";
+import { prepareUserMessage } from "./user-message.js";
 
-const REQUEST_TIMEOUT_MS = 60_000;
-const STREAM_MAX_RETRIES = 0;
-/** 流开始后连续这么久收不到数据就中止本次请求，交给 RetryingProvider 重试。 */
-const STREAM_IDLE_TIMEOUT_MS = 180_000;
-
-export interface ProviderRequestOptions {
-  readonly timeout: number;
-  readonly maxRetries: number;
-  readonly signal?: AbortSignal;
-}
+export type { ProviderRequestOptions } from "./openai-request-options.js";
 
 /**
  * 兼容 OpenAI Chat Completions 协议的流式响应分片。
@@ -108,6 +105,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
   readonly model: string;
   readonly contextWindowTokens?: number;
   readonly maxOutputTokens?: number;
+  readonly imageInputKind = "chat_completions" as const;
   readonly #createStreamingChatCompletion: CreateStreamingChatCompletion;
   readonly #extraRequestBody: Readonly<Record<string, unknown>>;
   readonly #transientFinishReasons: ReadonlySet<string>;
@@ -123,14 +121,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
     if (options.baseURL.trim() === "") {
       throw new Error("OpenAI-compatible baseURL must not be empty.");
     }
-    validateOptionalPositiveInteger(
-      options.contextWindowTokens,
-      "OpenAI-compatible contextWindowTokens",
-    );
-    validateOptionalPositiveInteger(
-      options.maxOutputTokens,
-      "OpenAI-compatible maxOutputTokens",
-    );
+    validateTokenLimits(options, "OpenAI-compatible");
 
     this.model = options.model;
     this.contextWindowTokens = options.contextWindowTokens;
@@ -169,34 +160,46 @@ export class OpenAICompatibleProvider implements LlmProvider {
       STREAM_IDLE_TIMEOUT_MS,
       "OpenAICompatible",
     );
-    const messages = createMessages(request.systemPrompt, request.transcript);
+    const messages = createMessages(
+      request.systemPrompt,
+      request.transcript,
+      request.attachments,
+    );
     try {
+      const body: ChatCompletionsRequestBody = {
+        model: this.model,
+        messages,
+        ...(request.tools.length === 0
+          ? {}
+          : {
+              tools: createTools(request.tools),
+              tool_choice: "auto" as const,
+              parallel_tool_calls: true,
+            }),
+        ...(request.maxOutputTokens === undefined &&
+            this.maxOutputTokens === undefined
+          ? {}
+          : {
+              max_tokens: request.maxOutputTokens ?? this.maxOutputTokens,
+            }),
+        stream: true,
+        stream_options: { include_usage: true },
+        ...this.#extraRequestBody,
+      };
+      const maxRequestBytes = resolveImageInputPolicy(this)?.maxRequestBytes;
+      if (
+        maxRequestBytes !== undefined &&
+        request.attachments !== undefined &&
+        request.attachments.size > 0 &&
+        Buffer.byteLength(JSON.stringify(body), "utf8") > maxRequestBytes
+      ) {
+        throw new ContextLimitExceededError(
+          "The DeepSeek image request exceeds 48 MiB. Reduce the input size or start a new conversation.",
+        );
+      }
       const stream = await this.#createStreamingChatCompletion(
-        {
-          model: this.model,
-          messages,
-          ...(request.tools.length === 0
-            ? {}
-            : {
-                tools: createTools(request.tools),
-                tool_choice: "auto" as const,
-                parallel_tool_calls: true,
-              }),
-          ...(request.maxOutputTokens === undefined &&
-              this.maxOutputTokens === undefined
-            ? {}
-            : {
-                max_tokens: request.maxOutputTokens ?? this.maxOutputTokens,
-              }),
-          stream: true,
-          stream_options: { include_usage: true },
-          ...this.#extraRequestBody,
-        },
-        {
-          timeout: REQUEST_TIMEOUT_MS,
-          maxRetries: STREAM_MAX_RETRIES,
-          signal: attempt.signal,
-        },
+        body,
+        streamingRequestOptions(attempt.signal),
       );
 
       for await (const chunk of stream) {
@@ -256,6 +259,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
       if (transient !== undefined) throw transient;
       if (
         error instanceof ProviderOutputError ||
+        error instanceof ContextLimitExceededError ||
         error instanceof ProviderTruncatedOutputError
       ) {
         throw error;
@@ -373,33 +377,28 @@ function completeTurn(
   return { type: "final", content: text };
 }
 
-function validateOptionalPositiveInteger(
-  value: number | undefined,
-  name: string,
-): void {
-  if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
-    throw new Error(`${name} must be a positive integer.`);
-  }
-}
-
 function createMessages(
   systemPrompt: string,
   transcript: readonly TranscriptMessage[],
+  attachments?: ReadonlyMap<string, ProviderAttachment>,
 ): ChatCompletionMessageParam[] {
   validateTranscriptBatches(transcript);
   return [
     { role: "system", content: systemPrompt },
     ...transcript.flatMap((message): ChatCompletionMessageParam[] => {
       if (message.role === "user") {
-        let content = message.content;
-        if ("source" in message) {
-          if (message.source === "sub_agent") {
-            content = serializeSubAgentResultForModel(message);
-          } else {
-            content = serializeStopHookResultForModel(message);
-          }
+        const { text, imageUrls } = prepareUserMessage(message, attachments);
+        if (imageUrls.length === 0) {
+          return [{ role: "user", content: text }];
         }
-        return [{ role: "user", content }];
+        const parts = [
+          ...(text === "" ? [] : [{ type: "text" as const, text }]),
+          ...imageUrls.map((imageUrl) => ({
+            type: "image_url" as const,
+            image_url: { url: imageUrl, detail: "high" as const },
+          })),
+        ];
+        return [{ role: "user", content: parts }];
       }
       if (message.role === "tool") {
         return message.results.map(({ toolCallId, result }) => ({

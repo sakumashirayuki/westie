@@ -1,4 +1,5 @@
 import { AgentEventType, type AgentEvent, type RunSnapshotData } from "../agent-events.js";
+import type { ValidatedAttachment } from "../attachments.js";
 import type { StartedConversationRun, SubAgentRunHandle } from "./conversation-run-service.js";
 import {
   RunEventLog,
@@ -13,6 +14,9 @@ export interface StartRunCommand {
   readonly conversationId: string;
   readonly input: string;
   readonly maxSteps?: number;
+  readonly idempotencyKey?: string;
+  /** 已校验的图片附件。 */
+  readonly attachments?: readonly ValidatedAttachment[];
 }
 
 export type RunActivityState = "running" | "awaiting_interaction" | "waiting_sub_agents" | "ended";
@@ -72,6 +76,8 @@ export interface RunRegistryDeps {
       readonly conversationId: string;
       readonly input: string;
       readonly maxSteps?: number;
+      readonly idempotencyKey?: string;
+      readonly attachments?: readonly ValidatedAttachment[];
       readonly signal: AbortSignal;
     }): StartedConversationRun;
   };
@@ -118,6 +124,10 @@ export class RunRegistry {
         ...(command.maxSteps === undefined
           ? {}
           : { maxSteps: command.maxSteps }),
+        ...(command.idempotencyKey === undefined ? {} : { idempotencyKey: command.idempotencyKey }),
+        ...(command.attachments === undefined
+          ? {}
+          : { attachments: command.attachments }),
         signal: controller.signal,
       });
     } catch (error) {

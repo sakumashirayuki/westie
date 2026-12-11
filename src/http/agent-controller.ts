@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ConversationOpenService } from "../application/conversation-open-service.js";
 import type { ConversationRunService } from "../application/conversation-run-service.js";
 import type { ConversationService } from "../application/conversation-service.js";
+import type { ConversationStore } from "../application/conversation-store.js";
 import type { InteractionBroker } from "../application/interaction-broker.js";
 import type { RunRegistry } from "../application/run-registry.js";
 import type { RunSteeringQueue } from "../application/run-steering-queue.js";
@@ -19,6 +20,7 @@ import {
   type RouteHandler,
 } from "./route.js";
 import { ConversationRunSseRoute } from "./conversation-run-sse-route.js";
+import { ConversationAttachmentRoute } from "./conversation-attachment-route.js";
 import { ConversationArchiveRoute } from "./conversation-archive-route.js";
 import { ConversationRunEventsRoute } from "./conversation-run-events-route.js";
 import { ConversationRunCancelRoute } from "./conversation-run-cancel-route.js";
@@ -52,6 +54,8 @@ const LARK_BINDING_PATH =
 const LARK_CAPABILITY_PATH = "/v1/agent/lark/capability";
 const CONVERSATION_RUN_PATH =
   /^\/v1\/agent\/conversations\/([^/]+)\/runs:stream$/;
+const CONVERSATION_ATTACHMENT_PATH =
+  /^\/v1\/agent\/conversations\/([^/]+)\/attachments\/([^/]+)$/;
 const INTERACTION_RESPONSE_PATH =
   /^\/v1\/agent\/interactions\/([^/]+):respond$/;
 const INTERACTION_SELECT_FILE_PATH =
@@ -70,6 +74,8 @@ const MCP_CONFIG_PROBE_PATH = "/v1/agent/mcp-config:probe";
 
 export interface AgentControllerOptions {
   readonly conversationService: ConversationService;
+  /** 启动路由的图文幂等去重使用；测试或旧装配缺省时跳过解码前的预检查。 */
+  readonly conversationStore?: ConversationStore;
   readonly conversationRunService: ConversationRunService;
   readonly registry: RunRegistry;
   readonly interactionBroker: InteractionBroker;
@@ -91,6 +97,8 @@ export interface AgentControllerOptions {
   readonly larkBindingRoutes?: LarkBindingRoutes;
   /** 会话列表 / 详情装饰 `larkBound` 字段的绑定查询。 */
   readonly larkBindingStore?: LarkBindingStore;
+  /** 当前 Provider 与模型是否支持图片输入。 */
+  readonly supportsImageInput?: boolean;
 }
 export class AgentController {
   readonly #conversationItemRoutes: ConversationItemRoutes;
@@ -101,6 +109,7 @@ export class AgentController {
   readonly #projectBranches: RouteHandler;
   readonly #worktreeOperation: ParamRouteHandler<[string]>;
   readonly #conversationRunRoute: ConversationRunSseRoute;
+  readonly #conversationAttachmentRoute: ConversationAttachmentRoute | undefined;
   readonly #conversationRunEventsRoute: ConversationRunEventsRoute;
   readonly #conversationRunCancelRoute: ConversationRunCancelRoute;
   readonly #subAgentCancelRoute: ConversationSubAgentCancelRoute;
@@ -134,6 +143,11 @@ export class AgentController {
     this.#workspaceProjectsRoutes = options.workspaceProjectsRoutes;
     this.#projectWorkspaceRoutes = options.projectWorkspaceRoutes;
     this.#conversationRunRoute = new ConversationRunSseRoute(options);
+    this.#conversationAttachmentRoute = options.conversationStore === undefined
+      ? undefined
+      : new ConversationAttachmentRoute({
+          conversationStore: options.conversationStore,
+        });
     this.#conversationRunEventsRoute = new ConversationRunEventsRoute(options);
     this.#conversationRunCancelRoute = new ConversationRunCancelRoute(options);
     this.#subAgentCancelRoute = new ConversationSubAgentCancelRoute(options);
@@ -527,6 +541,22 @@ export class AgentController {
         request,
         response,
         conversationRunMatch[1],
+      );
+      return;
+    }
+
+    const conversationAttachmentMatch =
+      CONVERSATION_ATTACHMENT_PATH.exec(pathname);
+    if (conversationAttachmentMatch !== null) {
+      const route = this.#conversationAttachmentRoute;
+      if (route === undefined) {
+        writeNotFound(response);
+        return;
+      }
+      route.handle(
+        response,
+        conversationAttachmentMatch[1],
+        decodeURIComponent(conversationAttachmentMatch[2]),
       );
       return;
     }

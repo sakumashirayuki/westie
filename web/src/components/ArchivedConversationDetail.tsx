@@ -17,6 +17,7 @@ import { hydrateConversation } from "../conversation-state";
 import { RunResult } from "./RunResult";
 import { SteeringMessages } from "./SteeringMessages";
 import { SubAgentList } from "./SubAgentList";
+import { AttachmentThumbnails } from "./AttachmentThumbnails";
 
 /**
  * 归档会话只读详情：完整展示历史消息、Run 轨迹、错误、插话与子 Run——与未归档
@@ -128,6 +129,12 @@ export function ArchivedConversationDetail() {
                 <p className="leading-[1.65] whitespace-pre-wrap">
                   {turn.userMessage}
                 </p>
+                {turn.attachments.length > 0 && (
+                  <AttachmentThumbnails
+                    attachments={turn.attachments}
+                    conversationId={turn.conversationId}
+                  />
+                )}
                 <SteeringMessages messages={turn.run.steeringMessages} />
               </div>
               <div className="px-[22px] py-[19px]">

@@ -30,7 +30,9 @@ const pendingGrant = {
 function runningTurn(steps: StepTrace[]): ConversationTurnState {
   return {
     id: "turn-1",
+    conversationId: "conversation-1",
     userMessage: "跑一下测试",
+    attachments: [],
     subAgentRuns: {},
     subAgentDescriptions: {},
     run: { ...initialRunState, status: "running", steps },
@@ -110,7 +112,9 @@ describe("selectPendingInteractions", () => {
     expect(selectPendingInteractions(undefined)).toEqual([]);
     expect(selectPendingInteractions({
       id: "turn-1",
+      conversationId: "conversation-1",
       userMessage: "跑一下测试",
+      attachments: [],
       subAgentRuns: {},
       subAgentDescriptions: {},
       run: { ...initialRunState, status: "cancelled", steps },

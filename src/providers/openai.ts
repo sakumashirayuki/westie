@@ -13,30 +13,25 @@ import {
   ProviderTruncatedOutputError,
   validateProviderUsage,
   type LlmProvider,
+  type ProviderAttachment,
   type ProviderRequest,
   type ProviderStreamEvent,
   type ProviderUsage,
 } from "../provider-protocol.js";
 import type { TranscriptMessage } from "../transcript.js";
 import { validateTranscriptBatches } from "../transcript.js";
+import {
+  STREAM_IDLE_TIMEOUT_MS,
+  streamingRequestOptions,
+  validateTokenLimits,
+  type ProviderRequestOptions,
+} from "./openai-request-options.js";
 import { classifyProviderError } from "./provider-errors.js";
 import { StreamAttempt } from "./stream-attempt.js";
-import {
-  serializeStopHookResultForModel,
-  serializeSubAgentResultForModel,
-  serializeToolResultForModel,
-} from "./tool-result-boundary.js";
+import { serializeToolResultForModel } from "./tool-result-boundary.js";
+import { prepareUserMessage } from "./user-message.js";
 
-const REQUEST_TIMEOUT_MS = 60_000;
-const STREAM_MAX_RETRIES = 0;
-/** 流开始后连续这么久收不到数据就中止本次请求。推理模型思考期间可能长时间不发 delta。 */
-const STREAM_IDLE_TIMEOUT_MS = 180_000;
-
-export interface ProviderRequestOptions {
-  readonly timeout: number;
-  readonly maxRetries: number;
-  readonly signal?: AbortSignal;
-}
+export type { ProviderRequestOptions } from "./openai-request-options.js";
 
 export type CreateStreamingResponse = (
   body: ResponseCreateParamsStreaming,
@@ -62,6 +57,7 @@ export class OpenAIProvider implements LlmProvider {
   readonly model: string;
   readonly contextWindowTokens?: number;
   readonly maxOutputTokens?: number;
+  readonly imageInputKind = "responses" as const;
   readonly #createStreamingResponse: CreateStreamingResponse;
 
   constructor(options: OpenAIProviderOptions) {
@@ -71,14 +67,7 @@ export class OpenAIProvider implements LlmProvider {
     if (options.model.trim() === "") {
       throw new Error("OpenAI model must not be empty.");
     }
-    validateOptionalPositiveInteger(
-      options.contextWindowTokens,
-      "OpenAI contextWindowTokens",
-    );
-    validateOptionalPositiveInteger(
-      options.maxOutputTokens,
-      "OpenAI maxOutputTokens",
-    );
+    validateTokenLimits(options, "OpenAI");
 
     this.model = options.model;
     this.contextWindowTokens = options.contextWindowTokens;
@@ -106,7 +95,7 @@ export class OpenAIProvider implements LlmProvider {
       STREAM_IDLE_TIMEOUT_MS,
       "OpenAI",
     );
-    const input = createInput(request.transcript);
+    const input = createInput(request.transcript, request.attachments);
     try {
       const stream = await this.#createStreamingResponse(
         {
@@ -143,11 +132,7 @@ export class OpenAIProvider implements LlmProvider {
           store: false,
           stream: true,
         },
-        {
-          timeout: REQUEST_TIMEOUT_MS,
-          maxRetries: STREAM_MAX_RETRIES,
-          signal: attempt.signal,
-        },
+        streamingRequestOptions(attempt.signal),
       );
 
       for await (const event of stream) {
@@ -319,29 +304,30 @@ function mapOpenAIUsage(response: {
   };
 }
 
-function validateOptionalPositiveInteger(
-  value: number | undefined,
-  name: string,
-): void {
-  if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
-    throw new Error(`${name} must be a positive integer.`);
-  }
-}
-
-function createInput(transcript: readonly TranscriptMessage[]): ResponseInput {
+function createInput(
+  transcript: readonly TranscriptMessage[],
+  attachments?: ReadonlyMap<string, ProviderAttachment>,
+): ResponseInput {
   validateTranscriptBatches(transcript);
   const input: ResponseInput = [];
   for (const message of transcript) {
     if (message.role === "user") {
-      let content = message.content;
-      if ("source" in message) {
-        if (message.source === "sub_agent") {
-          content = serializeSubAgentResultForModel(message);
-        } else {
-          content = serializeStopHookResultForModel(message);
-        }
+      const { text, imageUrls } = prepareUserMessage(message, attachments);
+      if (imageUrls.length === 0) {
+        input.push({ role: "user", content: text });
+        continue;
       }
-      input.push({ role: "user", content });
+      input.push({
+        role: "user",
+        content: [
+          ...(text === "" ? [] : [{ type: "input_text" as const, text }]),
+          ...imageUrls.map((imageUrl) => ({
+            type: "input_image" as const,
+            image_url: imageUrl,
+            detail: "high" as const,
+          })),
+        ],
+      });
       continue;
     }
     if (message.role === "tool") {

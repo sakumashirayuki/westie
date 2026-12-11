@@ -10,7 +10,9 @@ function turn(
 ): ConversationTurnState {
   return {
     id: "turn-1",
+    conversationId: "conversation-1",
     userMessage: "重构上下文压缩",
+    attachments: [],
     subAgentRuns: {},
     subAgentDescriptions: {},
     run: {

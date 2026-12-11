@@ -35,7 +35,7 @@ export function RunResult({ run }: { run: RunState }) {
         <strong className="text-[#962f27]">
           {errorTitle(run.error.kind)}
         </strong>
-        <p className="my-2 text-[#70443f]">{run.error.message}</p>
+        <p className="my-2 whitespace-pre-line text-[#70443f]">{run.error.message}</p>
         {run.error.code === "MODEL_UNAVAILABLE" && (
           <p className="my-2 text-[#70443f]">
             模型服务暂时不可用，自动重试已用尽。稍后重新发送即可。

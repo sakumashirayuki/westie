@@ -134,7 +134,9 @@ describe("conversationReducer", () => {
     const state = conversationReducer(initialConversationState, {
       type: "start",
       turnId: "turn-1",
+      conversationId: "conversation-1",
       userMessage: "First",
+      attachments: [],
     });
 
     expect(conversationReducer(state, { type: "reset" })).toEqual(
@@ -146,7 +148,9 @@ describe("conversationReducer", () => {
     let state = conversationReducer(initialConversationState, {
       type: "start",
       turnId: "turn-1",
+      conversationId: "conversation-1",
       userMessage: "First",
+      attachments: [],
     });
     state = conversationReducer(state, {
       type: "event",
@@ -165,7 +169,9 @@ describe("conversationReducer", () => {
     state = conversationReducer(state, {
       type: "start",
       turnId: "turn-2",
+      conversationId: "conversation-1",
       userMessage: "Second",
+      attachments: [],
     });
     state = conversationReducer(state, {
       type: "event",
@@ -262,7 +268,9 @@ describe("conversation usage", () => {
     const started = conversationReducer(hydrated, {
       type: "start",
       turnId: "turn-1",
+      conversationId: "conversation-1",
       userMessage: "hi",
+      attachments: [],
     });
     expect(started.usage.inputTokens).toBe(300);
 
@@ -300,7 +308,9 @@ describe("conversation usage", () => {
     const started = conversationReducer(initialConversationState, {
       type: "start",
       turnId: "turn-1",
+      conversationId: "conversation-1",
       userMessage: "hi",
+      attachments: [],
     });
     const withUsage = conversationReducer(started, {
       type: "event",
@@ -344,7 +354,9 @@ describe("conversationReducer with sub agent events", () => {
     let state = conversationReducer(initialConversationState, {
       type: "start",
       turnId: "turn-1",
+      conversationId: "conversation-1",
       userMessage: "委托",
+      attachments: [],
     });
     state = conversationReducer(state, {
       type: "event",

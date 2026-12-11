@@ -3,10 +3,19 @@ import {
   ContextLimitExceededError,
   type AgentContextBuilder,
 } from "../agent-loop.js";
-import type { LlmProvider, ProviderUsage } from "../provider-protocol.js";
+import type {
+  LlmProvider,
+  ProviderAttachment,
+  ProviderUsage,
+} from "../provider-protocol.js";
+import { resolveImageInputPolicy } from "../providers/image-input.js";
 import type { RunUsageLog, SummaryUsageRecord } from "../run-usage.js";
 import { transcriptBytes, type TranscriptMessage } from "../transcript.js";
 import type { Tool } from "../tools.js";
+import {
+  collectProviderAttachments,
+  projectImageContext,
+} from "./attachment-collector.js";
 import {
   ContextBudget,
   estimateRequestBytes,
@@ -36,6 +45,13 @@ export interface ContextBuilderOptions {
   readonly initialCompactions?: readonly RunContextCompaction[];
   readonly onRequestEstimate?: (report: RequestEstimateReport) => void;
   readonly usageLog?: RunUsageLog;
+  /** 按附件 ID 加载图片字节；缺省时带图片的转录在投影后按读取失败处理。 */
+  readonly loadAttachment?: (
+    id: string,
+  ) => { readonly mediaType: string; readonly data: Buffer } | undefined;
+  readonly loadAttachmentSize?: (
+    id: string,
+  ) => number | undefined;
 }
 
 /**
@@ -67,8 +83,14 @@ export class ContextBuilder implements AgentContextBuilder {
   readonly #usageLog?: RunUsageLog;
   readonly #runId?: string;
   readonly #onRequestEstimate?: (report: RequestEstimateReport) => void;
+  readonly #loadAttachment: NonNullable<ContextBuilderOptions["loadAttachment"]>;
+  readonly #loadAttachmentSize: NonNullable<ContextBuilderOptions["loadAttachmentSize"]>;
+  readonly #imagePolicy: ReturnType<typeof resolveImageInputPolicy>;
 
   constructor(options: ContextBuilderOptions) {
+    this.#loadAttachment = options.loadAttachment ?? (() => undefined);
+    this.#loadAttachmentSize = options.loadAttachmentSize ?? (() => undefined);
+    this.#imagePolicy = resolveImageInputPolicy(options.provider);
     const initialCompactions = options.initialCompactions ?? [];
     const latestCompaction = initialCompactions.at(-1);
     this.#budget = new ContextBudget({
@@ -124,21 +146,37 @@ export class ContextBuilder implements AgentContextBuilder {
       readonly step?: number;
       readonly signal?: AbortSignal;
     },
-  ): Promise<{ readonly transcript: readonly TranscriptMessage[] }> {
+  ): Promise<{
+    readonly transcript: readonly TranscriptMessage[];
+    readonly attachments?: ReadonlyMap<string, ProviderAttachment>;
+  }> {
     request.signal?.throwIfAborted();
-    const estimate = (transcript: readonly TranscriptMessage[]) =>
+    const sizes = new Map<string, number | undefined>();
+    const project = (transcript: readonly TranscriptMessage[]) =>
+      projectImageContext(transcript, (id) => {
+        if (!sizes.has(id)) sizes.set(id, this.#loadAttachmentSize(id));
+        return sizes.get(id);
+      }, this.#imagePolicy);
+    const estimateProjection = (projection: ReturnType<typeof projectImageContext>) =>
       this.#budget.estimateTokens({
         systemPrompt: request.systemPrompt,
-        transcript,
+        transcript: projection.transcript,
         tools: request.tools,
-      });
+      }) + projection.imageTokens;
 
-    const transcript = await this.#compactCurrentRun(request, estimate);
-    const estimatedInputTokens = estimate(transcript);
+    const compacted = await this.#compactCurrentRun(
+      request,
+      (transcript) => estimateProjection(project(transcript)),
+      project,
+    );
+    const projection = project(compacted);
+    const { transcript, imageTokens } = projection;
+    const estimatedInputTokens = estimateProjection(projection);
     if (estimatedInputTokens >= this.#budget.inputTokenLimit) {
       throw new ContextLimitExceededError();
     }
-    this.#lastRequest = request.step === undefined ? undefined : {
+    // 图片 token 无法用于校准纯文本的字节/token 系数。
+    this.#lastRequest = request.step === undefined || imageTokens > 0 ? undefined : {
       step: request.step,
       requestBytes: estimateRequestBytes({
         systemPrompt: request.systemPrompt,
@@ -155,7 +193,8 @@ export class ContextBuilder implements AgentContextBuilder {
       triggerTokens: this.#budget.triggerTokens,
       compactions: this.#compactor.compactions.length,
     });
-    return { transcript };
+    const attachments = collectProviderAttachments(transcript, this.#loadAttachment);
+    return attachments.size === 0 ? { transcript } : { transcript, attachments };
   }
 
   /** 用上一步的真实 usage 校准字节/token 系数，供之后的估算使用。 */
@@ -186,6 +225,7 @@ export class ContextBuilder implements AgentContextBuilder {
       readonly signal?: AbortSignal;
     },
     estimate: (transcript: readonly TranscriptMessage[]) => number,
+    project: (transcript: readonly TranscriptMessage[]) => ReturnType<typeof projectImageContext>,
   ): Promise<readonly TranscriptMessage[]> {
     const projected = this.#compactor.currentTranscript(
       request.currentTranscript,
@@ -193,7 +233,7 @@ export class ContextBuilder implements AgentContextBuilder {
     const originalRequestTokens = estimate(projected);
     if (originalRequestTokens < this.#budget.triggerTokens) return projected;
 
-    const floor = this.#protectedFloor(request);
+    const floor = this.#protectedFloor(request, project);
     if (floor.total >= this.#budget.inputTokenLimit) {
       throw new ContextLimitExceededError(describeProtectedFloor(
         floor,
@@ -273,7 +313,7 @@ export class ContextBuilder implements AgentContextBuilder {
     readonly systemPrompt: string;
     readonly currentTranscript: readonly TranscriptMessage[];
     readonly tools: readonly Tool[];
-  }): ProtectedFloor {
+  }, project: (transcript: readonly TranscriptMessage[]) => ReturnType<typeof projectImageContext>): ProtectedFloor {
     const toTokens = (bytes: number) => this.#budget.tokensFromBytes(bytes);
     const requestOverhead = REQUEST_OVERHEAD_TOKENS;
     const systemPrompt = toTokens(
@@ -284,13 +324,11 @@ export class ContextBuilder implements AgentContextBuilder {
       request.currentTranscript,
       request.currentTranscript.length - 1,
     );
-    const currentUserInput = toTokens(transcriptBytes(
-      openTurnIndexes
-        .map((index) => request.currentTranscript[index])
-        .filter((message): message is TranscriptMessage =>
-          message !== undefined
-        ),
-    ));
+    const openUserMessages = project(openTurnIndexes
+      .map((index) => request.currentTranscript[index])
+      .filter((message): message is TranscriptMessage => message !== undefined));
+    const currentUserInput = toTokens(transcriptBytes(openUserMessages.transcript)) +
+      openUserMessages.imageTokens;
     const protectedSkillGroups = toTokens(transcriptBytes(
       this.#compactor.protectedSkillGroups(request.currentTranscript),
     ));

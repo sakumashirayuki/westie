@@ -1,4 +1,7 @@
-import type { SubAgentStopReason } from "../application/conversation-store.js";
+import type {
+  ConversationAttachmentView,
+  SubAgentStopReason,
+} from "../application/conversation-store.js";
 import type { RunUsageTotals } from "../run-usage.js";
 
 export type ConversationRunStatus =
@@ -49,11 +52,15 @@ export interface ConversationTurnView {
   readonly id: string;
   readonly userMessage: string;
   readonly assistantMessage?: string;
+  /** 该轮用户消息携带的图片附件展示元数据；无附件时省略。 */
+  readonly attachments?: readonly ConversationAttachmentView[];
   readonly status: ConversationRunStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly runs: readonly ConversationRunView[];
 }
+
+/** 详情响应中的图片附件展示元数据。 */
 
 export interface ConversationWorkspaceView {
   readonly name: string;
@@ -129,6 +136,17 @@ export class ConversationNotFoundError extends Error {
   constructor(conversationId: string) {
     super(`Conversation ${conversationId} was not found.`);
     this.name = "ConversationNotFoundError";
+  }
+}
+
+export class RunAlreadyAcceptedError extends Error {
+  readonly existingRunId: string;
+  constructor(conversationId: string, runId: string) {
+    super(
+      `Run ${runId} has already been accepted for conversation ${conversationId}.`,
+    );
+    this.name = "RunAlreadyAcceptedError";
+    this.existingRunId = runId;
   }
 }
 

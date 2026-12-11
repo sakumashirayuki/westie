@@ -5,10 +5,12 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import type { ConversationView } from "../src/domain/conversation.js";
 import {
   ConversationBusyError,
   ConversationNotFoundError,
   ConversationStateError,
+  RunAlreadyAcceptedError,
 } from "../src/domain/conversation.js";
 import {
   initializeSqliteSchema,
@@ -709,7 +711,7 @@ test("conversation usage sums every run including failed retries", async () => {
         }],
       },
     );
-    const retried = store.beginRun(conversation.id, "question", "run-attempt-2", 2);
+    const retried = store.beginRun(conversation.id, "question", "run-attempt-2", { attempt: 2 });
     store.appendRunMessages(
       conversation.id,
       retried.turnId,
@@ -1050,5 +1052,97 @@ test("SQLite child persistence writes usage prefixes once and rejects divergence
     const unknown = database.prepare("SELECT input_tokens, output_tokens FROM run_model_calls WHERE run_id = ? AND seq = 2").get(parent.runId);
     assert.equal(unknown?.input_tokens, null);
     assert.equal(unknown?.output_tokens, null);
+  });
+});
+
+test("SQLite store persists opening attachments and reuses them across attempts", async () => {
+  await withStore(({ database, store }) => {
+    const conversation = store.createConversation("/workspace", "workspace_sandbox");
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC",
+      "base64",
+    );
+    const begun = store.beginRun(
+      conversation.id,
+      "看这张图",
+      "run-attach",
+      {
+        attachments: [{
+          id: "att-1",
+          name: "pixel.png",
+          mediaType: "image/png",
+          width: 1,
+          height: 1,
+          data: png,
+        }],
+      },
+    );
+    assert.equal(begun.turnId.length > 0, true);
+    assert.deepEqual(store.loadConversationTranscript(conversation.id), [{
+      role: "user",
+      content: "看这张图",
+      attachmentIds: ["att-1"],
+    }]);
+    assert.deepEqual(store.getConversation(conversation.id).turns[0]?.attachments, [{
+      id: "att-1",
+      name: "pixel.png",
+      mediaType: "image/png",
+      width: 1,
+      height: 1,
+    }]);
+    assert.deepEqual(store.readAttachment(conversation.id, "att-1")?.data, png);
+
+    store.appendRunMessages(conversation.id, begun.turnId, begun.runId, [], { status: "failed" });
+    const retried = store.beginRun(conversation.id, "ignored retry input", "run-attach-retry", { attempt: 2 });
+    assert.equal(retried.turnId, begun.turnId);
+    assert.deepEqual(store.loadConversationTranscript(conversation.id), [{
+      role: "user",
+      content: "看这张图",
+      attachmentIds: ["att-1"],
+    }]);
+    assert.deepEqual(store.getConversation(conversation.id).turns[0]?.attachments?.map(({ id }) => id), ["att-1"]);
+    assert.deepEqual(store.readAttachment(conversation.id, "att-1")?.data, png);
+
+    database.exec("DELETE FROM conversations WHERE id = '" + conversation.id + "'");
+    assert.equal(
+      database.prepare("SELECT COUNT(*) AS n FROM turn_attachments").get()?.n,
+      0,
+    );
+  });
+});
+
+test("idempotency is scoped to a conversation across text and attachment submissions", async () => {
+  await withStore(({ store }) => {
+    const first = store.createConversation("/workspace", "workspace_sandbox");
+    const other = store.createConversation("/workspace", "workspace_sandbox");
+    const key = "same-key";
+    const original = store.beginRun(first.id, "text", "original", { idempotencyKey: key });
+    assert.throws(
+      () => store.beginRun(first.id, "duplicate", "unused", { attachments: [], idempotencyKey: key }),
+      (error) => error instanceof RunAlreadyAcceptedError && error.existingRunId === original.runId,
+    );
+    store.beginRun(other.id, "other", "other-run", { idempotencyKey: key });
+    assert.equal(store.findIdempotentRun(other.id, key), "other-run");
+
+    store.appendRunMessages(first.id, original.turnId, original.runId, [], { status: "failed" });
+    const subsequentAttempt = store.beginRun(first.id, "text", "internal-retry", { attempt: 2 });
+    assert.equal(subsequentAttempt.turnId, original.turnId);
+    assert.equal(store.findIdempotentRun(first.id, key), original.runId);
+    assert.equal(store.getConversation(first.id).turns.length, 1);
+  });
+});
+
+test("a failed attachment write rolls back the run and idempotency key", async () => {
+  await withStore(({ store }) => {
+    const { id } = store.createConversation("/workspace", "workspace_sandbox");
+    const image = { id: "duplicate", name: "test.png", mediaType: "image/png" as const,
+      width: 1, height: 1, data: Buffer.from([1]) };
+    assert.throws(() => store.beginRun(
+      id, "image", "rolled-back", { attachments: [image, image], idempotencyKey: "retry-key" },
+    ), /UNIQUE constraint failed/);
+    assert.equal(store.getConversation(id).turns.length, 0);
+    assert.equal(store.findIdempotentRun(id, "retry-key"), undefined);
+    store.beginRun(id, "image", "accepted", { attachments: [image], idempotencyKey: "retry-key" });
+    assert.equal(store.findIdempotentRun(id, "retry-key"), "accepted");
   });
 });

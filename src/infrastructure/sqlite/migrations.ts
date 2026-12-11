@@ -8,7 +8,7 @@ import { immediateTransaction } from "./transaction.js";
  * 存量库从当前版本逐级升级到 `LATEST_SCHEMA_VERSION`。结构变更与版本号
  * 在同一事务中提交。
  */
-export const LATEST_SCHEMA_VERSION = 7;
+export const LATEST_SCHEMA_VERSION = 9;
 
 export class SchemaVersionError extends Error {
   constructor(message: string) {
@@ -245,6 +245,46 @@ const MIGRATIONS: readonly Migration[] = [
 
         CREATE INDEX IF NOT EXISTS persistent_services_workspace_status_idx
           ON persistent_services(workspace_root, status, created_at DESC);
+      `);
+    },
+  },
+  /**
+   * 7 → 8：新增 `turn_attachments` 表，保存用户消息的图片附件原始字节与展示
+   * 元数据。该表是新增表，没有存量行；已有轮次的用户消息与转录原样读取。
+   * 附件通过 `turn_id → turns.id` 随轮次级联删除，最终随会话删除一起清理。
+   *
+   * 建库脚本在 initializeSqliteSchema 中已用 IF NOT EXISTS 建过这张表（新库直接
+   * 是 v8），升级路径上也用 IF NOT EXISTS 保持幂等、避免与建库脚本冲突。
+   */
+  {
+    version: 8,
+    apply(database) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS turn_attachments (
+          id TEXT NOT NULL PRIMARY KEY,
+          turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 3),
+          filename TEXT NOT NULL CHECK (length(filename) BETWEEN 1 AND 255),
+          media_type TEXT NOT NULL CHECK (media_type IN ('image/jpeg', 'image/png')),
+          width INTEGER NOT NULL CHECK (width BETWEEN 1 AND 8192),
+          height INTEGER NOT NULL CHECK (height BETWEEN 1 AND 8192),
+          data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 5242880),
+          CHECK (width * height <= 16777216),
+          UNIQUE (turn_id, position)
+        ) STRICT;
+      `);
+    },
+  },
+  /** 8 → 9：为首次发送保存可空幂等键，存量轮次保持 NULL。 */
+  {
+    version: 9,
+    apply(database) {
+      database.exec(`
+        ALTER TABLE turns ADD COLUMN idempotency_key TEXT NULL
+          CHECK (idempotency_key IS NULL OR length(idempotency_key) BETWEEN 1 AND 128);
+        CREATE UNIQUE INDEX turns_idempotency_key_idx
+          ON turns(conversation_id, idempotency_key)
+          WHERE idempotency_key IS NOT NULL;
       `);
     },
   },

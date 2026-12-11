@@ -70,9 +70,15 @@ export function initializeSqliteSchema(database: DatabaseSync): void {
           ),
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        idempotency_key TEXT NULL
+          CHECK (idempotency_key IS NULL OR length(idempotency_key) BETWEEN 1 AND 128),
         UNIQUE (conversation_id, position),
         UNIQUE (conversation_id, opening_seq)
       ) STRICT;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS turns_idempotency_key_idx
+        ON turns(conversation_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,
@@ -127,6 +133,19 @@ export function initializeSqliteSchema(database: DatabaseSync): void {
         created_at TEXT NOT NULL,
         PRIMARY KEY (conversation_id, position),
         UNIQUE (conversation_id, covered_through_seq)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS turn_attachments (
+        id TEXT NOT NULL PRIMARY KEY,
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 3),
+        filename TEXT NOT NULL CHECK (length(filename) BETWEEN 1 AND 255),
+        media_type TEXT NOT NULL CHECK (media_type IN ('image/jpeg', 'image/png')),
+        width INTEGER NOT NULL CHECK (width BETWEEN 1 AND 8192),
+        height INTEGER NOT NULL CHECK (height BETWEEN 1 AND 8192),
+        data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 5242880),
+        CHECK (width * height <= 16777216),
+        UNIQUE (turn_id, position)
       ) STRICT;
 
       CREATE TABLE IF NOT EXISTS sub_agent_runs (

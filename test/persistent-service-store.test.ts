@@ -64,6 +64,8 @@ test("a version 6 database upgrades to version 7 with a new empty table", async 
     // 降回版本 6：删掉新增表（索引随表一起删除）。
     database.exec(`
       DROP TABLE persistent_services;
+      DROP INDEX turns_idempotency_key_idx;
+      ALTER TABLE turns DROP COLUMN idempotency_key;
       PRAGMA user_version = 6;
       INSERT INTO conversations (
         id, revision, workspace_root, execution_mode, created_at, updated_at
