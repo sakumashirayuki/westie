@@ -324,26 +324,24 @@ export function useConversationRun(onRunSettled: () => void) {
       const controller = new AbortController();
       active.controller = controller;
       try {
-        await subscribe();
+        await subscribe().catch((error: unknown) => {
+          if (
+            !controller.signal.aborted &&
+            error instanceof HttpRunError &&
+            error.status === 410 &&
+            error.code === "RUN_STREAM_NOT_REPLAYABLE"
+          ) {
+            return subscribe(true);
+          }
+          throw error;
+        });
+
         if (activeRef.current !== active) return;
         // 读到终态才到这里。
         active.terminated = true;
         finishActive();
         return;
       } catch (error) {
-        if (controller.signal.aborted) return;
-        if (error instanceof HttpRunError && error.status === 410 && error.code === "RUN_STREAM_NOT_REPLAYABLE") {
-          try {
-            await subscribe(true);
-            if (activeRef.current !== active) return;
-            active.terminated = true;
-            finishActive();
-            return;
-          } catch (snapshotError) {
-            // 使用快照订阅的错误决定重试或结束。
-            error = snapshotError;
-          }
-        }
         if (controller.signal.aborted || activeRef.current !== active) return;
         if (error instanceof AgentRunError) {
           finishActive();
