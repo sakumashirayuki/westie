@@ -8,7 +8,7 @@ export interface GenerateSummaryRequest {
   readonly systemPrompt: string;
   readonly source: string;
   readonly maxOutputTokens: number;
-  /** 摘要文本允许的字节数，由 ContextBudget 按窗口推导。 */
+  /** 摘要文本允许存储的 UTF-8 字节数。 */
   readonly maxSummaryBytes: number;
   readonly signal?: AbortSignal;
 }

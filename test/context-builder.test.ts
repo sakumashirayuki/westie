@@ -7,6 +7,7 @@ import {
   type LlmProvider,
 } from "../src/agent-loop.js";
 import { ContextBuilder } from "../src/application/context-builder.js";
+import { MAX_CONTEXT_SUMMARY_BYTES } from "../src/application/conversation-store.js";
 import { RunUsageLog } from "../src/run-usage.js";
 import { defineTool } from "../src/tools.js";
 import {
@@ -364,6 +365,62 @@ test("records a context_compaction call when the run is compacted", async () => 
   const calls = usageLog.calls.filter((c) => c.kind === "context_compaction");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].step, undefined);
+});
+
+test("accepts a summary larger than the input byte estimate and reuses it on the next step", async () => {
+  const summary = validSummary(" implementation".repeat(1_200));
+  assert.ok(Buffer.byteLength(summary) > 4_096 * 3.71);
+  const limits: Array<number | undefined> = [];
+  const builder = new ContextBuilder({
+    provider: {
+      model: "test-model",
+      contextWindowTokens: 200_000,
+      maxOutputTokens: 32_768,
+      async *stream(request) {
+        limits.push(request.maxOutputTokens);
+        yield { type: "completed", turn: { type: "final", content: summary } };
+      },
+    },
+  });
+  const request = {
+    systemPrompt: TEST_SYSTEM_PROMPT,
+    currentTranscript: [message("task"), ...toolPair("old", 100_000)],
+    tools: [],
+  };
+  await builder.buildContext({ ...request, step: 1 });
+  builder.observeUsage({
+    step: 1,
+    usage: {
+      model: "test-model",
+      inputTokens: 1_024 + Math.round(transcriptBytes(request.currentTranscript) / 3.71),
+      cachedInputTokens: 0,
+      outputTokens: 1,
+      reasoningTokens: 0,
+    },
+  });
+
+  const currentTranscript = [...request.currentTranscript, ...toolPair("next", 400_000)];
+  await builder.buildContext({ ...request, currentTranscript, step: 2 });
+  assert.equal(builder.compactions.length, 1);
+  assert.equal(builder.compactions[0]?.summary, summary);
+  await builder.buildContext({
+    ...request,
+    currentTranscript: [...currentTranscript, ...toolPair("latest", 1_000)],
+    step: 3,
+  });
+  assert.deepEqual(limits, [4_096]);
+});
+
+test("enforces the UTF-8 storage limit during forced compaction", async () => {
+  const builder = new ContextBuilder({
+    provider: summaryProvider(["文".repeat(Math.ceil(MAX_CONTEXT_SUMMARY_BYTES / 3))]),
+  });
+  await assert.rejects(builder.buildContext({
+    systemPrompt: TEST_SYSTEM_PROMPT,
+    currentTranscript: [message("task"), ...toolPair("old", 160_000)],
+    tools: [],
+  }), ContextCompactionFailedError);
+  assert.deepEqual(builder.compactions, []);
 });
 
 test("keeps running uncompacted when the summary provider fails under the limit", async () => {

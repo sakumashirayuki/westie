@@ -20,7 +20,7 @@ const DEFAULT_RECENT_PAIRS = 1;
 /** 未传入 summaryBudget 时的回退取值。 */
 const FALLBACK_SUMMARY_OUTPUT_TOKENS = 2_048;
 
-/** 摘要预算：输出 token 数与文本字节数，由 ContextBudget 按窗口推导后传入。 */
+/** 输出 token 数限制模型生成，字节上限限制可存储的摘要大小。 */
 export interface SummaryBudget {
   readonly outputTokens: number;
   readonly maxBytes: number;

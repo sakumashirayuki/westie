@@ -96,7 +96,7 @@ test("derives the summary budget from the window instead of a fixed constant", (
   assert.equal(production.inputTokenLimit, 963_379);
   assert.equal(production.summaryOutputTokens, 8_192);
   assert.equal(
-    production.summaryMaxBytes,
+    production.summaryReservationBytes,
     Math.ceil(8_192 * DEFAULT_BYTES_PER_TOKEN),
   );
 
@@ -170,9 +170,9 @@ test("derives a budget with a different bytes-per-token without touching the ori
   assert.equal(calibrated.inputTokenLimit, original.inputTokenLimit);
   assert.equal(calibrated.triggerTokens, original.triggerTokens);
   assert.equal(calibrated.summaryOutputTokens, original.summaryOutputTokens);
-  // 摘要字节上限依赖系数，按新系数重算。
+  // 摘要预留空间按新系数重算。
   assert.equal(
-    calibrated.summaryMaxBytes,
+    calibrated.summaryReservationBytes,
     Math.ceil(calibrated.summaryOutputTokens * 4),
   );
 });

@@ -24,6 +24,7 @@ import {
 } from "./context-budget.js";
 import {
   ContextCompactor,
+  MAX_CONTEXT_SUMMARY_BYTES,
   openTurnUserIndexes,
   type ContextCompactionCandidate,
 } from "./context-compactor.js";
@@ -119,7 +120,7 @@ export class ContextBuilder implements AgentContextBuilder {
       },
       summaryBudget: {
         outputTokens: this.#budget.summaryOutputTokens,
-        maxBytes: this.#budget.summaryMaxBytes,
+        maxBytes: MAX_CONTEXT_SUMMARY_BYTES,
       },
       ...(options.compactionRecentPairs === undefined
         ? {}
@@ -332,7 +333,7 @@ export class ContextBuilder implements AgentContextBuilder {
     const protectedSkillGroups = toTokens(transcriptBytes(
       this.#compactor.protectedSkillGroups(request.currentTranscript),
     ));
-    const summaryReservation = toTokens(this.#budget.summaryMaxBytes);
+    const summaryReservation = toTokens(this.#budget.summaryReservationBytes);
     return {
       requestOverhead,
       systemPrompt,
