@@ -30,7 +30,7 @@ export function ArchivedPage() {
   return (
     <main className="h-dvh min-w-80 overflow-hidden bg-[radial-gradient(circle_at_15%_10%,rgba(255,255,255,0.85),transparent_28rem),linear-gradient(145deg,#f7f5ee_0%,#eeece3_100%)] font-sans text-[#14201b] antialiased max-[760px]:h-auto max-[760px]:min-h-dvh max-[760px]:overflow-visible">
       <div className="flex h-full w-full flex-col p-4 max-[760px]:h-auto max-[600px]:p-2.5 max-[600px]:pb-6">
-        <div className="mx-auto grid min-h-0 w-full max-w-[1320px] flex-1 grid-cols-[270px_minmax(0,1fr)] items-stretch gap-[18px] min-[1120px]:grid-cols-[300px_minmax(0,1fr)] max-[760px]:grid-cols-1">
+        <div className="grid min-h-0 w-full flex-1 grid-cols-[270px_minmax(0,1fr)] items-stretch gap-[18px] min-[1120px]:grid-cols-[300px_minmax(0,1fr)] max-[760px]:grid-cols-1">
           <ConversationSidebarPanel
             ref={panelRef}
             catalog={catalog}
