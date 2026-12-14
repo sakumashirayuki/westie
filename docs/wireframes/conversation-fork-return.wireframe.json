@@ -1,0 +1,97 @@
+{
+  "name": "Conversation Fork Return",
+  "viewport": { "width": 1280, "height": 820 },
+  "root": {
+    "name": "Westie",
+    "direction": "horizontal",
+    "padding": 16,
+    "gap": 16,
+    "children": [
+      {
+        "name": "项目侧栏",
+        "direction": "vertical",
+        "width": 288,
+        "padding": 16,
+        "gap": 16,
+        "children": [
+          { "name": "Westie", "type": "text", "variant": "heading", "height": 40 },
+          {
+            "name": "项目内的主会话列表",
+            "direction": "vertical",
+            "gap": 8,
+            "children": [
+              { "name": "项目 · payments", "type": "text", "variant": "caption", "height": 24 },
+              { "name": "排查支付失败 · 运行中 · 选中", "type": "link", "height": 40 },
+              { "name": "核对退款日志 · 空闲", "type": "link", "height": 40 }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "子会话工作区",
+        "direction": "vertical",
+        "grow": true,
+        "padding": 24,
+        "gap": 24,
+        "children": [
+          {
+            "name": "当前层与跨层操作",
+            "direction": "vertical",
+            "gap": 8,
+            "children": [
+              { "name": "排查支付失败 › 子会话", "type": "link", "height": 32 },
+              {
+                "name": "会话标题与操作",
+                "direction": "horizontal",
+                "align": "center",
+                "justify": "space-between",
+                "gap": 4,
+                "children": [
+                  { "name": "确认重试规则", "type": "text", "variant": "heading", "height": 40 },
+                  {
+                    "name": "会话操作",
+                    "direction": "horizontal",
+                    "gap": 4,
+                    "children": [
+                      { "name": "会话树", "type": "button", "height": 40, "_solves": "从右侧抽屉查看本任务下仍可打开的分支" },
+                      { "name": "继续子会话", "type": "button", "height": 40, "_solves": "直达当前会话下最深的未结束层" },
+                      { "name": "结束子会话", "type": "button", "height": 40 }
+                    ]
+                  }
+                ]
+              },
+              { "name": "定位分叉点", "type": "link", "height": 32 }
+            ]
+          },
+          {
+            "name": "子会话记录",
+            "direction": "vertical",
+            "grow": true,
+            "gap": 16,
+            "children": [
+              { "name": "继承的对话历史 · 截至「排查支付失败」", "type": "card", "height": 88 },
+              { "name": "分叉点", "type": "divider" },
+              { "name": "你 · 网络超时后重试要换幂等键吗？", "type": "card", "height": 64 },
+              { "name": "Westie · 应复用原幂等键，避免创建第二笔请求。", "type": "card", "height": 80 }
+            ]
+          },
+          {
+            "name": "子会话输入区",
+            "direction": "vertical",
+            "padding": 16,
+            "gap": 8,
+            "children": [
+              { "name": "在子会话里继续追问", "type": "input", "height": 64, "maxWidth": 920 },
+              {
+                "name": "发送操作",
+                "direction": "horizontal",
+                "justify": "flex-end",
+                "children": [{ "name": "发送", "type": "button", "height": 40 }]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

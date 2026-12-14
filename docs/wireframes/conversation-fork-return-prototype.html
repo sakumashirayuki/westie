@@ -1,0 +1,668 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Westie · 会话分叉与回传</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #17251e;
+      --muted: #5d6b63;
+      --line: #dfe3d9;
+      --accent: #245c46;
+      --selected: #e8f0e8;
+      --surface: #fdfdfa;
+      --quiet: #f4f5ef;
+      --running: #6e501c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: #efefe7;
+      font: 14px/1.6 system-ui, -apple-system, "PingFang SC", sans-serif;
+    }
+    button, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; opacity: .48; }
+    :focus-visible { outline: 2px solid #367c60; outline-offset: 3px; }
+    h1, h2, p { margin: 0; }
+    .app {
+      display: grid;
+      grid-template-columns: 288px minmax(0, 1fr);
+      gap: 16px;
+      min-height: 560px;
+      height: 100dvh;
+      max-width: 1440px;
+      margin: auto;
+      padding: 16px;
+    }
+    .sidebar, .workspace { border: 1px solid var(--line); border-radius: 18px; background: var(--surface); min-height: 0; }
+    .sidebar { display: flex; flex-direction: column; padding: 16px; }
+    .brand { font-size: 22px; font-weight: 750; letter-spacing: -.045em; }
+    .side-head { margin: 27px 0 9px; font-size: 12px; font-weight: 650; color: var(--muted); }
+    .project { margin-bottom: 7px; padding: 0 8px; font-weight: 650; }
+    .root-list, .tree { overflow: auto; min-height: 0; flex: 1; }
+    .root-list ul, .tree ul { list-style: none; margin: 0; padding: 0; }
+    .tree ul ul { border-left: 1px solid #cdd9ce; margin-left: 13px; padding-left: 9px; }
+    .tree-row {
+      display: flex;
+      width: 100%;
+      align-items: center;
+      gap: 6px;
+      justify-content: space-between;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      background: transparent;
+      padding: 8px;
+      margin-bottom: 3px;
+      text-align: left;
+    }
+    .tree-row span:first-child { min-width: 0; overflow-wrap: anywhere; }
+    .tree-row:hover, .ghost:hover { background: var(--quiet); }
+    .tree-row[aria-current] { background: var(--selected); border-color: #c9ddcc; color: var(--accent); font-weight: 650; }
+    .tree-row small { color: var(--muted); white-space: nowrap; font-size: 11px; }
+    .tree-row .running { color: var(--running); }
+    .side-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-top: 1px solid var(--line);
+      margin-top: 16px;
+      padding-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .workspace { display: flex; flex-direction: column; min-width: 0; }
+    .page-head { padding: 18px 26px; border-bottom: 1px solid var(--line); }
+    .path { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 7px; color: var(--muted); font-size: 12px; }
+    .title-row { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    h1 { font-size: clamp(20px, 2.1vw, 27px); line-height: 1.35; font-weight: 690; }
+    h2 { font-size: 20px; line-height: 1.4; }
+    .meta { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; color: var(--muted); margin-top: 8px; font-size: 12px; }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 99px;
+      background: var(--quiet);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .status.running { color: var(--running); background: #f7efdc; }
+    .status.running::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #ae762a; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .button, .ghost { padding: 6px 12px; min-height: 34px; border: 1px solid #ccd8cc; border-radius: 8px; background: var(--surface); }
+    .button:not(:disabled):hover { background: var(--quiet); }
+    .button.primary { background: var(--accent); color: white; border-color: var(--accent); }
+    .button.primary:not(:disabled):hover { background: #194c37; }
+    .ghost { border-color: transparent; background: transparent; padding-inline: 8px; }
+    .text-action { color: var(--accent); border: 0; background: transparent; padding: 0; text-align: left; text-underline-offset: 3px; }
+    .text-action:hover { text-decoration: underline; }
+    .thread { flex: 1; overflow: auto; min-height: 0; padding: 23px 26px; scroll-padding: 20px; }
+    .thread-inner, .composer { max-width: 740px; margin-inline: auto; }
+    .entry { margin-bottom: 15px; }
+    .entry header { display: flex; gap: 8px; align-items: baseline; color: var(--muted); font-size: 12px; }
+    .entry header .text-action { margin-left: auto; }
+    .entry p { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .entry.highlight { outline: 2px solid #79a88c; outline-offset: 5px; border-radius: 8px; }
+    .user, .answer, .live, .returned { padding: 12px 15px; border: 1px solid var(--line); border-radius: 12px; }
+    .user { background: var(--quiet); }
+    .live { border-style: dashed; color: var(--muted); }
+    .returned { border-color: #d3e0d5; background: #f0f5ef; }
+    .returned footer { display: flex; gap: 8px 14px; flex-wrap: wrap; margin-top: 7px; color: var(--muted); font-size: 12px; }
+    .inheritance { padding: 9px 13px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+    .inheritance summary { cursor: pointer; }
+    .inheritance .entry { margin-top: 10px; margin-bottom: 0; }
+    .divider { display: flex; align-items: center; gap: 10px; margin: 18px 0; color: var(--muted); font-size: 12px; }
+    .divider::before, .divider::after { content: ""; height: 1px; flex: 1; background: var(--line); }
+    .composer-region { padding: 12px 26px 16px; border-top: 1px solid var(--line); }
+    textarea {
+      width: 100%;
+      min-height: 62px;
+      display: block;
+      padding: 9px 11px;
+      border: 1px solid #d2d9d1;
+      border-radius: 9px;
+      background: #fff;
+      resize: vertical;
+    }
+    .composer textarea { max-height: 160px; }
+    .composer .actions { justify-content: flex-end; margin-top: 8px; }
+    .empty { color: var(--muted); font-size: 13px; }
+    dialog {
+      width: min(520px, calc(100% - 28px));
+      max-height: calc(100dvh - 28px);
+      padding: 22px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 16px 50px #1d302526;
+    }
+    dialog::backdrop { background: #19251c58; }
+    .tree-drawer {
+      inset: 0 0 0 auto;
+      width: min(420px, 100%);
+      height: 100dvh;
+      max-height: none;
+      margin: 0;
+      padding: 0;
+      border-radius: 16px 0 0 16px;
+    }
+    .tree-drawer[open] { display: flex; flex-direction: column; }
+    .drawer-header { padding: 20px; border-bottom: 1px solid var(--line); }
+    .drawer-header small { display: block; color: var(--muted); margin-top: 4px; }
+    .tree-drawer .tree { padding: 12px; }
+    .tree-drawer .empty { padding: 8px; }
+    dialog p { margin-top: 8px; color: var(--muted); }
+    dialog .actions { justify-content: flex-end; margin-top: 18px; }
+    .anchor-preview { margin: 12px 0 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--quiet); overflow-wrap: anywhere; }
+    .anchor-preview small { display: block; color: var(--muted); margin-bottom: 4px; }
+    .summary-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 14px 0 5px; }
+    .summary-heading label { font-weight: 650; }
+    #summary { min-height: 105px; }
+    #summary-status { margin-top: 0; font-size: 12px; }
+    #summary-status:not(:empty) { margin-top: 5px; }
+    @media (max-width: 720px) {
+      .app { display: block; height: auto; padding: 8px; }
+      .sidebar { margin-bottom: 8px; }
+      .root-list { max-height: 160px; }
+      .tree-drawer { border-radius: 0; }
+      .side-head { margin-top: 8px; }
+      .workspace { min-height: 65dvh; }
+      .page-head, .thread, .composer-region { padding-inline: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">westie</div>
+      <h2 class="side-head">项目</h2>
+      <div class="project">payments</div>
+      <nav class="root-list" id="root-list" aria-label="主会话列表"></nav>
+      <div class="side-foot">
+        <span>交互原型</span>
+        <button class="ghost" id="reset" type="button">重置演示</button>
+      </div>
+    </aside>
+    <main class="workspace">
+      <header class="page-head" id="page-head"></header>
+      <section class="thread" id="thread" aria-label="对话记录"></section>
+      <section class="composer-region" id="composer-region" aria-label="消息输入"></section>
+    </main>
+  </div>
+
+  <dialog id="tree-drawer" class="tree-drawer" aria-labelledby="tree-title">
+    <header class="drawer-header">
+      <div class="title-row">
+        <div>
+          <h2 id="tree-title">会话树</h2>
+          <small id="tree-root"></small>
+        </div>
+        <form method="dialog"><button class="ghost" autofocus>关闭</button></form>
+      </div>
+    </header>
+    <nav class="tree" id="tree" aria-label="会话树"></nav>
+  </dialog>
+
+  <dialog id="fork-dialog" aria-labelledby="fork-title">
+    <form method="dialog" id="fork-form">
+      <h2 id="fork-title">分叉子会话</h2>
+      <p id="fork-parent"></p>
+      <blockquote class="anchor-preview">
+        <small id="anchor-label"></small>
+        <div id="anchor-text"></div>
+      </blockquote>
+      <p>子会话继承截至这条消息的历史。它会使用当前项目工作目录。</p>
+      <div class="actions">
+        <button class="ghost" value="cancel" autofocus>取消</button>
+        <button class="button primary" value="fork">创建子会话</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="finish-dialog" aria-labelledby="finish-title">
+    <form method="dialog" id="finish-form">
+      <h2 id="finish-title">结束子会话</h2>
+      <p id="finish-parent"></p>
+      <p>两种操作都会从会话树移除该子会话。回传时，父会话会保留你确认的摘要。</p>
+      <div class="summary-heading">
+        <label for="summary">回传摘要</label>
+        <button class="button" id="generate-summary" type="button">生成摘要</button>
+      </div>
+      <textarea id="summary" rows="4" autofocus></textarea>
+      <p id="summary-status" role="status"></p>
+      <div class="actions">
+        <button class="ghost" value="cancel">取消</button>
+        <button class="button" value="discard">丢弃子会话</button>
+        <button class="button primary" value="return" id="confirm-return">回传并结束</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="close-order-dialog" aria-labelledby="close-order-title">
+    <form method="dialog" id="close-order-form">
+      <h2 id="close-order-title">先结束下一层子会话</h2>
+      <p id="close-order-target"></p>
+      <div class="actions">
+        <button class="ghost" value="cancel" autofocus>取消</button>
+        <button class="button primary" value="open">打开最深一层</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    const storageKey = 'westie.conversation-fork-return.demo.v1';
+    const initial = {
+      selected: 'root',
+      nextId: 1,
+      frames: {
+        root: {
+          id: 'root',
+          title: '排查支付失败',
+          status: 'open',
+          running: true,
+          inherited: [],
+          entries: [
+            { id: 'request-1', kind: 'user', text: '先看网关日志，找出支付失败发生在哪一层。' },
+            { id: 'result-1', kind: 'answer', anchor: true, text: '网关已收到请求。部分请求在等待支付服务响应时超时，需要确认超时后如何安全重试。' },
+            { id: 'request-2', kind: 'user', anchor: true, text: '继续排查支付失败，确认重试有没有导致重复扣款。' },
+          ],
+        },
+        refunds: {
+          id: 'refunds',
+          title: '核对退款日志',
+          status: 'open',
+          running: false,
+          inherited: [],
+          entries: [
+            { id: 'refund-request', kind: 'user', text: '核对昨天几笔退款的状态。' },
+            { id: 'refund-result', kind: 'answer', anchor: true, text: '退款服务已受理请求，可以通过退款单号继续核对到账状态。' },
+          ],
+        },
+      },
+    };
+
+    const get = id => document.getElementById(id);
+    let demo = structuredClone(initial);
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey));
+      if (saved?.frames?.[saved.selected]) demo = { ...saved, frames: { ...demo.frames, ...saved.frames } };
+    } catch {
+      // The preview can run without browser storage.
+    }
+    let forkAnchor;
+    let closeOrderTarget;
+    let summaryTimer;
+
+    function save() {
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(demo));
+      } catch {
+        // Session state is still available in memory.
+      }
+    }
+
+    function element(tag, className, ...children) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      node.append(...children);
+      return node;
+    }
+
+    function button(label, className, onClick) {
+      const node = element('button', className, label);
+      node.type = 'button';
+      node.addEventListener('click', onClick);
+      return node;
+    }
+
+    function openChild(frame) {
+      return Object.values(demo.frames).find(child => child.parent === frame.id && child.status === 'open');
+    }
+
+    function openLeaf(frame) {
+      let next = openChild(frame);
+      let leaf;
+      while (next) {
+        leaf = next;
+        next = openChild(leaf);
+      }
+      return leaf;
+    }
+
+    function ancestorsOf(frame) {
+      const ancestors = [];
+      for (let item = frame; item.parent; item = demo.frames[item.parent]) {
+        ancestors.unshift(demo.frames[item.parent]);
+      }
+      return ancestors;
+    }
+
+    function displayStatus(frame) {
+      if (frame.running) return '运行中';
+      if (frame.parent) return '未结束';
+      return '空闲';
+    }
+
+    function select(id, anchorId) {
+      demo.selected = id;
+      save();
+      render();
+      if (anchorId) {
+        const target = get('entry-' + anchorId);
+        if (target) {
+          target.closest('details')?.setAttribute('open', '');
+          target.classList.add('highlight');
+          target.tabIndex = -1;
+          target.focus({ preventScroll: true });
+          target.scrollIntoView({ block: 'nearest' });
+          return;
+        }
+      }
+      get('conversation-title').focus({ preventScroll: true });
+    }
+
+    function conversationRow(frame, current, onClick) {
+      const row = button('', 'tree-row', onClick);
+      row.append(element('span', '', frame.title), element('small', frame.running ? 'running' : '', displayStatus(frame)));
+      if (current) row.setAttribute('aria-current', frame.id === demo.selected ? 'page' : 'true');
+      return element('li', '', row);
+    }
+
+    function treeRow(frame) {
+      const item = conversationRow(frame, frame.id === demo.selected, () => {
+        get('tree-drawer').close();
+        select(frame.id);
+      });
+      const child = openChild(frame);
+      if (child) item.append(element('ul', '', treeRow(child)));
+      return item;
+    }
+
+    function showTree(root) {
+      get('tree-root').textContent = root.title;
+      const tree = get('tree');
+      tree.replaceChildren(element('ul', '', treeRow(root)));
+      if (!openChild(root)) {
+        tree.append(element('p', 'empty', '没有可打开的子会话。'));
+      }
+      get('tree-drawer').showModal();
+      tree.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' });
+    }
+
+    function showFork(frame, entry) {
+      forkAnchor = entry;
+      get('fork-parent').textContent = '父会话 · ' + frame.title;
+      get('anchor-label').textContent = entry.kind === 'user' ? '本轮开场消息 · 包含本条' : '分叉点 · 包含本条';
+      get('anchor-text').textContent = entry.text;
+      get('fork-dialog').showModal();
+    }
+
+    function showFinish(frame) {
+      const leaf = openLeaf(frame);
+      if (leaf) {
+        closeOrderTarget = leaf.id;
+        get('close-order-target').textContent = '当前最深一层是「' + leaf.title + '」。';
+        get('close-order-dialog').showModal();
+        return;
+      }
+      const parent = demo.frames[frame.parent];
+      get('finish-parent').textContent = '回传到 · ' + parent.title;
+      const answer = frame.entries.findLast(entry => entry.kind === 'answer');
+      resetSummaryGeneration();
+      get('summary').value = answer?.text ?? '';
+      get('generate-summary').disabled = !frame.entries.length;
+      get('summary-status').textContent = frame.entries.length ? '' : '子会话产生消息后可生成摘要。';
+      updateReturnButton();
+      get('finish-dialog').showModal();
+    }
+
+    function renderHeader(frame, ancestors) {
+      const path = element('nav', 'path');
+      for (const parent of ancestors) {
+        path.append(button(parent.title, 'text-action', () => select(parent.id)), ' › ');
+      }
+      path.append(frame.parent ? '子会话' : '主会话');
+      path.setAttribute('aria-label', '会话路径');
+
+      const title = element('h1', '', frame.title);
+      title.id = 'conversation-title';
+      title.tabIndex = -1;
+      const treeButton = button('会话树', 'button', () => showTree(ancestors[0] ?? frame));
+      treeButton.setAttribute('aria-haspopup', 'dialog');
+      const actions = element('div', 'actions', treeButton);
+      if (frame.status === 'open') {
+        const leaf = openLeaf(frame);
+        const anchor = [...frame.inherited, ...frame.entries].findLast(entry => entry.anchor && !entry.pending);
+        if (leaf) {
+          actions.append(button('继续子会话', 'button primary', () => select(leaf.id)));
+        } else {
+          const forkButton = button('分叉', 'button', () => showFork(frame, anchor));
+          forkButton.disabled = !anchor;
+          if (!anchor) forkButton.title = '有已完成的轮次后可以分叉';
+          actions.append(forkButton);
+        }
+        if (frame.parent) actions.append(button('结束子会话', 'button', () => showFinish(frame)));
+      }
+
+      const meta = element('div', 'meta',
+        element('span', 'status' + (frame.running ? ' running' : ''), displayStatus(frame)),
+        '工作区 · payments');
+      if (frame.parent) {
+        meta.append(button('定位分叉点', 'text-action', () => select(frame.parent, frame.anchorId)));
+      }
+      get('page-head').replaceChildren(path, element('div', 'title-row', title, actions), meta);
+    }
+
+    function renderEntry(frame, entry) {
+      const labels = { user: '你', answer: 'Westie', returned: '子会话回传' };
+      const header = element('header', '', element('strong', '', labels[entry.kind]));
+      if (entry.kind !== 'user' && entry.anchor && !entry.pending && frame.status === 'open' && !openChild(frame)) {
+        header.append(button('从此处分叉', 'text-action', () => showFork(frame, entry)));
+      }
+      const content = element('article', 'entry ' + entry.kind, header, element('p', '', entry.text));
+      content.id = 'entry-' + entry.id;
+      if (entry.kind === 'returned') {
+        const footer = element('footer', '');
+        const sourceTitle = entry.sourceTitle ?? demo.frames[entry.source]?.title;
+        if (sourceTitle) footer.append(element('span', '', '来源 · ' + sourceTitle));
+        if (entry.pending) footer.append(element('span', 'status running', '下一轮可用'));
+        content.append(footer);
+      }
+      return content;
+    }
+
+    function renderThread(frame) {
+      const inner = element('div', 'thread-inner');
+      if (frame.parent) {
+        const inherited = element('details', 'inheritance',
+          element('summary', '', '继承的历史 · ' + frame.inherited.length + ' 条消息'));
+        inherited.append(...frame.inherited.map(entry => renderEntry(frame, entry)));
+        inner.append(inherited, element('div', 'divider', '分叉点'));
+        if (!frame.entries.length) inner.append(element('p', 'empty', '在下方输入，开始子会话。'));
+      }
+      inner.append(...frame.entries.filter(entry => !entry.pending).map(entry => renderEntry(frame, entry)));
+      if (frame.running) {
+        inner.append(element('article', 'entry live',
+          element('header', '', element('strong', '', 'Westie · 运行中')),
+          element('p', '', '正在核对网关日志和支付请求的幂等键…')));
+      }
+      inner.append(...frame.entries.filter(entry => entry.pending).map(entry => renderEntry(frame, entry)));
+      get('thread').replaceChildren(inner);
+      get('thread').scrollTop = 0;
+    }
+
+    function renderComposer(frame) {
+      const composer = element('form', 'composer');
+      const input = element('textarea', '');
+      input.rows = 2;
+      input.setAttribute('aria-label', '输入消息');
+      input.placeholder = frame.running ? '运行中可以插话' : '输入消息';
+      const send = element('button', 'button primary', frame.running ? '插话' : '发送');
+      send.type = 'submit';
+      send.disabled = true;
+      input.addEventListener('input', () => { send.disabled = !input.value.trim(); });
+      const actions = element('div', 'actions');
+      if (frame.running) actions.append(button('停止', 'button', () => stopRun(frame)));
+      actions.append(send);
+      composer.append(input, actions);
+      composer.addEventListener('submit', event => {
+        event.preventDefault();
+        const message = input.value.trim();
+        if (message) sendMessage(frame, message);
+      });
+      get('composer-region').replaceChildren(composer);
+    }
+
+    function render() {
+      const frame = demo.frames[demo.selected];
+      const ancestors = ancestorsOf(frame);
+      const root = ancestors[0] ?? frame;
+      const roots = Object.values(demo.frames).filter(item => !item.parent);
+      get('root-list').replaceChildren(element('ul', '', ...roots.map(item =>
+        conversationRow(item, item.id === root.id, () => select(item.id)))));
+      renderHeader(frame, ancestors);
+      renderThread(frame);
+      renderComposer(frame);
+    }
+
+    function append(frame, entry) {
+      const item = { id: frame.id + '-' + frame.entries.length, ...entry };
+      const firstPending = frame.entries.findIndex(message => message.pending);
+      if (!entry.pending && firstPending >= 0) frame.entries.splice(firstPending, 0, item);
+      else frame.entries.push(item);
+    }
+
+    function sendMessage(frame, message) {
+      append(frame, { kind: 'user', text: message });
+      if (!frame.running) {
+        const latestReturn = frame.entries.findLast(entry => entry.kind === 'returned');
+        let reply = '网络超时后重试应复用原幂等键，避免创建新的支付请求。';
+        if (latestReturn) {
+          reply = '我会把子会话回传的结论纳入排查，继续核对重复扣款风险。';
+        } else if ((ancestorsOf(frame)[0] ?? frame).id === 'refunds') {
+          reply = '可以用退款单号确认受理和到账两个状态。';
+        }
+        append(frame, { kind: 'answer', text: reply, anchor: true });
+      }
+      save();
+      render();
+      get('thread').scrollTop = get('thread').scrollHeight;
+      get('composer-region').querySelector('textarea').focus({ preventScroll: true });
+    }
+
+    function stopRun(frame) {
+      frame.running = false;
+      for (const entry of frame.entries) {
+        entry.pending = false;
+        if (entry.kind === 'user') entry.anchor = false;
+      }
+      save();
+      render();
+    }
+
+    get('fork-form').addEventListener('submit', event => {
+      if (event.submitter?.value !== 'fork') return;
+      event.preventDefault();
+      const frame = demo.frames[demo.selected];
+      if (openChild(frame)) return;
+      const entries = [...frame.inherited, ...frame.entries].filter(entry => !entry.pending);
+      const index = entries.findIndex(entry => entry.id === forkAnchor.id);
+      if (index < 0) return;
+
+      const id = 'session-' + demo.nextId++;
+      const firstSibling = !Object.values(demo.frames).some(child => child.parent === frame.id);
+      let title = '核对幂等键示例';
+      if (frame.id === 'root') title = firstSibling ? '确认重试规则' : '重试规则补充排查';
+      if ((ancestorsOf(frame)[0] ?? frame).id === 'refunds') title = '核对退款状态';
+      demo.frames[id] = {
+        id, title, parent: frame.id, anchorId: forkAnchor.id, status: 'open', running: false,
+        inherited: structuredClone(entries.slice(0, index + 1)), entries: [],
+      };
+      get('fork-dialog').close();
+      select(id);
+    });
+
+    function updateReturnButton() {
+      get('confirm-return').disabled = summaryTimer !== undefined || !get('summary').value.trim();
+    }
+
+    function resetSummaryGeneration() {
+      clearTimeout(summaryTimer);
+      summaryTimer = undefined;
+      get('summary').readOnly = false;
+    }
+
+    get('summary').addEventListener('input', updateReturnButton);
+    get('finish-dialog').addEventListener('close', resetSummaryGeneration);
+
+    get('generate-summary').addEventListener('click', () => {
+      const frame = demo.frames[demo.selected];
+      const summary = get('summary');
+      const button = get('generate-summary');
+      const status = get('summary-status');
+      button.disabled = true;
+      summary.readOnly = true;
+      status.textContent = '正在生成摘要…';
+
+      summaryTimer = setTimeout(() => {
+        const findings = frame.entries.filter(entry => entry.kind === 'answer' || entry.kind === 'returned').slice(-2);
+        let draft = '这次子会话还没有形成明确结论。';
+        if (findings.length) draft = ['本次结论', ...findings.map(entry => entry.text)].join('\n');
+        summary.value = draft;
+        summaryTimer = undefined;
+        summary.readOnly = false;
+        button.disabled = false;
+        status.textContent = '摘要已生成，可编辑后回传。';
+        updateReturnButton();
+      }, 550);
+      updateReturnButton();
+    });
+
+    get('finish-form').addEventListener('submit', event => {
+      const action = event.submitter?.value;
+      if (action !== 'return' && action !== 'discard') return;
+      event.preventDefault();
+      const frame = demo.frames[demo.selected];
+      if (frame.status !== 'open' || openChild(frame)) return;
+      const summary = get('summary').value.trim();
+      if (action === 'return' && (summaryTimer !== undefined || !summary)) return;
+
+      const parent = demo.frames[frame.parent];
+      let returnId;
+      if (action === 'return') {
+        append(parent, { kind: 'returned', text: summary, sourceTitle: frame.title, anchor: true, pending: parent.running });
+        returnId = parent.entries.at(-1).id;
+        frame.status = 'returned';
+      } else {
+        frame.status = 'discarded';
+      }
+      get('finish-dialog').close();
+      select(parent.id, returnId);
+    });
+
+    get('close-order-form').addEventListener('submit', event => {
+      if (event.submitter?.value !== 'open') return;
+      event.preventDefault();
+      get('close-order-dialog').close();
+      select(closeOrderTarget);
+    });
+
+    get('reset').addEventListener('click', () => {
+      demo = structuredClone(initial);
+      save();
+      select('root');
+    });
+
+    const selected = demo.frames[demo.selected];
+    const closedFrame = [...ancestorsOf(selected), selected].find(frame => frame.status !== 'open');
+    if (closedFrame) select(closedFrame.parent);
+    else render();
+  </script>
+</body>
+</html>
