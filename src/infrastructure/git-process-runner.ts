@@ -223,7 +223,8 @@ function spawnGit(
       });
     });
 
+    // run() 已在获取并发名额后检查取消状态，
+    // 从该检查到注册监听之间同步执行，不存在异步取消窗口。
     command.signal?.addEventListener("abort", handleAbort, { once: true });
-    if (command.signal?.aborted) handleAbort();
   });
 }
