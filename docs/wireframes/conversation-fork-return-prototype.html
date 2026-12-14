@@ -112,7 +112,6 @@
     .user { background: var(--quiet); }
     .live { border-style: dashed; color: var(--muted); }
     .returned { border-color: #d3e0d5; background: #f0f5ef; }
-    .returned footer { display: flex; gap: 8px 14px; flex-wrap: wrap; margin-top: 7px; color: var(--muted); font-size: 12px; }
     .inheritance { padding: 9px 13px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); font-size: 13px; }
     .inheritance summary { cursor: pointer; }
     .inheritance .entry { margin-top: 10px; margin-bottom: 0; }
@@ -467,12 +466,8 @@
       }
       const content = element('article', 'entry ' + entry.kind, header, element('p', '', entry.text));
       content.id = 'entry-' + entry.id;
-      if (entry.kind === 'returned') {
-        const footer = element('footer', '');
-        const sourceTitle = entry.sourceTitle ?? demo.frames[entry.source]?.title;
-        if (sourceTitle) footer.append(element('span', '', '来源 · ' + sourceTitle));
-        if (entry.pending) footer.append(element('span', 'status running', '下一轮可用'));
-        content.append(footer);
+      if (entry.kind === 'returned' && entry.pending) {
+        header.append(element('span', 'status running', '下一轮可用'));
       }
       return content;
     }
@@ -636,7 +631,7 @@
       const parent = demo.frames[frame.parent];
       let returnId;
       if (action === 'return') {
-        append(parent, { kind: 'returned', text: summary, sourceTitle: frame.title, anchor: true, pending: parent.running });
+        append(parent, { kind: 'returned', text: summary, anchor: true, pending: parent.running });
         returnId = parent.entries.at(-1).id;
         frame.status = 'returned';
       } else {
