@@ -303,7 +303,7 @@ test("ConversationRunService persists normalized tool actions", async (t) => {
   );
 });
 
-test("ConversationRunService uses and persists a compacted provider view", async (t) => {
+test("ConversationRunService persists and reuses compactions across runs", async (t) => {
   const { database, store } = createSQLiteTestStore(t);
   const conversation = store.createConversation("/workspace", "workspace_sandbox");
   const largeTool = defineTool({
@@ -328,11 +328,11 @@ test("ConversationRunService uses and persists a compacted provider view", async
       summaryCalls += 1;
       // 下限 4,096 抬起后被 provider 的 4,000 压回。
       assert.equal(request.maxOutputTokens, 4_000);
-      return finalTurn(validSummary("完成任务"));
+      return finalTurn(validSummary(summaryCalls === 1 ? "完成任务" : "继续任务"));
     }
     agentCalls += 1;
-    return agentCalls === 1
-      ? toolCallTurn("read", {}, "large-call")
+    return agentCalls === 1 || agentCalls === 3
+      ? toolCallTurn("read", {}, `large-call-${agentCalls}`)
       : finalTurn("done");
   }, providerCapacity);
   const service = new ConversationRunService({
@@ -393,6 +393,29 @@ test("ConversationRunService uses and persists a compacted provider view", async
     "tool",
     "assistant",
   ]);
+
+  const second = service.startRun({
+    conversationId: conversation.id,
+    input: "use the large tool again",
+  });
+  await consumeEvents(second.events);
+  assert.equal(summaryCalls, 2);
+  assert.equal(store.getConversation(conversation.id).turns[1].status, "completed");
+  assert.deepEqual(
+    store.loadConversationCompactions(conversation.id).map(
+      ({ position, coveredThroughSeq, summary }) => ({ position, coveredThroughSeq, summary }),
+    ),
+    [
+      { position: 0, coveredThroughSeq: 2, summary: validSummary("完成任务") },
+      { position: 1, coveredThroughSeq: 6, summary: validSummary("继续任务") },
+    ],
+  );
+
+  const third = service.startRun({ conversationId: conversation.id, input: "recap" });
+  await consumeEvents(third.events);
+  const latest = requests.at(-1)!.transcript[0];
+  assert.equal(latest.role, "user");
+  assert.match(latest.content, /继续任务/);
 });
 
 test("ConversationRunService persists business failures", async (t) => {

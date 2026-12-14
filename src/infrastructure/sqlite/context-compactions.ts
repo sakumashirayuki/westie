@@ -47,6 +47,15 @@ export function insertContextCompactions(
   conversationId: string,
   compactions: readonly RunContextCompaction[],
 ): void {
+  if (compactions.length === 0) return;
+
+  // 压缩器在每个 Run 内从 0 编号，落库时接续当前会话的已有记录。
+  const row = database.prepare(`
+    SELECT COALESCE(MAX(position), -1) + 1 AS next_position
+    FROM conversation_context_compactions
+    WHERE conversation_id = $conversationId
+  `).get({ "$conversationId": conversationId });
+  const base = expectInteger(row?.next_position, "next_position");
   const insert = database.prepare(`
     INSERT INTO conversation_context_compactions (
       conversation_id,
@@ -65,7 +74,7 @@ export function insertContextCompactions(
   for (const compaction of compactions) {
     insert.run({
       "$conversationId": conversationId,
-      "$position": compaction.position,
+      "$position": base + compaction.position,
       "$coveredThroughSeq": compaction.coveredThroughSeq,
       "$summaryText": compaction.summary,
       "$createdAt": compaction.createdAt,
