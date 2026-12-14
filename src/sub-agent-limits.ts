@@ -1,5 +1,5 @@
 /** 子 Run 的步数上限；到达时走现有的交接步，交接说明成为 answer。 */
-export const SUB_AGENT_MAX_STEPS = 128;
+export const SUB_AGENT_MAX_STEPS = 256;
 
 export const STOP_AGENT_REASON_MAX_BYTES = 1024;
 

@@ -690,7 +690,8 @@ test("records a child that hits the step limit as completed with step_limit", as
   assert.equal(record.status, "completed");
   assert.equal(record.stopReason, "step_limit");
   assert.deepEqual(finishes, ["completed:step_limit"]);
-  assert.equal(SUB_AGENT_MAX_STEPS, 128);
+  assert.equal(SUB_AGENT_MAX_STEPS, 256);
+  assert.equal(calls, SUB_AGENT_MAX_STEPS);
 });
 
 test("publishes a cancelled terminal event with the recorded usage", async () => {

@@ -6,7 +6,7 @@
 
 ## 步数与历史窗口
 
-- `maxSteps` 限制一次 Agent 任务最多调用 LLM 的轮数，默认和 HTTP 上限均为 512；它不是时间限制。`agent` 工具启动的子 Run 固定 128 步，到达上限时走同样的交接步，交接说明成为它的 `answer`。
+- `maxSteps` 限制一次 Agent 任务最多调用 LLM 的轮数，默认和 HTTP 上限均为 512；它不是时间限制。`agent` 工具启动的子 Run 固定 256 步，到达上限时走同样的交接步，交接说明成为它的 `answer`。
 - 子 Run 与父 Run 共享 Bash 的审批与会话级授权、workspace 边界和执行模式；每个子 Run 有自己的 Seatbelt 指纹与资源配额。工具并发上限 5 按 Run 各自计：父 Run 一批 5 个子 Run、每个子 Run 一批 5 个只读工具时，进程里最多 25 个工具同时执行；一个 Conversation 同时打开的 Provider 流至多 6 条。父 Run 被取消时 `signal` 传入全部子 Run。子 Run 没有插话入口，运行中追加的用户消息只进父 Run。子 Run 的 transcript 单独持久化，单个子 Run 同样受 16 MiB 上限约束。
 - 无状态 Run 的 `maxHistorySteps` 控制最近几组完整 `assistant/tool` 历史，默认 4。会话 Run 的 canonical transcript 始终完整；ContextBuilder 可把当前 Run 的旧完整工具调用对投影为一条累计摘要，再按容量选择以前成功的完整 Run。
 - ContextBuilder 在每次 Provider 请求前重算预算；模型容量和输出预留分别来自 `AGENT_MODEL_CONTEXT_TOKENS` 与 `AGENT_MODEL_MAX_OUTPUT_TOKENS`，可用 `AGENT_MAX_HISTORY_TOKENS` 进一步限制旧历史。
