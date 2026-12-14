@@ -11,7 +11,7 @@ import type {
 } from "../domain/conversation.js";
 
 export const MAX_RUN_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
-/** 摘要文本的绝对上界，只用于存储层校验；实际预算由 ContextBudget 推导。 */
+/** 压缩器和存储层共用的摘要 UTF-8 字节上限。 */
 export const MAX_CONTEXT_SUMMARY_BYTES = 64 * 1024;
 
 export interface RunContextCompaction {

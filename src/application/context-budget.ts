@@ -48,8 +48,8 @@ export class ContextBudget {
   readonly triggerTokens: number;
   /** 一次摘要调用允许的输出 token 数。 */
   readonly summaryOutputTokens: number;
-  /** 摘要文本允许的字节数，同时用作压缩投影里的占位预留。 */
-  readonly summaryMaxBytes: number;
+  /** 按输入的字节/token 系数估算摘要在上下文中的预留空间。 */
+  readonly summaryReservationBytes: number;
   /** 当前使用的字节/token 系数；Run 内可由真实 usage 校准后派生新实例。 */
   readonly bytesPerToken: number;
   readonly #summaryBudgetRatio: number;
@@ -96,7 +96,7 @@ export class ContextBudget {
         Math.floor(inputTokenLimit * summaryBudgetRatio),
       ),
     );
-    this.summaryMaxBytes = Math.min(
+    this.summaryReservationBytes = Math.min(
       MAX_CONTEXT_SUMMARY_BYTES,
       Math.ceil(this.summaryOutputTokens * bytesPerToken),
     );
