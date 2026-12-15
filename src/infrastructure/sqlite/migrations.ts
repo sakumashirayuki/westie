@@ -8,7 +8,7 @@ import { immediateTransaction } from "./transaction.js";
  * 存量库从当前版本逐级升级到 `LATEST_SCHEMA_VERSION`。结构变更与版本号
  * 在同一事务中提交。
  */
-export const LATEST_SCHEMA_VERSION = 9;
+export const LATEST_SCHEMA_VERSION = 10;
 
 export class SchemaVersionError extends Error {
   constructor(message: string) {
@@ -285,6 +285,48 @@ const MIGRATIONS: readonly Migration[] = [
         CREATE UNIQUE INDEX turns_idempotency_key_idx
           ON turns(conversation_id, idempotency_key)
           WHERE idempotency_key IS NOT NULL;
+      `);
+    },
+  },
+  /**
+   * 9 → 10：新增 `conversation_forks` 表，保存父子会话关系与回传结果。这是新增
+   * 表，没有存量行；存量会话自然都是根会话，原始消息、图片和压缩记录原样保留。
+   *
+   * 建库脚本在 initializeSqliteSchema 中已用 IF NOT EXISTS 建过这张表和三个索引
+   * （新库直接是 v10），升级路径上也用 IF NOT EXISTS 保持幂等、避免与建库脚本
+   * 冲突。
+   */
+  {
+    version: 10,
+    apply(database) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS conversation_forks (
+          id INTEGER PRIMARY KEY,
+          child_id TEXT NOT NULL UNIQUE
+            REFERENCES conversations(id) ON DELETE CASCADE,
+          parent_id TEXT NOT NULL
+            REFERENCES conversations(id) ON DELETE RESTRICT,
+          fork_seq INTEGER NOT NULL CHECK (fork_seq >= 0),
+          state TEXT NOT NULL DEFAULT 'open'
+            CHECK (state IN ('open', 'returned', 'discarded')),
+          return_summary TEXT,
+          return_seq INTEGER CHECK (return_seq IS NULL OR return_seq >= 0),
+          CHECK (child_id <> parent_id),
+          CHECK (
+            (state = 'returned' AND return_summary IS NOT NULL
+              AND length(trim(return_summary)) > 0)
+            OR (state IN ('open', 'discarded') AND return_summary IS NULL
+              AND return_seq IS NULL)
+          )
+        ) STRICT;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS conversation_forks_open_idx
+          ON conversation_forks(parent_id) WHERE state = 'open';
+        CREATE UNIQUE INDEX IF NOT EXISTS conversation_forks_return_idx
+          ON conversation_forks(parent_id, return_seq)
+          WHERE return_seq IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS conversation_forks_parent_idx
+          ON conversation_forks(parent_id, id);
       `);
     },
   },

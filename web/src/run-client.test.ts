@@ -242,18 +242,27 @@ describe("conversation client", () => {
     const detail = {
       ...summary,
       usage: emptyRunUsageTotals(),
+      // 根会话：没有分叉关系，路径只有自身，没有继承消息与回传。
+      fork: null,
+      chain: [{ id: summary.id, title: summary.workspace.name, forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [{
         id: "turn-1",
         userMessage: "Question",
         status: "failed",
         createdAt: summary.createdAt,
         updatedAt: summary.updatedAt,
+        openingSeq: 1,
         runs: [{
           id: "run-1",
           attempt: 1,
           status: "failed",
           createdAt: summary.createdAt,
           updatedAt: summary.updatedAt,
+          firstSeq: 1,
           error: { code: "MODEL_FAILED", message: "Model failed." },
           usage: emptyUsage(),
           steeringMessages: [{ seq: 3, content: "先跑测试" }],

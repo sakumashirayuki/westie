@@ -73,6 +73,12 @@ describe("access mode views", () => {
       workspace: { name: "project-conversation-id-123", canonicalPath: "/workspace/conversation-id-123" },
       workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
       usage: emptyRunUsageTotals(),
+      fork: null,
+      chain: [{ id: "conversation-id-123", title: "project-conversation-id-123", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [],
     };
     const html = renderToStaticMarkup(createElement(WorkspacePanel, {
@@ -98,6 +104,12 @@ describe("access mode views", () => {
       workspace: { name: "project-conversation-id-123", canonicalPath: "/workspace/conversation-id-123" },
       workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
       usage: emptyRunUsageTotals(),
+      fork: null,
+      chain: [{ id: "conversation-id-123", title: "project-conversation-id-123", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [],
     };
     const view = render(createElement(WorkspacePanel, {
@@ -136,6 +148,12 @@ describe("access mode views", () => {
         availability: { status: "missing" },
       },
       usage: emptyRunUsageTotals(),
+      fork: null,
+      chain: [{ id: "missing-workspace", title: "project-missing-workspace", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [],
     };
     const html = renderToStaticMarkup(createElement(WorkspacePanel, {
@@ -155,6 +173,12 @@ describe("access mode views", () => {
       workspace: { name: "workspace", canonicalPath: path },
       workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
       usage: emptyRunUsageTotals(),
+      fork: null,
+      chain: [{ id: "long-path", title: "workspace", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [],
     };
     const html = renderToStaticMarkup(createElement(WorkspacePanel, {

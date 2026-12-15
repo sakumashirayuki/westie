@@ -12,11 +12,11 @@ import type { RunRegistry } from "../application/run-registry.js";
 import {
   ConversationArchivedError,
   ConversationBusyError,
-  ConversationNotFoundError,
   RunAlreadyAcceptedError,
 } from "../domain/conversation.js";
+import { ConversationArchivingError } from "../domain/conversation-fork.js";
+import { writeConversationAccessError } from "./conversation-fork-errors.js";
 import {
-  writeConversationNotFound,
   writeFullAccessRequiresLoopback,
   writeHttpError,
   writeJson,
@@ -112,10 +112,7 @@ export class ConversationRunSseRoute {
         conversationId,
       );
     } catch (error) {
-      if (error instanceof ConversationNotFoundError) {
-        writeConversationNotFound(response);
-        return;
-      }
+      if (writeConversationAccessError(response, error)) return;
       throw error;
     }
 
@@ -170,10 +167,7 @@ export class ConversationRunSseRoute {
         ...(body.idempotencyKey === undefined ? {} : { idempotencyKey: body.idempotencyKey }),
       }));
     } catch (error) {
-      if (error instanceof ConversationNotFoundError) {
-        writeConversationNotFound(response);
-        return;
-      }
+      if (writeConversationAccessError(response, error)) return;
       if (error instanceof RunAlreadyAcceptedError) {
         writeRunAlreadyAccepted(response, error.existingRunId);
         return;
@@ -204,6 +198,15 @@ export class ConversationRunSseRoute {
           status: 409,
           code: "CONVERSATION_ARCHIVED",
           message: "Conversation is archived.",
+        });
+        return;
+      }
+      if (error instanceof ConversationArchivingError) {
+        writeHttpError(response, {
+          status: 409,
+          code: "CONVERSATION_ARCHIVING",
+          message: "The conversation is being archived.",
+          retryable: true,
         });
         return;
       }

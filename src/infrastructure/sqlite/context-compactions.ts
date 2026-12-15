@@ -42,10 +42,19 @@ export function validateRunContextCompactions(
   });
 }
 
+/**
+ * 写入一批新的压缩记录。
+ *
+ * `compaction.position` 是当次批次内的位置，由 `ContextCompactor.adopt` 从 0 编排；
+ * 持久化位置要接在已有记录之后，因为子会话在创建时已经继承了父会话的摘要。
+ * `lastWrittenIndex` 是本轮消息写入后可见数组的最后一个下标，用来确认新切点没有
+ * 越过已落库的末尾。
+ */
 export function insertContextCompactions(
   database: DatabaseSync,
   conversationId: string,
   compactions: readonly RunContextCompaction[],
+  lastWrittenIndex: number,
 ): void {
   if (compactions.length === 0) return;
 
@@ -56,6 +65,21 @@ export function insertContextCompactions(
     WHERE conversation_id = $conversationId
   `).get({ "$conversationId": conversationId });
   const base = expectInteger(row?.next_position, "next_position");
+  const existing = readConversationCompactions(database, conversationId);
+  const storedCoverage = existing.at(-1)?.coveredThroughSeq ?? -1;
+  const first = compactions[0];
+  if (first.coveredThroughSeq <= storedCoverage) {
+    throw new Error(
+      "Context compaction coverage must exceed the stored coverage.",
+    );
+  }
+  const last = compactions[compactions.length - 1];
+  if (last.coveredThroughSeq > lastWrittenIndex) {
+    throw new Error(
+      "Context compaction coverage must not exceed the written transcript.",
+    );
+  }
+
   const insert = database.prepare(`
     INSERT INTO conversation_context_compactions (
       conversation_id,

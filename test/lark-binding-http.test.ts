@@ -276,3 +276,87 @@ test("rename response keeps the larkBound decoration in sync with the binding", 
     false,
   );
 });
+test("lark binding routes answer 410 for a closed child conversation", async (t) => {
+  const database = openSqliteDatabase(":memory:");
+  initializeSqliteSchema(database);
+  const conversationStore = new SQLiteConversationStore(database);
+  const larkBindingStore = new LarkBindingStore(database);
+  const root = conversationStore.createConversation(
+    "/workspace/lark-closed",
+    "workspace_sandbox",
+  );
+  const begun = conversationStore.beginRun(root.id, "问题一", "run-root");
+  conversationStore.appendRunMessages(root.id, begun.turnId, begun.runId, [
+    { role: "assistant", content: "回答一" },
+  ], { status: "completed", finalAnswer: "回答一" });
+  const child = conversationStore.createFork({ parentId: root.id, forkSeq: 1 });
+  // 开放期间绑定过一次，随后结束子会话；绑定行保留在已结束的会话上。
+  larkBindingStore.bind({
+    chatId: "oc-closed",
+    openId: "ou-1",
+    conversationId: child,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  const conversationService = new ConversationService(conversationStore);
+  const conversationRunService = new ConversationRunService({
+    conversationStore,
+    loadWorkspaceInstructions: async () => undefined,
+    workspaceRuntimeProvider: {
+      async get(workspaceRoot, executionMode) {
+        return { workspaceRoot, executionMode, sandboxRunner: { run: async () => { throw new Error("n/a"); } } as never, tools: [] };
+      },
+    },
+    provider: {
+      model: "test",
+      async *stream() {
+        throw new Error("provider should not be called");
+      },
+    },
+  });
+  const controller = new AgentController({
+    conversationService,
+    conversationRunService,
+    registry: new RunRegistry({ runService: conversationRunService }),
+    interactionBroker: new InMemoryInteractionBroker(),
+    larkBindingRoutes: new LarkBindingRoutes({
+      bindingStore: larkBindingStore,
+      tokenStore: new LarkBindingTokenStore(() => 1_700_000_000_000),
+      conversationService,
+      bridgeEnabled: true,
+    }),
+    larkBindingStore,
+  });
+  const server = createAgentServer(controller);
+  t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); database.close(); }));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const detail = await fetch(
+    `${origin}/v1/agent/conversations/${child}`,
+  ).then((response) => response.json() as Promise<{ revision: number }>);
+  const finished = await fetch(
+    `${origin}/v1/agent/conversations/${child}:finishFork`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ revision: detail.revision, action: "discard" }),
+    },
+  );
+  assert.equal(finished.status, 200);
+
+  const bindingUrl = `${origin}/v1/agent/conversations/${child}/lark-binding`;
+  const get = await fetch(bindingUrl);
+  assert.equal(get.status, 410);
+  const body = await get.json() as { error: { code: string; redirectId: string } };
+  assert.equal(body.error.code, "CONVERSATION_CLOSED");
+  assert.equal(body.error.redirectId, root.id);
+
+  const unbind = await fetch(bindingUrl, { method: "DELETE" });
+  assert.equal(unbind.status, 410);
+  // 已结束会话的绑定不被改写。
+  assert.equal(
+    larkBindingStore.findByConversationId(child)?.createdAt,
+    "2026-01-01T00:00:00.000Z",
+  );
+});

@@ -135,6 +135,34 @@ export function initializeSqliteSchema(database: DatabaseSync): void {
         UNIQUE (conversation_id, covered_through_seq)
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS conversation_forks (
+        id INTEGER PRIMARY KEY,
+        child_id TEXT NOT NULL UNIQUE
+          REFERENCES conversations(id) ON DELETE CASCADE,
+        parent_id TEXT NOT NULL
+          REFERENCES conversations(id) ON DELETE RESTRICT,
+        fork_seq INTEGER NOT NULL CHECK (fork_seq >= 0),
+        state TEXT NOT NULL DEFAULT 'open'
+          CHECK (state IN ('open', 'returned', 'discarded')),
+        return_summary TEXT,
+        return_seq INTEGER CHECK (return_seq IS NULL OR return_seq >= 0),
+        CHECK (child_id <> parent_id),
+        CHECK (
+          (state = 'returned' AND return_summary IS NOT NULL
+            AND length(trim(return_summary)) > 0)
+          OR (state IN ('open', 'discarded') AND return_summary IS NULL
+            AND return_seq IS NULL)
+        )
+      ) STRICT;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS conversation_forks_open_idx
+        ON conversation_forks(parent_id) WHERE state = 'open';
+      CREATE UNIQUE INDEX IF NOT EXISTS conversation_forks_return_idx
+        ON conversation_forks(parent_id, return_seq)
+        WHERE return_seq IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS conversation_forks_parent_idx
+        ON conversation_forks(parent_id, id);
+
       CREATE TABLE IF NOT EXISTS turn_attachments (
         id TEXT NOT NULL PRIMARY KEY,
         turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,

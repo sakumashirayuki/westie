@@ -4,7 +4,6 @@ import type {
   ConversationProjectView,
   ConversationSummaryView,
   ConversationView,
-  WorkspaceKind,
 } from "../domain/conversation.js";
 import {
   ConversationArchivedError,
@@ -15,8 +14,21 @@ import {
 import type {
   ConversationProjectAssignment,
   ConversationStore,
-  StoredWorkspaceKind,
+  FinishConversationForkCommand,
 } from "./conversation-store.js";
+import {
+  ConversationClosedError,
+  ConversationHasOpenChildError,
+  ConversationNotChildError,
+  ConversationNotRootError,
+  ConversationRevisionConflictError,
+  ConversationSummaryUnavailableError,
+  type ConversationFinishResult,
+} from "../domain/conversation-fork.js";
+import type { LlmProvider } from "../provider-protocol.js";
+import type { ContextBudget } from "./context-budget.js";
+import { ConversationArchiveGate } from "./conversation-archive-gate.js";
+import { generateForkSummaryDraft, type ForkSummaryDraft } from "./fork-summary-generation.js";
 import type { GitRunner } from "../infrastructure/git-process-runner.js";
 import { GIT_WORKTREE_TIMEOUT_MS } from "../infrastructure/git-process-runner.js";
 import type {
@@ -79,6 +91,12 @@ export interface ConversationServiceOptions {
    * 未知、可用。
    */
   readonly statusSource?: WorkspaceStatusDependencies;
+  /** 生成回传草稿使用的模型；缺省时草稿接口返回「暂不可用」。 */
+  readonly provider?: LlmProvider;
+  /** 草稿输入的 token 预算；缺省时由 provider 容量推导。 */
+  readonly budget?: ContextBudget;
+  /** 归档门闩；与 Run 服务共享同一实例时开轮同样被拒绝。 */
+  readonly archiveGate?: ConversationArchiveGate;
 }
 
 export interface WorkspaceStatusDependencies {
@@ -91,17 +109,46 @@ export interface WorkspaceStatusDependencies {
 }
 
 export class ConversationService {
+  /** 正在归档的根会话 ID：从预检到目录清理与落库期间拒绝分叉、开轮、归档与删除。 */
+  readonly #archiveGate: ConversationArchiveGate;
+
   constructor(
     private readonly conversationStore: ConversationStore,
     private readonly options: ConversationServiceOptions = {},
-  ) {}
+  ) {
+    this.#archiveGate = options.archiveGate ?? new ConversationArchiveGate();
+  }
+
+  /** 供 Run 服务复用同一份归档状态。 */
+  get archiveGate(): ConversationArchiveGate {
+    return this.#archiveGate;
+  }
 
   get toolGrantStore(): ToolGrantStore | undefined {
     return this.options.toolGrantStore;
   }
 
-  /** 读取会话详情，并补齐项目归属与工作目录实时状态。 */
+  /**
+   * 读取会话详情，并补齐项目归属与工作目录实时状态。
+   *
+   * 已结束的子会话不再作为会话打开：按保存的结束结果与最近可访问上级抛
+   * `ConversationClosedError`，由 HTTP 层转成 410 跳转。根会话被删除时抛
+   * `ConversationNotFoundError`。
+   */
   async getConversation(conversationId: string): Promise<ConversationView> {
+    const fork = this.conversationStore.findFork(conversationId);
+    if (fork !== null && fork.state !== "open") {
+      const redirect = this.conversationStore.readForkRedirect(conversationId);
+      if (redirect === undefined) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+      throw new ConversationClosedError(
+        conversationId,
+        fork.state,
+        redirect.id,
+        redirect.archived,
+      );
+    }
     const conversation = this.conversationStore.getConversation(conversationId);
     const resolved = await this.#enrichConversationOrFallback(conversation);
     return {
@@ -113,8 +160,143 @@ export class ConversationService {
   }
 
   deleteConversation(conversationId: string): void {
+    this.#assertNotArchiving(conversationId);
+    // 已结束子会话按详情口径返回 410，而不是根校验的 409。
+    this.#assertNotClosed(conversationId);
     this.conversationStore.deleteConversation(conversationId);
     this.options.toolGrantStore?.clear(conversationId);
+  }
+
+  /**
+   * 从父会话的可见历史创建一个子会话，返回新会话 ID。
+   *
+   * 状态校验（已结束的子会话按 410 拒绝、父未归档、没有开放子节点、锚点属于
+   * 可见范围）全部在存储层的写事务内完成；归档进行中的根直接拒绝，避免目录已
+   * 删除而子会话仍被创建。
+   */
+  createFork(parentId: string, forkSeq: number): string {
+    this.#assertNotArchiving(parentId);
+    return this.conversationStore.createFork({ parentId, forkSeq });
+  }
+
+  /**
+   * 生成回传草稿。只允许当前空闲、没有开放子节点的子会话；`revision` 用于确认
+   * 窗口打开后会话没有被新消息改动。模型调用与超时都在事务外完成。
+   */
+  async generateForkSummary(
+    conversationId: string,
+    revision: number,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<ForkSummaryDraft> {
+    const fork = this.conversationStore.findFork(conversationId);
+    if (fork === null) {
+      throw new ConversationNotChildError(conversationId);
+    }
+    if (fork.state !== "open") {
+      const redirect = this.conversationStore.readForkRedirect(conversationId);
+      if (redirect === undefined) {
+        throw new ConversationNotFoundError(conversationId);
+      }
+      throw new ConversationClosedError(
+        conversationId,
+        fork.state,
+        redirect.id,
+        redirect.archived,
+      );
+    }
+    const conversation = this.conversationStore.getConversation(conversationId);
+    if (conversation.revision !== revision) {
+      throw new ConversationRevisionConflictError(conversationId);
+    }
+    if (conversation.archived) {
+      throw new ConversationArchivedError(conversationId);
+    }
+    if (this.conversationStore.getActiveRunId(conversationId) !== undefined) {
+      throw new ConversationBusyError(conversationId);
+    }
+    // 只有开放叶可以结束：路径的最后一项就是当前会话时才没有开放子节点。
+    const deepest = conversation.chain.at(-1);
+    if (deepest !== undefined && deepest.id !== conversationId) {
+      throw new ConversationHasOpenChildError(conversationId, deepest.id);
+    }
+    const provider = this.options.provider;
+    if (provider === undefined) {
+      throw new ConversationSummaryUnavailableError(
+        "Generating a summary draft is unavailable on this server.",
+      );
+    }
+    const budget = this.options.budget;
+    if (budget === undefined) {
+      throw new ConversationSummaryUnavailableError(
+        "The summary budget is unavailable on this server.",
+      );
+    }
+    const entries = this.conversationStore.readLocalTranscript(conversationId);
+    return generateForkSummaryDraft({
+      provider,
+      budget,
+      entries,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+  }
+
+  /**
+   * 结束子会话：回传或丢弃、回收子会话数据、递增父会话版本。
+   *
+   * 事务由存储层持有；提交后清除子会话的工具授权。授权清理失败不影响已提交的
+   * 结果，重复结束仍返回同一结果。
+   */
+  finishFork(command: FinishConversationForkCommand): ConversationFinishResult {
+    this.#assertNotArchiving(command.conversationId);
+    const result = this.conversationStore.finishFork(command);
+    this.options.toolGrantStore?.clear(command.conversationId);
+    return result;
+  }
+
+  /** 归档进行中的会话不接受任何写入；不同会话之间互不影响。 */
+  #assertNotArchiving(conversationId: string): void {
+    this.#archiveGate.assertOpen(conversationId);
+  }
+
+  /**
+   * 归档与永久删除只接受根会话，且不能有未结束的后代。
+   *
+   * 复用详情的开放链：链首不是自己说明目标是子会话；链长超过 1 说明还有开放
+   * 子节点。存储层在写事务里会按 `conversation_forks` 再查一次，这里的预检只为
+   * 了在任何不可回滚的目录操作之前拦住。
+   */
+  #assertRootWithoutOpenChild(conversationId: string): void {
+    const chain = this.conversationStore.readConversationChain(conversationId);
+    const root = chain[0];
+    if (root === undefined) {
+      throw new ConversationNotFoundError(conversationId);
+    }
+    if (root.id !== conversationId) {
+      throw new ConversationNotRootError(conversationId);
+    }
+    const openChild = chain[1];
+    if (openChild !== undefined) {
+      throw new ConversationHasOpenChildError(conversationId, openChild.id);
+    }
+  }
+
+  /**
+   * 已结束的子会话只允许查询跳转结果和重放结束，其余写操作一律拒绝。根会话没有
+   * 分叉关系，这里直接放行。
+   */
+  #assertNotClosed(conversationId: string): void {
+    const fork = this.conversationStore.findFork(conversationId);
+    if (fork === null || fork.state === "open") return;
+    const redirect = this.conversationStore.readForkRedirect(conversationId);
+    if (redirect === undefined) {
+      throw new ConversationNotFoundError(conversationId);
+    }
+    throw new ConversationClosedError(
+      conversationId,
+      fork.state,
+      redirect.id,
+      redirect.archived,
+    );
   }
 
   /**
@@ -125,29 +307,40 @@ export class ConversationService {
    * 便于用户重试。
    */
   async archiveConversation(conversationId: string): Promise<void> {
-    const conversation = this.conversationStore.getConversation(conversationId);
-    if (conversation.archived) {
-      throw new ConversationArchivedError(conversationId);
-    }
-    if (this.conversationStore.getActiveRunId(conversationId) !== undefined) {
-      throw new ConversationBusyError(conversationId);
-    }
-    const operation = this.options.worktreeOperations
-      ?.findCompletedByConversation(conversationId);
-    if (operation !== undefined && this.options.gitRunner !== undefined) {
-      const shared = this.conversationStore.hasActiveConversationAt(
-        conversationId,
-        operation.targetPath,
-      );
-      if (shared) {
-        throw new ConversationWorkspaceSharedError(
+    // 同一根会话的归档从预检到目录清理与落库期间独占：重复归档、分叉、开轮与
+    // 删除都在这里被拒绝，避免目录已删除而会话仍被写入。
+    this.#archiveGate.begin(conversationId);
+    try {
+      this.#assertNotClosed(conversationId);
+      const conversation = this.conversationStore.getConversation(conversationId);
+      if (conversation.archived) {
+        throw new ConversationArchivedError(conversationId);
+      }
+      if (this.conversationStore.getActiveRunId(conversationId) !== undefined) {
+        throw new ConversationBusyError(conversationId);
+      }
+      // 根与后代状态先查一次：目录清理不可回滚，必须在任何 Git 操作之前拦住
+      // 子会话和还有未结束后代的根。存储层在写事务里会再查一次。
+      this.#assertRootWithoutOpenChild(conversationId);
+      const operation = this.options.worktreeOperations
+        ?.findCompletedByConversation(conversationId);
+      if (operation !== undefined && this.options.gitRunner !== undefined) {
+        const shared = this.conversationStore.hasActiveConversationAt(
           conversationId,
           operation.targetPath,
         );
+        if (shared) {
+          throw new ConversationWorkspaceSharedError(
+            conversationId,
+            operation.targetPath,
+          );
+        }
+        await this.#removeWorktree(operation);
       }
-      await this.#removeWorktree(operation);
+      this.conversationStore.archiveConversation(conversationId);
+    } finally {
+      this.#archiveGate.end(conversationId);
     }
-    this.conversationStore.archiveConversation(conversationId);
   }
 
   /**
@@ -158,6 +351,7 @@ export class ConversationService {
     conversationId: string,
     title: string | null,
   ): Promise<ConversationSummaryView> {
+    this.#assertNotClosed(conversationId);
     const normalized = normalizeConversationTitle(title);
     const renamed = this.conversationStore.renameConversation(
       conversationId,

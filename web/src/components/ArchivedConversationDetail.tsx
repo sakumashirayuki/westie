@@ -14,14 +14,20 @@ import { UsageSummary } from "./UsageSummary";
 import { surfaceClasses } from "./view-styles";
 import { AccessModeBadge } from "./AccessModeBadge";
 import { hydrateConversation } from "../conversation-state";
+import { buildThreadItems } from "../conversation-tree";
+import { ConversationReturnCard } from "./ConversationReturnCard";
 import { RunResult } from "./RunResult";
 import { SteeringMessages } from "./SteeringMessages";
 import { SubAgentList } from "./SubAgentList";
 import { AttachmentThumbnails } from "./AttachmentThumbnails";
 
 /**
- * 归档会话只读详情：完整展示历史消息、Run 轨迹、错误、插话与子 Run——与未归档
- * 会话一致——但不渲染输入框，没有重命名与运行控件，顶部提供「返回归档列表」。
+ * 归档会话只读详情：完整展示历史消息、Run 轨迹、错误、插话、子 Run 与已排定的
+ * 回传卡片——与未归档会话一致——但不渲染输入框，没有重命名、分叉与运行控件，
+ * 顶部提供「返回归档列表」。
+ *
+ * 归档只接受根会话 ID，所以详情里没有继承区；回传卡片与未归档线程共用
+ * `buildThreadItems`，序号为 null 的卡片同样标注「下一轮可用」。
  * 恢复历史时借用未归档的 hydrate 逻辑，只读渲染不含运行态交互。
  */
 export function ArchivedConversationDetail() {
@@ -49,6 +55,12 @@ export function ArchivedConversationDetail() {
   const archivedState = conversation === null
     ? undefined
     : hydrateConversation(conversation);
+  const threadItems = conversation === null || archivedState === undefined
+    ? []
+    : buildThreadItems(archivedState.turns, conversation.returns);
+  const turnNumbers = new Map(
+    (archivedState?.turns ?? []).map((turn, index) => [turn.id, index + 1]),
+  );
 
   return (
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
@@ -112,41 +124,51 @@ export function ArchivedConversationDetail() {
               className={`${surfaceClasses} rounded-[18px] px-[18px] py-3 max-[600px]:rounded-[14px]`}
             />
           )}
-          {archivedState.turns.map((turn, index) => (
-            <section
-              key={turn.id}
-              className={`${surfaceClasses} overflow-hidden rounded-[18px]`}
-            >
-              <div className="border-b border-[rgba(20,32,27,0.09)] px-[22px] py-[17px]">
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="font-mono text-xs font-bold tracking-[0.08em] text-[#657068]">
-                    TURN {index + 1}
-                  </span>
-                  <span className="text-xs text-[#69736d]">
-                    {turn.run.status}
-                  </span>
+          {threadItems.map((item) => {
+            if (item.kind === "return") {
+              return (
+                <div key={item.key}>
+                  <ConversationReturnCard item={item.item} />
                 </div>
-                <p className="leading-[1.65] whitespace-pre-wrap">
-                  {turn.userMessage}
-                </p>
-                {turn.attachments.length > 0 && (
-                  <AttachmentThumbnails
-                    attachments={turn.attachments}
-                    conversationId={turn.conversationId}
-                  />
+              );
+            }
+            const turn = item.turn;
+            return (
+              <section
+                key={item.key}
+                className={`${surfaceClasses} overflow-hidden rounded-[18px]`}
+              >
+                <div className="border-b border-[rgba(20,32,27,0.09)] px-[22px] py-[17px]">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-mono text-xs font-bold tracking-[0.08em] text-[#657068]">
+                      TURN {turnNumbers.get(turn.id) ?? 1}
+                    </span>
+                    <span className="text-xs text-[#69736d]">
+                      {turn.run.status}
+                    </span>
+                  </div>
+                  <p className="leading-[1.65] whitespace-pre-wrap">
+                    {turn.userMessage}
+                  </p>
+                  {turn.attachments.length > 0 && (
+                    <AttachmentThumbnails
+                      attachments={turn.attachments}
+                      conversationId={turn.conversationId}
+                    />
+                  )}
+                  <SteeringMessages messages={turn.run.steeringMessages} />
+                </div>
+                <div className="px-[22px] py-[19px]">
+                  <RunResult run={turn.run} />
+                </div>
+                {Object.keys(turn.subAgentRuns).length > 0 && (
+                  <div className="px-[22px] pb-[19px]">
+                    <SubAgentList turn={turn} />
+                  </div>
                 )}
-                <SteeringMessages messages={turn.run.steeringMessages} />
-              </div>
-              <div className="px-[22px] py-[19px]">
-                <RunResult run={turn.run} />
-              </div>
-              {Object.keys(turn.subAgentRuns).length > 0 && (
-                <div className="px-[22px] pb-[19px]">
-                  <SubAgentList turn={turn} />
-                </div>
-              )}
-            </section>
-          ))}
+              </section>
+            );
+          })}
           <p className="py-4 text-center text-xs text-[#8a938d]">
             该会话已归档，仅保留历史记录。
           </p>

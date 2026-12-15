@@ -4,6 +4,7 @@ import test from "node:test";
 import { LarkMessageRouter } from "../src/application/lark-message-router.js";
 import { LarkBindingTokenStore } from "../src/application/lark-binding-token-store.js";
 import { ConversationArchivedError, ConversationBusyError, ConversationNotFoundError, SteeringQueueFullError } from "../src/domain/conversation.js";
+import { ConversationClosedError } from "../src/domain/conversation-fork.js";
 import { MAX_STEERING_MESSAGE_BYTES } from "../src/protocol.js";
 
 interface RegistryLike {
@@ -289,6 +290,29 @@ test("binding to a deleted conversation restores the code and explains the failu
   const issued = h.tokenStore.issue("c1");
   await h.router.route(p2p("oc-1", issued.code));
   assert.match(h.sent[0]!.content, /原会话已不存在/);
+  assert.equal(h.tokenStore.consume(issued.code, "oc-1").status, "valid");
+});
+
+test("binding to a closed child restores the code and does not write a binding", async () => {
+  let bound = 0;
+  const h = makeHarness({
+    store: {
+      findByChatId: () => undefined,
+      bind: () => {
+        bound += 1;
+        return { status: "bound" };
+      },
+    },
+    conversationService: {
+      getConversation: async () => {
+        throw new ConversationClosedError("c1", "returned", "root", false);
+      },
+    },
+  });
+  const issued = h.tokenStore.issue("c1");
+  await h.router.route(p2p("oc-1", issued.code));
+  assert.equal(bound, 0);
+  assert.match(h.sent[0]!.content, /原会话已结束/);
   assert.equal(h.tokenStore.consume(issued.code, "oc-1").status, "valid");
 });
 

@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import type { TestContext } from "node:test";
 
+import { ConversationArchiveGate } from "../src/application/conversation-archive-gate.js";
 import { ConversationService } from "../src/application/conversation-service.js";
 import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
@@ -17,6 +18,7 @@ import {
   ConversationWorkspaceSharedError,
 } from "../src/domain/conversation.js";
 import type { GitCommandResult, GitRunner } from "../src/infrastructure/git-process-runner.js";
+import { ConversationArchivingError } from "../src/domain/conversation-fork.js";
 import { SQLiteWorktreeOperationStore } from "../src/infrastructure/sqlite/worktree-operation-store.js";
 import { createSQLiteTestStore } from "./support/sqlite-test-store.js";
 
@@ -455,4 +457,147 @@ test("HTTP archive route returns 204, 409, and filters renamed archived conversa
     { method: "POST" },
   );
   assert.equal(gone.status, 404);
+});
+/** 让 `git worktree remove` 卡住的 GitRunner：测试用它把归档停在清理阶段。 */
+function gatedGitRunner(): {
+  gitRunner: GitRunner;
+  started: Promise<void>;
+  release: () => void;
+} {
+  let release!: () => void;
+  let markStarted!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  return {
+    release,
+    started,
+    gitRunner: {
+      executable: "git",
+      async run() {
+        markStarted();
+        await released;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    },
+  };
+}
+
+test("an archiving root rejects new runs, forks and deletes until the gate is released", async (t) => {
+  const { database, store } = createSQLiteTestStore(t);
+  const operations = new SQLiteWorktreeOperationStore(database);
+  const { gitRunner, started, release } = gatedGitRunner();
+  const conversation = store.createConversation("/workspace/app", "workspace_sandbox");
+  const operationId = "0f0f0f0f-1111-4222-8333-444455556666";
+  operations.prepare({
+    id: operationId,
+    projectKey: "git:/workspace/app/.git",
+    projectRoot: "/workspace/app",
+    targetPath: "/workspace/wt/op",
+    branch: "feat/x",
+    baseBranch: "main",
+    baseRemote: null,
+    baseCommit: "a".repeat(40),
+    executionMode: "workspace_sandbox",
+  });
+  operations.markStarted(operationId);
+  database.prepare(`
+    UPDATE worktree_operations SET status = 'completed', conversation_id = $c WHERE id = $id
+  `).run({ "$c": conversation.id, "$id": operationId });
+
+  // 会话服务与 Run 服务共享同一个门闩：归档中的根在两条写入路径上都被拒绝。
+  const archiveGate = new ConversationArchiveGate();
+  const service = new ConversationService(store, {
+    archiveGate,
+    worktreeOperations: operations,
+    gitRunner,
+  });
+  const runService = new ConversationRunService({
+    archiveGate,
+    conversationStore: store,
+    loadWorkspaceInstructions: async () => undefined,
+    workspaceRuntimeProvider: {
+      async get(workspaceRoot, executionMode) {
+        return {
+          workspaceRoot,
+          executionMode,
+          sandboxRunner: new HostSandboxRunner(),
+          tools: [],
+        };
+      },
+    },
+    provider: {
+      model: "test-model",
+      async *stream() {
+        throw new Error("Provider should not be called.");
+      },
+    },
+  });
+  const server = createAgentServer(new AgentController({
+    conversationService: service,
+    conversationRunService: runService,
+    registry: new RunRegistry({ runService }),
+    interactionBroker: new InMemoryInteractionBroker(),
+  }));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() =>
+    new Promise<void>((resolve, reject) =>
+      server.close((error) => error === undefined ? resolve() : reject(error))
+    )
+  );
+  const { port } = server.address() as AddressInfo;
+
+  const archiving = service.archiveConversation(conversation.id);
+  await started;
+  assert.equal(archiveGate.isArchiving(conversation.id), true);
+  // 开轮在写入前被拒绝，数据库里没有新的 Run。
+  assert.throws(
+    () => runService.startRun({ conversationId: conversation.id, input: "新任务" }),
+    ConversationArchivingError,
+  );
+  assert.equal(store.getActiveRunId(conversation.id), undefined);
+  assert.throws(
+    () => service.createFork(conversation.id, 1),
+    ConversationArchivingError,
+  );
+  assert.throws(
+    () => service.deleteConversation(conversation.id),
+    ConversationArchivingError,
+  );
+  // 归档中重复归档同样是 409，且不会再次执行目录清理。
+  await assert.rejects(
+    service.archiveConversation(conversation.id),
+    ConversationArchivingError,
+  );
+  // HTTP 入口把同一错误映射成可重试的 409。
+  const response = await fetch(
+    `http://127.0.0.1:${port}/v1/agent/conversations/${conversation.id}/runs:stream`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "新任务" }),
+    },
+  );
+  assert.equal(response.status, 409);
+  const body = await response.json() as {
+    error: { code: string; retryable?: boolean };
+  };
+  assert.deepEqual(body.error, {
+    code: "CONVERSATION_ARCHIVING",
+    message: "The conversation is being archived.",
+    retryable: true,
+  });
+
+  // 归档完成后门闩释放，写入路径回到常规的归档校验。
+  release();
+  await archiving;
+  assert.equal(archiveGate.isArchiving(conversation.id), false);
+  assert.equal(store.getConversation(conversation.id).archived, true);
+  assert.throws(
+    () => runService.startRun({ conversationId: conversation.id, input: "新任务" }),
+    ConversationArchivedError,
+  );
 });

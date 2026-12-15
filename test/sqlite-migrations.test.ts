@@ -611,7 +611,7 @@ test("migrates a populated v8 database and leaves existing turns unkeyed", async
     `);
 
     assert.equal(migrateSqliteSchema(database), 8);
-    assert.equal(readSchemaVersion(database), 9);
+    assert.equal(readSchemaVersion(database), LATEST_SCHEMA_VERSION);
     assert.equal(database.prepare("SELECT idempotency_key FROM turns WHERE id = ?")
       .get(started.turnId)?.idempotency_key, null);
     assert.deepEqual(store.getConversation(id), before);

@@ -3,8 +3,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ConversationService } from "../application/conversation-service.js";
 import type { LarkBindingTokenStore } from "../application/lark-binding-token-store.js";
 import type { LarkBindingStore } from "../infrastructure/sqlite/lark-binding-store.js";
-import { ConversationNotFoundError } from "../domain/conversation.js";
-import { writeConversationNotFound, writeHttpError, writeJson } from "./http-response.js";
+import { writeConversationAccessError } from "./conversation-fork-errors.js";
+import {
+  writeConversationNotFound,
+  writeHttpError,
+  writeJson,
+} from "./http-response.js";
 import { defineRoute, type RouteContext, type RouteHandler } from "./route.js";
 
 export interface LarkBindingRoutesOptions {
@@ -99,10 +103,7 @@ export class LarkBindingRoutes {
     try {
       await this.options.conversationService.getConversation(conversationId);
     } catch (error) {
-      if (error instanceof ConversationNotFoundError) {
-        writeConversationNotFound(response);
-        return;
-      }
+      if (writeConversationAccessError(response, error)) return;
       throw error;
     }
     const issued = this.options.tokenStore.issue(conversationId);
@@ -112,7 +113,10 @@ export class LarkBindingRoutes {
     });
   }
 
-  #getBinding(request: IncomingMessage, response: ServerResponse): void {
+  async #getBinding(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
     const conversationId = readConversationId(request.url);
     if (conversationId === undefined) {
       writeConversationNotFound(response);
@@ -122,6 +126,7 @@ export class LarkBindingRoutes {
       writeBridgeDisabled(response);
       return;
     }
+    if (!(await this.#isAccessible(conversationId, response))) return;
     const binding = this.options.bindingStore.findByConversationId(conversationId);
     if (binding === undefined) {
       writeJson(response, 200, { bound: false });
@@ -130,7 +135,10 @@ export class LarkBindingRoutes {
     writeJson(response, 200, { bound: true, createdAt: binding.createdAt });
   }
 
-  #unbind(request: IncomingMessage, response: ServerResponse): void {
+  async #unbind(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
     const conversationId = readConversationId(request.url);
     if (conversationId === undefined) {
       writeConversationNotFound(response);
@@ -140,8 +148,26 @@ export class LarkBindingRoutes {
       writeBridgeDisabled(response);
       return;
     }
+    if (!(await this.#isAccessible(conversationId, response))) return;
     this.options.bindingStore.unbindByConversationId(conversationId);
     writeJson(response, 200, {});
+  }
+
+  /**
+   * 查询与解绑同样只接受可访问的会话：不存在的 404，已结束的子会话 410，
+   * 与详情页和签发绑定码口径一致；已写出响应时返回 false。
+   */
+  async #isAccessible(
+    conversationId: string,
+    response: ServerResponse,
+  ): Promise<boolean> {
+    try {
+      await this.options.conversationService.getConversation(conversationId);
+      return true;
+    } catch (error) {
+      if (writeConversationAccessError(response, error)) return false;
+      throw error;
+    }
   }
 }
 

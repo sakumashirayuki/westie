@@ -19,6 +19,16 @@ export interface ConversationTurnState {
   id: string;
   /** 归属会话 ID，用于拼接附件原图地址。 */
   conversationId: string;
+  /**
+   * 该轮开场消息在会话可见历史中的序号，用于把回传卡片与轮次按序归并。
+   * 本地刚提交、还没落库的轮次没有序号，界面把它排在已落库内容之后。
+   */
+  openingSeq?: number;
+  /**
+   * 该轮每次尝试的起始序号，按 `attempt` 升序；用于把回传卡片穿插到失败后的
+   * 重试之间。本地新开的轮次为空。
+   */
+  runFirstSeqs?: readonly number[];
   userMessage: string;
   /** 用户消息的图片附件，按上传顺序；本地发送的消息使用预览地址。 */
   attachments: ConversationAttachment[];
@@ -382,6 +392,8 @@ function hydrateTurn(
   conversationId: string,
 ): ConversationTurnState {
   const attachments = turn.attachments ?? [];
+  const openingSeq = turn.openingSeq;
+  const runFirstSeqs = readRunFirstSeqs(turn.runs);
   const run = turn.runs.at(-1);
   const answer = turn.assistantMessage ?? "";
   const answerStatus = answer === "" ? "idle" : "completed";
@@ -389,6 +401,8 @@ function hydrateTurn(
     return {
       id: turn.id,
       conversationId,
+      openingSeq,
+      runFirstSeqs,
       userMessage: turn.userMessage,
       attachments,
       run: { ...initialRunState },
@@ -400,6 +414,8 @@ function hydrateTurn(
     return {
       id: turn.id,
       conversationId,
+      openingSeq,
+      runFirstSeqs,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
@@ -420,6 +436,8 @@ function hydrateTurn(
     return {
       id: turn.id,
       conversationId,
+      openingSeq,
+      runFirstSeqs,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: cancelRunningSubAgents(hydrateSubAgentRuns(run.subAgentRuns)),
@@ -442,6 +460,8 @@ function hydrateTurn(
     return {
       id: turn.id,
       conversationId,
+      openingSeq,
+      runFirstSeqs,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
@@ -461,6 +481,8 @@ function hydrateTurn(
   return {
     id: turn.id,
     conversationId,
+    openingSeq,
+    runFirstSeqs,
     userMessage: turn.userMessage,
     attachments,
     subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
@@ -481,4 +503,13 @@ function hydrateTurn(
       },
     },
   };
+}
+
+function readRunFirstSeqs(
+  runs: readonly ConversationRun[],
+): readonly number[] {
+  return [...runs]
+    .sort((left, right) => left.attempt - right.attempt)
+    .map((run) => run.firstSeq)
+    .filter((firstSeq): firstSeq is number => firstSeq !== null);
 }

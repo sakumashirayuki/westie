@@ -9,9 +9,14 @@ import {
 import {
   ConversationArchivedError,
   ConversationBusyError,
-  ConversationNotFoundError,
 } from "../domain/conversation.js";
+import {
+  ConversationArchivingError,
+  ConversationHasOpenChildError,
+  ConversationNotRootError,
+} from "../domain/conversation-fork.js";
 import type { LarkBindingStore } from "../infrastructure/sqlite/lark-binding-store.js";
+import { writeConversationAccessError } from "./conversation-fork-errors.js";
 import {
   writeConversationNotFound,
   writeHttpError,
@@ -98,10 +103,7 @@ export class ConversationItemRoutes {
         supportsImageInput: this.options.supportsImageInput === true,
       });
     } catch (error) {
-      if (error instanceof ConversationNotFoundError) {
-        writeConversationNotFound(response);
-        return;
-      }
+      if (writeConversationAccessError(response, error)) return;
       throw error;
     }
   }
@@ -144,12 +146,9 @@ export class ConversationItemRoutes {
     }
   }
 
-  /** 改名与删除共用的错误映射：不存在 404，有活跃 Run 409，已归档 409。 */
+  /** 改名与删除共用的错误映射：不存在 404，已结束 410，状态冲突 409。 */
   #writeConversationError(response: ServerResponse, error: unknown): void {
-    if (error instanceof ConversationNotFoundError) {
-      writeConversationNotFound(response);
-      return;
-    }
+    if (writeConversationAccessError(response, error)) return;
     if (error instanceof ConversationBusyError) {
       writeHttpError(response, {
         status: 409,
@@ -163,6 +162,31 @@ export class ConversationItemRoutes {
         status: 409,
         code: "CONVERSATION_ARCHIVED",
         message: "Conversation is archived.",
+      });
+      return;
+    }
+    if (error instanceof ConversationNotRootError) {
+      writeHttpError(response, {
+        status: 409,
+        code: "CONVERSATION_NOT_ROOT",
+        message: "Only a root conversation can be archived or deleted.",
+      });
+      return;
+    }
+    if (error instanceof ConversationHasOpenChildError) {
+      writeHttpError(response, {
+        status: 409,
+        code: "CONVERSATION_HAS_OPEN_CHILD",
+        message: "Finish the open child conversation first.",
+      });
+      return;
+    }
+    if (error instanceof ConversationArchivingError) {
+      writeHttpError(response, {
+        status: 409,
+        code: "CONVERSATION_ARCHIVING",
+        message: "The conversation is being archived.",
+        retryable: true,
       });
       return;
     }

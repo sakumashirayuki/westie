@@ -70,6 +70,12 @@ function detail(id: string, name: string): ConversationDetail {
     workspace: { name, canonicalPath: `/work/${name}` },
     workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
     usage,
+    fork: null,
+    chain: [{ id, title: name, forkSeq: null }],
+    inherited: [],
+    returns: [],
+    anchors: [],
+    defaultForkSeq: null,
     turns: [],
   };
 }

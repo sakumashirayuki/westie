@@ -8,6 +8,10 @@ import {
   type ToolGrantScope,
 } from "./events";
 import { parseSseStream } from "./sse";
+import {
+  readTranscriptMessage,
+  type TranscriptMessage,
+} from "./transcript-message";
 
 export interface RunRequest {
   input: string;
@@ -91,10 +95,70 @@ export type ConversationRunStatus =
   | "failed"
   | "cancelled";
 
+/** 子会话关系的状态：开放、已回传、已丢弃。 */
+export type ConversationForkState = "open" | "returned" | "discarded";
+
+/** 当前会话作为子节点的关系；根会话为 null。 */
+export interface ConversationFork {
+  parentId: string;
+  /** 父侧可见历史里被包含的最后一条消息序号。 */
+  forkSeq: number;
+  state: ConversationForkState;
+}
+
+/** 会话树路径上的一项；根节点的 `forkSeq` 为 null。 */
+export interface ConversationChainEntry {
+  id: string;
+  /** 显示标题：用户设置的标题，未设置时回退到工作区名。 */
+  title: string;
+  forkSeq: number | null;
+}
+
+/** 子会话继承的只读前缀消息；`seq` 是父侧可见历史中的序号。 */
+export interface InheritedMessage {
+  seq: number;
+  message: TranscriptMessage;
+}
+
+/**
+ * 可见范围内的回传卡片。`seq` 为 null 表示父会话正在运行、摘要已保存但还没排定
+ * 位置，界面标注「下一轮可用」。
+ */
+export interface ConversationReturn {
+  seq: number | null;
+  summary: string;
+}
+
+/** 可选的历史分叉点：已完成轮次的末尾或已排定的回传。 */
+export interface ConversationAnchor {
+  seq: number;
+  /** 分叉点原文：轮次末尾的助手回答或回传摘要。 */
+  text: string;
+  /** 仅当前层的已完成轮次携带，用于把入口挂到具体回答下。 */
+  turnId?: string;
+}
+
+/** 结束子会话的结果；`redirectId` 是最近仍可访问的上级会话。 */
+export interface FinishForkResult {
+  state: "returned" | "discarded";
+  redirectId: string;
+  archived: boolean;
+}
+
+/** 结束请求：回传必须带摘要，丢弃禁止携带摘要。 */
+export type FinishForkRequest =
+  | { revision: number; action: "return"; summary: string }
+  | { revision: number; action: "discard" };
+
 export interface ConversationRun {
   id: string;
   attempt: number;
   status: ConversationRunStatus;
+  /**
+   * 该尝试第一条已保存转录的序号；首次尝试即开场位置，没有新增消息的重试为
+   * null。界面用它区分两次尝试之间的回传卡片。
+   */
+  firstSeq: number | null;
   createdAt: string;
   updatedAt: string;
   error?: {
@@ -155,6 +219,11 @@ export interface ConversationTurn {
   status: ConversationRunStatus;
   createdAt: string;
   updatedAt: string;
+  /**
+   * 该轮开场消息在会话可见历史中的序号。用于把回传卡片与轮次按序归并；
+   * 运行中尚未提交开场的临时轮次为 0。
+   */
+  openingSeq: number;
   runs: ConversationRun[];
   attachments?: ConversationAttachment[];
 }
@@ -168,6 +237,18 @@ export interface ConversationDetail extends ConversationSummary {
   /** 该会话全部 Run（含失败重试）的用量合计。 */
   usage: RunUsageTotals;
   turns: ConversationTurn[];
+  /** 当前会话作为子节点的关系；根会话为 null。 */
+  fork: ConversationFork | null;
+  /** 当前根至开放叶的有序路径，至少根一项。 */
+  chain: ConversationChainEntry[];
+  /** 子会话继承的只读前缀；根会话为空数组。 */
+  inherited: InheritedMessage[];
+  /** 可见范围内的回传卡片，末尾追加本层待定回传。 */
+  returns: ConversationReturn[];
+  /** 可选的历史分叉点。 */
+  anchors: ConversationAnchor[];
+  /** 顶部「分叉」的默认位置；没有可用锚点时为 null。 */
+  defaultForkSeq: number | null;
   /** 当前模型是否支持图片输入；false 时禁用添加入口。 */
   supportsImageInput?: boolean;
 }
@@ -185,13 +266,29 @@ export class HttpRunError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly runId?: string;
+  /**
+   * 打开已结束的子会话时服务端返回 410 `CONVERSATION_CLOSED`，这里带上跳转所需
+   * 的结束状态、最近可访问上级与是否归档。
+   */
+  readonly closed?: {
+    state: "returned" | "discarded";
+    redirectId: string;
+    archived: boolean;
+  };
 
-  constructor(status: number, message: string, code?: string, runId?: string) {
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    runId?: string,
+    closed?: HttpRunError["closed"],
+  ) {
     super(message);
     this.name = "HttpRunError";
     this.status = status;
     this.code = code;
     this.runId = runId;
+    this.closed = closed;
   }
 }
 
@@ -291,6 +388,111 @@ export async function archiveConversation(
     { method: "POST", signal: options?.signal },
   );
   if (!response.ok) throw await createHttpError(response);
+}
+
+/**
+ * 从父会话的指定消息位置创建子会话；`forkSeq` 是确认框里预览的锚点，包含该位置。
+ * 成功返回新子会话 ID，随后由调用方 GET 子详情。
+ */
+export async function forkConversation(
+  parentId: string,
+  forkSeq: number,
+  options?: { signal?: AbortSignal; fetch?: typeof fetch },
+): Promise<{ conversationId: string }> {
+  const fetcher = options?.fetch ?? fetch;
+  const response = await fetcher(
+    `/v1/agent/conversations/${encodeURIComponent(parentId)}:fork`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ forkSeq }),
+      signal: options?.signal,
+    },
+  );
+  if (!response.ok) throw await createHttpError(response);
+  const body = (await response.json()) as unknown;
+  if (
+    !isRecord(body) ||
+    typeof body.conversationId !== "string" ||
+    body.conversationId.length === 0
+  ) {
+    throw new RunProtocolError("服务端返回了无效的分叉结果。");
+  }
+  return { conversationId: body.conversationId };
+}
+
+/**
+ * 让模型整理子会话结论，返回可编辑草稿。`partial` 为 true 表示只用了近期消息。
+ */
+export async function generateForkSummary(
+  childId: string,
+  revision: number,
+  options?: { signal?: AbortSignal; fetch?: typeof fetch },
+): Promise<{ summary: string; partial?: true }> {
+  const fetcher = options?.fetch ?? fetch;
+  const response = await fetcher(
+    `/v1/agent/conversations/${encodeURIComponent(childId)}:summary`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision }),
+      signal: options?.signal,
+    },
+  );
+  if (!response.ok) throw await createHttpError(response);
+  const body = (await response.json()) as unknown;
+  if (
+    !isRecord(body) ||
+    typeof body.summary !== "string" ||
+    body.summary.trim() === "" ||
+    !(body.partial === undefined || body.partial === true)
+  ) {
+    throw new RunProtocolError("服务端返回了无效的摘要草稿。");
+  }
+  return {
+    summary: body.summary,
+    ...(body.partial === true ? { partial: true as const } : {}),
+  };
+}
+
+/**
+ * 结束子会话：`return` 把摘要送进直接父会话，`discard` 直接丢弃。
+ * 服务端返回实际结束结果与最近可访问上级，用于跳转。
+ */
+export async function finishFork(
+  childId: string,
+  body: FinishForkRequest,
+  options?: { signal?: AbortSignal; fetch?: typeof fetch },
+): Promise<FinishForkResult> {
+  const fetcher = options?.fetch ?? fetch;
+  const response = await fetcher(
+    `/v1/agent/conversations/${encodeURIComponent(childId)}:finishFork`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: options?.signal,
+    },
+  );
+  if (!response.ok) throw await createHttpError(response);
+  return parseFinishForkResult(await response.json());
+}
+
+function parseFinishForkResult(value: unknown): FinishForkResult {
+  if (
+    !isRecord(value) ||
+    !(value.state === "returned" || value.state === "discarded") ||
+    typeof value.redirectId !== "string" ||
+    value.redirectId.length === 0 ||
+    typeof value.archived !== "boolean"
+  ) {
+    throw new RunProtocolError("服务端返回了无效的结束结果。");
+  }
+  return {
+    state: value.state,
+    redirectId: value.redirectId,
+    archived: value.archived,
+  };
 }
 
 function parseConversationSummary(value: unknown): ConversationSummary {
@@ -430,10 +632,132 @@ function parseConversationDetail(value: unknown): ConversationDetail {
     workspaceStatus: parseWorkspaceStatus(value.workspaceStatus),
     usage: { ...value.usage },
     turns: value.turns.map(parseConversationTurn),
+    fork: parseConversationFork(value.fork),
+    chain: parseConversationChain(value.chain, summary.id, summary),
+    inherited: parseInheritedMessages(value.inherited),
+    returns: parseConversationReturns(value.returns),
+    anchors: parseConversationAnchors(value.anchors),
+    defaultForkSeq: parseOptionalSeq(value.defaultForkSeq, "defaultForkSeq"),
     ...(value.supportsImageInput === undefined
       ? {}
       : { supportsImageInput: value.supportsImageInput }),
   };
+}
+
+/**
+ * 分叉关系的兼容口径：字段缺失或 null 视为根会话。出现时必须结构完整。
+ */
+function parseConversationFork(value: unknown): ConversationFork | null {
+  if (value === undefined || value === null) return null;
+  if (
+    !isRecord(value) ||
+    typeof value.parentId !== "string" ||
+    value.parentId.length === 0 ||
+    !isNonNegativeInteger(value.forkSeq) ||
+    !(
+      value.state === "open" ||
+      value.state === "returned" ||
+      value.state === "discarded"
+    )
+  ) {
+    throw new RunProtocolError("服务端返回了无效的会话数据。");
+  }
+  return { parentId: value.parentId, forkSeq: value.forkSeq, state: value.state };
+}
+
+/**
+ * 会话树路径。缺失时按根会话给出一条自身路径，保证界面至少有一项可用；
+ * 出现时每项结构必须完整。
+ */
+function parseConversationChain(
+  value: unknown,
+  conversationId: string,
+  summary: ConversationSummary,
+): ConversationChainEntry[] {
+  if (value === undefined) {
+    return [{ id: conversationId, title: summary.title ?? summary.workspace.name, forkSeq: null }];
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new RunProtocolError("服务端返回了无效的会话数据。");
+  }
+  return value.map((entry) => {
+    if (
+      !isRecord(entry) ||
+      typeof entry.id !== "string" ||
+      entry.id.length === 0 ||
+      typeof entry.title !== "string" ||
+      entry.title.length === 0 ||
+      !(entry.forkSeq === null || isNonNegativeInteger(entry.forkSeq))
+    ) {
+      throw new RunProtocolError("服务端返回了无效的会话数据。");
+    }
+    return { id: entry.id, title: entry.title, forkSeq: entry.forkSeq };
+  });
+}
+
+function parseInheritedMessages(value: unknown): InheritedMessage[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new RunProtocolError("服务端返回了无效的会话数据。");
+  }
+  return value.map((entry) => {
+    if (!isRecord(entry) || !isNonNegativeInteger(entry.seq)) {
+      throw new RunProtocolError("服务端返回了无效的会话数据。");
+    }
+    const message = readTranscriptMessage(entry.message);
+    if (message === null) {
+      throw new RunProtocolError("服务端返回了无效的会话数据。");
+    }
+    return { seq: entry.seq, message };
+  });
+}
+
+function parseConversationReturns(value: unknown): ConversationReturn[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new RunProtocolError("服务端返回了无效的会话数据。");
+  }
+  return value.map((entry) => {
+    if (
+      !isRecord(entry) ||
+      !(entry.seq === null || isNonNegativeInteger(entry.seq)) ||
+      typeof entry.summary !== "string"
+    ) {
+      throw new RunProtocolError("服务端返回了无效的会话数据。");
+    }
+    return { seq: entry.seq, summary: entry.summary };
+  });
+}
+
+function parseConversationAnchors(value: unknown): ConversationAnchor[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new RunProtocolError("服务端返回了无效的会话数据。");
+  }
+  return value.map((entry) => {
+    if (
+      !isRecord(entry) ||
+      !isNonNegativeInteger(entry.seq) ||
+      typeof entry.text !== "string" ||
+      !(entry.turnId === undefined || typeof entry.turnId === "string")
+    ) {
+      throw new RunProtocolError("服务端返回了无效的会话数据。");
+    }
+    return {
+      seq: entry.seq,
+      text: entry.text,
+      ...(typeof entry.turnId === "string" ? { turnId: entry.turnId } : {}),
+    };
+  });
+}
+
+/** 允许缺省的位置字段：缺失按 null 处理，出现时必须是合法的非负整数。 */
+function parseOptionalSeq(value: unknown, field: string): number | null {
+  if (value === undefined || value === null) return null;
+  if (!isNonNegativeInteger(value)) {
+    throw new RunProtocolError(`服务端返回了无效的会话数据：${field}。`);
+  }
+  return value;
 }
 
 function parseConversationPage(value: unknown): ConversationPage {
@@ -464,6 +788,9 @@ function parseConversationTurn(value: unknown): ConversationTurn {
     typeof value.updatedAt !== "string" ||
     !Array.isArray(value.runs) ||
     !(
+      value.openingSeq === undefined || isNonNegativeInteger(value.openingSeq)
+    ) ||
+    !(
       value.assistantMessage === undefined ||
       typeof value.assistantMessage === "string"
     ) ||
@@ -484,6 +811,8 @@ function parseConversationTurn(value: unknown): ConversationTurn {
     status: value.status,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
+    // 兼容旧夹具：缺少开场序号时按 0 处理，界面只用于排序，不推断真实位置。
+    openingSeq: value.openingSeq === undefined ? 0 : value.openingSeq,
     runs: value.runs.map(parseConversationRun),
     ...(value.attachments === undefined
       ? {}
@@ -527,6 +856,7 @@ function parseConversationRun(value: unknown): ConversationRun {
     !isConversationRunStatus(value.status) ||
     typeof value.createdAt !== "string" ||
     typeof value.updatedAt !== "string" ||
+    !(value.firstSeq === undefined || value.firstSeq === null || isNonNegativeInteger(value.firstSeq)) ||
     !(value.error === undefined || isConversationRunError(value.error)) ||
     !isRunUsageTotals(value.usage) ||
     !Array.isArray(value.steeringMessages) ||
@@ -539,6 +869,8 @@ function parseConversationRun(value: unknown): ConversationRun {
     id: value.id,
     attempt: value.attempt,
     status: value.status,
+    // 兼容旧夹具：缺少该字段时按「没有已保存转录」处理。
+    firstSeq: value.firstSeq === undefined ? null : value.firstSeq,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     ...(value.error === undefined
@@ -1371,18 +1703,35 @@ async function createHttpError(response: Response): Promise<HttpRunError> {
   const headerRunId = response.headers.get("x-run-id");
   let runId = headerRunId === null || headerRunId === "" ? undefined : headerRunId;
   let message = `请求失败（HTTP ${response.status}）。`;
+  let closed: HttpRunError["closed"];
   try {
     const body = (await response.json()) as {
-      error?: { code?: unknown; message?: unknown };
+      error?: { code?: unknown; message?: unknown } & Record<string, unknown>;
       runId?: unknown;
     };
     if (typeof body.error?.code === "string") code = body.error.code;
     if (typeof body.error?.message === "string") message = body.error.message;
     if (typeof body.runId === "string" && body.runId !== "") runId = body.runId;
+    // 打开已结束的子会话：410 的 error 里带结束状态、最近可访问上级与归档标记。
+    if (response.status === 410 && isRecord(body.error)) {
+      const error = body.error;
+      if (
+        (error.state === "returned" || error.state === "discarded") &&
+        typeof error.redirectId === "string" &&
+        error.redirectId.length > 0 &&
+        typeof error.archived === "boolean"
+      ) {
+        closed = {
+          state: error.state,
+          redirectId: error.redirectId,
+          archived: error.archived,
+        };
+      }
+    }
   } catch {
     // Keep the stable HTTP fallback when an upstream returns a non-JSON error.
   }
-  return new HttpRunError(response.status, message, code, runId);
+  return new HttpRunError(response.status, message, code, runId, closed);
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

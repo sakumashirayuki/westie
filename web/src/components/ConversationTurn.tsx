@@ -20,6 +20,8 @@ export function ConversationTurn({
   onSelectFile,
   onOpenSubAgent,
   onStopSubAgent,
+  forkSeq,
+  onFork,
 }: {
   turn: ConversationTurnState;
   number: number;
@@ -28,17 +30,30 @@ export function ConversationTurn({
   onSelectFile: WorkspaceGrantSelector;
   onOpenSubAgent?: (toolCallId: string) => void;
   onStopSubAgent?: (toolCallId: string) => void;
+  /** 该轮末尾可作为分叉点时的序号；未传表示不提供历史分叉入口。 */
+  forkSeq?: number;
+  /** 点击「从此处分叉」；分叉点序号由调用方决定。 */
+  onFork?: (forkSeq: number) => void;
 }) {
   const todo = latestTodo(turn.run.steps);
   return (
     <article className={`${surfaceClasses} overflow-hidden rounded-[18px]`}>
       <div className="border-b border-[rgba(20,32,27,0.09)] px-[22px] py-[17px]">
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-2 flex items-center justify-between gap-2">
           <span className="font-mono text-xs font-bold tracking-[0.08em] text-[#657068]">
             TURN {number}
           </span>
-          <span className="text-xs text-[#69736d]">
-            {statusLabels[turn.run.status]}
+          <span className="flex items-center gap-2 text-xs text-[#69736d]">
+            {forkSeq !== undefined && onFork !== undefined && (
+              <button
+                type="button"
+                className="cursor-pointer text-[#276c53] underline-offset-2 hover:underline"
+                onClick={() => onFork(forkSeq)}
+              >
+                从此处分叉
+              </button>
+            )}
+            <span>{statusLabels[turn.run.status]}</span>
           </span>
         </div>
         <p className="leading-[1.65] whitespace-pre-wrap">{turn.userMessage}</p>
