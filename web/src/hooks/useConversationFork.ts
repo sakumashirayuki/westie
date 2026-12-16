@@ -29,7 +29,7 @@ export interface ForkDialogState {
   source: "anchor" | "opening";
   /** 开场消息的图片附件；历史锚点为空数组。 */
   attachments: readonly ConversationAttachment[];
-  /** 附件地址所属会话，用于拼接缩略图地址。 */
+  /** 打开确认框时的父会话。 */
   conversationId: string;
   status: "confirming" | "submitting" | "error";
   error?: string;
@@ -37,6 +37,8 @@ export interface ForkDialogState {
 
 /** 结束子会话窗口的状态；生成摘要期间锁定编辑与回传。 */
 export interface FinishForkDialogState {
+  /** 打开确认框时的子会话。 */
+  conversationId: string;
   /** 直接父会话的显示标题，也就是回传对象。 */
   parentTitle: string;
   /** 打开窗口时子会话的版本；生成与提交都用它做冲突检测。 */
@@ -81,7 +83,18 @@ export function useConversationFork({
   const latestDetail = useRef(detail);
   latestDetail.current = detail;
 
-  useEffect(() => () => summaryController.current?.abort(), []);
+  useEffect(() => {
+    setForkDialog(null);
+    setFinishDialog(null);
+    return () => {
+      summaryController.current?.abort();
+      summaryController.current = null;
+    };
+  }, [detail?.id]);
+
+  function isCurrent(dialog: ForkDialogState | FinishForkDialogState): boolean {
+    return dialog.conversationId === latestDetail.current?.id;
+  }
 
   /** 当前会话所属根 ID：分叉与结束都改变这棵树，成功后按它刷新与广播。 */
   const rootId = detail === null
@@ -129,21 +142,21 @@ export function useConversationFork({
   }
 
   async function confirmFork(): Promise<void> {
-    const current = latestDetail.current;
     const dialog = forkDialog;
-    if (current === null || dialog === null || dialog.status === "submitting") {
-      return;
-    }
+    if (dialog === null || !isCurrent(dialog)) return;
+    if (dialog.status === "submitting") return;
     setForkDialog({ ...dialog, status: "submitting", error: undefined });
     try {
       const { conversationId } = await forkConversation(
-        current.id,
+        dialog.conversationId,
         dialog.forkSeq,
       );
-      setForkDialog(null);
       notifyChanged();
+      if (!isCurrent(dialog)) return;
+      setForkDialog(null);
       navigate(`/conversations/${encodeURIComponent(conversationId)}`);
     } catch (error) {
+      if (!isCurrent(dialog)) return;
       setForkDialog({
         ...dialog,
         status: "error",
@@ -157,6 +170,7 @@ export function useConversationFork({
     if (current === null) return;
     const parent = current.chain[chainIndexOf(current.chain, current.id) - 1];
     setFinishDialog({
+      conversationId: current.id,
       parentTitle: parent?.title ?? current.title ?? current.workspace.name,
       revision: current.revision,
       summary: latestCompletedAnswer(current.turns),
@@ -193,11 +207,10 @@ export function useConversationFork({
   }
 
   async function generateSummary(): Promise<void> {
-    const current = latestDetail.current;
     const dialog = finishDialog;
     if (
-      current === null ||
       dialog === null ||
+      !isCurrent(dialog) ||
       dialog.generating ||
       dialog.status === "submitting" ||
       !dialog.canGenerate
@@ -209,9 +222,11 @@ export function useConversationFork({
     summaryController.current = controller;
     setFinishDialog({ ...dialog, generating: true, error: undefined });
     try {
-      const result = await generateForkSummary(current.id, dialog.revision, {
-        signal: controller.signal,
-      });
+      const result = await generateForkSummary(
+        dialog.conversationId,
+        dialog.revision,
+        { signal: controller.signal },
+      );
       if (summaryController.current !== controller) return;
       summaryController.current = null;
       setFinishDialog((latest) =>
@@ -244,9 +259,8 @@ export function useConversationFork({
   }
 
   async function submitFinish(action: "return" | "discard"): Promise<void> {
-    const current = latestDetail.current;
     const dialog = finishDialog;
-    if (current === null || dialog === null) return;
+    if (dialog === null || !isCurrent(dialog)) return;
     if (dialog.status === "submitting" || running) return;
     // 生成中暂停编辑与回传；丢弃不依赖模型结果，先中止请求再提交。
     if (dialog.generating) {
@@ -264,15 +278,17 @@ export function useConversationFork({
     });
     try {
       const result = await finishFork(
-        current.id,
+        dialog.conversationId,
         action === "return"
           ? { revision: dialog.revision, action: "return", summary }
           : { revision: dialog.revision, action: "discard" },
       );
-      setFinishDialog(null);
       notifyChanged();
+      if (!isCurrent(dialog)) return;
+      setFinishDialog(null);
       navigate(redirectPath(result), { replace: true });
     } catch (error) {
+      if (!isCurrent(dialog)) return;
       // 409 的 NOT_CHILD / ARCHIVED 等直接展示服务端说明，子会话保持可续跑。
       setFinishDialog({
         ...dialog,

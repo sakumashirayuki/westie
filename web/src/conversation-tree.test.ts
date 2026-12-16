@@ -6,6 +6,7 @@ import {
   chainAncestors,
   chainIndexOf,
   openDescendant,
+  splitThreadHistory,
 } from "./conversation-tree";
 import type { ConversationChainEntry } from "./run-client";
 
@@ -63,6 +64,22 @@ describe("anchorForSeq", () => {
   it("returns undefined for null or unknown seqs", () => {
     expect(anchorForSeq(anchors, null)).toBeUndefined();
     expect(anchorForSeq(anchors, 2)).toBeUndefined();
+  });
+});
+
+describe("splitThreadHistory", () => {
+  it("includes the return at the fork point and keeps later and pending returns local", () => {
+    const atFork = { seq: 2, summary: "继承回传" };
+    const later = { seq: 3, summary: "本地回传" };
+    const pending = { seq: null, summary: "待排定回传" };
+    const history = splitThreadHistory({
+      fork: { parentId: "a", forkSeq: 2, state: "open" },
+      inherited: [{ seq: 1, message: { role: "assistant", content: "父会话回答" } }],
+      returns: [atFork, later, pending],
+    });
+
+    expect(history.inherited.map((entry) => entry.seq)).toEqual([1, 2]);
+    expect(history.localReturns).toEqual([later, pending]);
   });
 });
 

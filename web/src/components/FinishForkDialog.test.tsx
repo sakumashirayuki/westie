@@ -21,6 +21,7 @@ function render(
 }
 
 const base: FinishForkDialogState = {
+  conversationId: "child",
   parentTitle: "排查支付失败",
   revision: 2,
   summary: "子会话结论",

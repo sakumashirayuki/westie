@@ -3,6 +3,7 @@ import {
   anchorForTurn,
   buildThreadItems,
   openDescendant,
+  splitThreadHistory,
 } from "../conversation-tree";
 import type {
   InteractionRequestMap,
@@ -46,13 +47,14 @@ export function ConversationThread({
 }) {
   const hasOpenChild = openDescendant(conversation.chain, conversation.id) !== null;
   const canForkHistory = !running && !hasOpenChild;
-  const items = buildThreadItems(turns, conversation.returns);
+  const { inherited, localReturns } = splitThreadHistory(conversation);
+  const items = buildThreadItems(turns, localReturns);
   const isChild = conversation.fork !== null || conversation.chain[0]?.id !== conversation.id;
   const turnNumbers = new Map(turns.map((turn, index) => [turn.id, index + 1]));
 
   return (
     <div className="conversation-thread">
-      {isChild && <InheritedHistory messages={conversation.inherited} />}
+      {isChild && <InheritedHistory entries={inherited} />}
       {items.map((item) => {
         if (item.kind === "return") {
           return (

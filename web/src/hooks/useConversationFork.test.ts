@@ -180,6 +180,40 @@ describe("useConversationFork", () => {
     expect(result.current.forkDialog).toBeNull();
   });
 
+  it("keeps the preview on refresh but rejects the old confirmation after navigation", async () => {
+    const detail = runningDetail();
+    const { result, rerender } = renderFork(detail);
+    act(() => result.current.openForkDialog(0));
+    rerender({ conversation: { ...detail, revision: 2 } });
+    expect(result.current.forkDialog?.forkSeq).toBe(0);
+
+    const confirm = result.current.confirmFork;
+    rerender({ conversation: idleChildDetail() });
+    expect(result.current.forkDialog).toBeNull();
+    await act(confirm);
+    expect(forkMock).not.toHaveBeenCalled();
+  });
+
+  it("aborts the draft and ignores old finish actions after navigation", async () => {
+    const detail = idleChildDetail();
+    const { result, rerender } = renderFork(detail);
+    generateMock.mockImplementationOnce(() => new Promise(() => {}));
+    act(() => result.current.openFinishDialog());
+    const { generateSummary, submitFinish } = result.current;
+    act(() => { void generateSummary(); });
+    const signal = generateMock.mock.calls[0]![2]?.signal;
+
+    rerender({ conversation: { ...detail, id: "c" } });
+    expect(signal?.aborted).toBe(true);
+    expect(result.current.finishDialog).toBeNull();
+    await act(async () => {
+      await generateSummary();
+      await submitFinish("discard");
+    });
+    expect(generateMock).toHaveBeenCalledTimes(1);
+    expect(finishMock).not.toHaveBeenCalled();
+  });
+
   it("blocks return but allows discard while the summary is generating", async () => {
     const detail = idleChildDetail();
     const { result } = renderFork(detail);

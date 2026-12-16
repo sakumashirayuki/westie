@@ -6,6 +6,7 @@ import type {
   ConversationDetail,
   ConversationReturn,
   ConversationTurn,
+  InheritedMessage,
 } from "./run-client";
 
 /**
@@ -95,6 +96,26 @@ export function latestCompletedAnswer(
  */
 export function turnSeq(turn: ConversationTurnState): number {
   return turn.openingSeq ?? Number.MAX_SAFE_INTEGER;
+}
+
+export type InheritedEntry = InheritedMessage | (ConversationReturn & { seq: number });
+
+/** 分叉点本身属于继承历史，待排定的回传只属于当前会话。 */
+export function splitThreadHistory(
+  conversation: Pick<ConversationDetail, "fork" | "inherited" | "returns">,
+) {
+  const forkSeq = conversation.fork?.forkSeq;
+  const inherited: InheritedEntry[] = [...conversation.inherited];
+  const localReturns: ConversationReturn[] = [];
+  for (const item of conversation.returns) {
+    if (forkSeq !== undefined && item.seq !== null && item.seq <= forkSeq) {
+      inherited.push({ seq: item.seq, summary: item.summary });
+    } else {
+      localReturns.push(item);
+    }
+  }
+  inherited.sort((left, right) => left.seq - right.seq);
+  return { inherited, localReturns };
 }
 
 export type ThreadItem =
