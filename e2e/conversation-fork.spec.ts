@@ -106,3 +106,120 @@ test("keeps inherited return cards between the original messages before the fork
   await expect(page.getByRole("article", { name: "子会话回传" })).toHaveCount(1);
   await discardChild(page, `${url}/conversations/${conversationId}`);
 });
+
+test("recovers committed fork and finish operations after losing both responses", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    responses: [{ type: "text", chunks: ["父会话回答"] }],
+  });
+  const parentUrl = `${url}/conversations/${conversationId}`;
+  await page.goto(parentUrl);
+  await sendTurn(page, "父会话问题");
+  for (const endpoint of [":fork", ":finishFork"]) {
+    await page.route(`**/*${endpoint}`, async (route) => {
+      const response = await route.fetch();
+      expect(response.ok()).toBeTruthy();
+      await route.abort("connectionreset");
+    }, { times: 1 });
+  }
+  await forkAt(page, "父会话回答");
+  await discardChild(page, parentUrl);
+  await expect(page.getByText("子会话已丢弃，没有回传摘要。")).toBeVisible();
+  await expect(page.getByRole("button", { name: "分叉", exact: true })).toBeEnabled();
+});
+
+test("forks from returns and inherited answers and summarizes only local returns", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    responses: [
+      { type: "text", chunks: ["最早回答"] },
+      { type: "text", chunks: ["后续回答"] },
+      { type: "text", chunks: ["整理后的结论"] },
+    ],
+  });
+  const parentUrl = `${url}/conversations/${conversationId}`;
+  await page.goto(parentUrl);
+  await sendTurn(page, "最早提问");
+  await forkAt(page, "最早回答");
+  const finish = page.getByRole("button", { name: "结束子会话", exact: true });
+  const submit = page.getByRole("button", { name: "回传并结束" });
+  const summary = page.locator("#fork-return-summary");
+  const generate = page.getByRole("button", { name: "生成摘要" });
+  await finish.click();
+  await summary.fill("已排定的回传");
+  await submit.click();
+  await expect(page).toHaveURL(parentUrl);
+  await sendTurn(page, "后续提问");
+  const card = page.getByRole("article", { name: "子会话回传" });
+  await card.getByRole("button", { name: "从此处分叉" }).click();
+  await confirmFork(page, "已排定的回传");
+  await finish.click();
+  await expect(generate).toBeDisabled();
+  await page.keyboard.press("Escape");
+  const history = page.locator(".conversation-inheritance");
+  await history.locator("summary").first().click();
+  await expect(history.locator("li")).toHaveText([/最早提问/, /最早回答/, /已排定的回传/]);
+  await expect(card.getByRole("button", { name: "从此处分叉" })).toBeVisible();
+  await history.getByRole("button", { name: "从此处分叉" }).first().click();
+  await confirmFork(page, "最早回答");
+  await finish.click();
+  await summary.fill("孙会话结论");
+  await submit.click();
+  await expect(card).toContainText("孙会话结论");
+  await finish.click();
+  await generate.click();
+  await expect(summary).toHaveValue("整理后的结论");
+  await submit.click();
+  await expect(page).toHaveURL(parentUrl);
+  await expect(card.last()).toContainText("整理后的结论");
+});
+
+test("locates the opening selected during a run even after its answer completes", async ({ page, testSession }) => {
+  const { url, conversationId, resumeResponse } = await testSession.prepare({
+    responses: [
+      { type: "text", chunks: ["前文\n\n".repeat(60)] },
+      { type: "text", chunks: ["正在写", "第二轮回答"], pauseAfterFirst: true },
+    ],
+  });
+  const parentUrl = `${url}/conversations/${conversationId}`;
+  await page.goto(parentUrl);
+  await sendTurn(page, "第一轮");
+  await page.locator("#task").fill("第二轮开场");
+  await page.getByRole("button", { name: "发送" }).click();
+  await expect(page.locator(".agent-markdown").last()).toHaveText("正在写");
+  await page.getByRole("button", { name: "分叉", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("第二轮开场");
+  resumeResponse();
+  await expect(page.locator(".conversation-thread")).toContainText("第二轮回答");
+  await confirmFork(page, "第二轮开场");
+  await page.getByRole("button", { name: "定位分叉点" }).click();
+  await expect(page).toHaveURL(parentUrl);
+  const opening = page.locator("article #fork-anchor-2");
+  await expect(opening).toContainText("第二轮开场");
+  await expect(opening).toBeInViewport();
+  await page.getByRole("button", { name: "继续子会话" }).click();
+  await discardChild(page, parentUrl);
+});
+
+test("rejects a steering message as a fork point through the HTTP API", async ({ page, testSession }) => {
+  const { url, conversationId, resumeResponse } = await testSession.prepare({
+    responses: [
+      { type: "text", chunks: ["正在", "答复"], pauseAfterFirst: true },
+      { type: "text", chunks: ["最终结论"] },
+    ],
+  });
+  await page.goto(`${url}/conversations/${conversationId}`);
+  await page.locator("#task").fill("首问");
+  await page.getByRole("button", { name: "发送" }).click();
+  await expect(page.locator(".agent-markdown")).toHaveText("正在");
+  await page.locator("#task").fill("追加要求");
+  const queued = page.waitForResponse((response) => response.url().endsWith(":steer"));
+  await page.getByRole("button", { name: "插话" }).click();
+  expect((await queued).ok()).toBeTruthy();
+  resumeResponse();
+  await expect(page.getByRole("article")).toContainText("已完成");
+  const endpoint = `${url}/v1/agent/conversations/${conversationId}`;
+  const detail = await (await fetch(endpoint)).json();
+  expect(detail.turns[0].runs[0].steeringMessages).toEqual([{ seq: 1, content: "追加要求" }]);
+  const response = await page.request.post(`${endpoint}:fork`, { data: { forkSeq: 1 } });
+  expect(response.status()).toBe(400);
+  expect(await response.text()).toContain("FORK_ANCHOR_INVALID");
+});

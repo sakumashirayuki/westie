@@ -36,11 +36,12 @@ export function FinishForkDialog({
   onChangeSummary: (summary: string) => void;
   onGenerate: () => void;
   onCancelGenerate: () => void;
-  onSubmit: (action: "return" | "discard") => void;
+  onSubmit: (action: "return" | "discard" | "check") => void;
 }) {
   const submitting = state?.status === "submitting";
   const generating = state?.generating === true;
-  const locked = submitting || generating;
+  const unconfirmed = state?.status === "unconfirmed";
+  const locked = submitting || generating || unconfirmed;
   const summaryEmpty = (state?.summary ?? "").trim() === "";
 
   return (
@@ -77,7 +78,7 @@ export function FinishForkDialog({
                   type="button"
                   className={smallButtonClasses}
                   disabled={
-                    submitting || !state.canGenerate || running
+                    locked || !state.canGenerate || running
                   }
                   title={
                     state.canGenerate
@@ -110,7 +111,7 @@ export function FinishForkDialog({
               {statusText(state, running)}
             </p>
 
-            {state.status === "error" && state.error !== undefined && (
+            {(state.status === "error" || unconfirmed) && state.error !== undefined && (
               <p className="mt-2 text-sm text-[#a33d35]" role="alert">
                 {state.error}
               </p>
@@ -134,7 +135,7 @@ export function FinishForkDialog({
             <button
               type="button"
               className={dangerButtonClasses}
-              disabled={submitting || running}
+              disabled={submitting || unconfirmed || running}
               onClick={() => onSubmit("discard")}
             >
               {submitting ? "正在提交…" : "丢弃子会话"}
@@ -142,10 +143,12 @@ export function FinishForkDialog({
             <button
               type="button"
               className={`min-w-[112px] ${primaryButtonClasses}`}
-              disabled={locked || running || summaryEmpty}
-              onClick={() => onSubmit("return")}
+              disabled={!unconfirmed && (locked || running || summaryEmpty)}
+              onClick={() => onSubmit(unconfirmed ? "check" : "return")}
             >
-              {submitting ? "正在提交…" : "回传并结束"}
+              {submitting && "正在提交…"}
+              {unconfirmed && "重新检查"}
+              {!submitting && !unconfirmed && "回传并结束"}
             </button>
           </DialogFooter>
         </DialogContent>
@@ -159,6 +162,7 @@ function statusText(
   running: boolean,
 ): string {
   if (state.generating) return "正在生成摘要…可直接丢弃子会话。";
+  if (state.status === "unconfirmed") return "摘要草稿已保留。";
   if (state.partial) return "仅依据近期消息生成，可编辑后回传。";
   if (running) return "子会话正在运行，结束前请先停止或等待。";
   if (!state.canGenerate) return "子会话产生消息后可生成摘要。";

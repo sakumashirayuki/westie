@@ -1,9 +1,13 @@
+import { useState } from "react";
+
 import type { InheritedEntry } from "../conversation-tree";
 import {
   transcriptMessagePreview,
   transcriptMessageRoleLabel,
 } from "../transcript-message";
+import { attachmentUrl } from "./AttachmentThumbnails";
 import { ConversationReturnCard } from "./ConversationReturnCard";
+import { ImagePreview } from "./ImagePreview";
 import { surfaceClasses } from "./view-styles";
 
 /**
@@ -13,8 +17,14 @@ import { surfaceClasses } from "./view-styles";
  */
 export function InheritedHistory({
   entries,
+  conversationId,
+  forkable,
+  onFork,
 }: {
   entries: readonly InheritedEntry[];
+  conversationId: string;
+  forkable: ReadonlySet<number>;
+  onFork: (seq: number) => void;
 }) {
   return (
     <>
@@ -35,16 +45,43 @@ export function InheritedHistory({
                 className="conversation-inherited-entry"
               >
                 {"summary" in entry ? (
-                  <ConversationReturnCard item={entry} />
+                  <ConversationReturnCard
+                    item={entry}
+                    onFork={forkable.has(entry.seq) ? onFork : undefined}
+                  />
                 ) : (
-                  <>
+                  <div>
                     <span className="text-xs font-bold text-[#3c4741]">
                       {transcriptMessageRoleLabel(entry.message)}
                     </span>
+                    {forkable.has(entry.seq) && (
+                      <button
+                        type="button"
+                        className="ml-2 cursor-pointer text-xs text-[#276c53] hover:underline"
+                        onClick={() => onFork(entry.seq)}
+                      >
+                        从此处分叉
+                      </button>
+                    )}
                     <p className="mt-1 leading-[1.6] break-words whitespace-pre-wrap text-[#3f4942]">
                       {transcriptMessagePreview(entry.message)}
                     </p>
-                  </>
+                    {entry.message.role === "user" && entry.message.attachmentIds?.map((id, index) => {
+                      const src = attachmentUrl(conversationId, id);
+                      const name = `继承图片 ${index + 1}`;
+                      return (
+                        <ImagePreview key={id} src={src} name={name} className="mt-2 max-w-full">
+                          <img src={src} alt={name} loading="lazy" className="max-h-48 rounded-lg" />
+                        </ImagePreview>
+                      );
+                    })}
+                    {entry.message.role === "assistant" && entry.message.toolCalls && entry.message.toolCalls.length > 0 && (
+                      <ToolDetails label="查看工具调用" records={entry.message.toolCalls} />
+                    )}
+                    {entry.message.role === "tool" && (
+                      <ToolDetails label="查看工具结果" records={entry.message.results} />
+                    )}
+                  </div>
                 )}
               </li>
             ))}
@@ -60,5 +97,19 @@ export function InheritedHistory({
         <span className="conversation-fork-divider-line" aria-hidden="true" />
       </div>
     </>
+  );
+}
+
+function ToolDetails({ label, records }: { label: string; records: readonly unknown[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="mt-2" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer text-xs text-[#276c53]">{label}</summary>
+      {open && (
+        <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-[#f4f3ed] p-2 text-xs">
+          {JSON.stringify(records, null, 2)}
+        </pre>
+      )}
+    </details>
   );
 }

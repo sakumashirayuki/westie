@@ -7,6 +7,7 @@ import {
   finishFork,
   forkConversation,
   generateForkSummary,
+  getConversation,
   UNKNOWN_WORKSPACE_STATUS,
   type ConversationDetail,
 } from "../run-client";
@@ -18,12 +19,14 @@ vi.mock("../run-client", async (importOriginal) => {
     forkConversation: vi.fn(),
     generateForkSummary: vi.fn(),
     finishFork: vi.fn(),
+    getConversation: vi.fn(),
   };
 });
 
 const forkMock = vi.mocked(forkConversation);
 const generateMock = vi.mocked(generateForkSummary);
 const finishMock = vi.mocked(finishFork);
+const setRedirectNotice = vi.fn();
 
 const at = "2026-01-01T00:00:00.000Z";
 const usage = {
@@ -130,6 +133,8 @@ function renderFork(detail: ConversationDetail) {
         running: conversation.turns.some((turn) => turn.status === "running"),
         navigate: vi.fn(),
         onConversationChanged: vi.fn(),
+        reload: vi.fn(),
+        setRedirectNotice,
       }),
     { initialProps: { conversation: detail } },
   );
@@ -212,6 +217,37 @@ describe("useConversationFork", () => {
     });
     expect(generateMock).toHaveBeenCalledTimes(1);
     expect(finishMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the draft and rechecks an uncertain finish without posting twice", async () => {
+    const detail = idleChildDetail();
+    const { result } = renderFork(detail);
+    finishMock.mockRejectedValueOnce(new TypeError("offline"));
+    vi.mocked(getConversation).mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(detail);
+    act(() => result.current.openFinishDialog());
+    act(() => result.current.changeSummary("保留的草稿"));
+    await act(() => result.current.submitFinish("return"));
+    expect(result.current.finishDialog).toMatchObject({
+      status: "unconfirmed", summary: "保留的草稿",
+    });
+    await act(() => result.current.submitFinish("discard"));
+    await act(() => result.current.submitFinish("check"));
+    expect(getConversation).toHaveBeenCalledTimes(2);
+    expect(finishMock).toHaveBeenCalledTimes(1);
+    expect(result.current.finishDialog).toMatchObject({
+      status: "error", summary: "保留的草稿", error: "子会话尚未结束，可重新提交。",
+    });
+  });
+
+  it("reports the actual outcome if another window already discarded the child", async () => {
+    const { result } = renderFork(idleChildDetail());
+    finishMock.mockResolvedValueOnce({ state: "discarded", redirectId: "a", archived: false });
+    act(() => result.current.openFinishDialog());
+    act(() => result.current.changeSummary("准备回传"));
+    await act(() => result.current.submitFinish("return"));
+    expect(setRedirectNotice).toHaveBeenCalledWith("子会话已丢弃，没有回传摘要。");
+    expect(result.current.finishDialog).toBeNull();
   });
 
   it("blocks return but allows discard while the summary is generating", async () => {

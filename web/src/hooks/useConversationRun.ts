@@ -119,6 +119,11 @@ export function useConversationRun(
     dispatch({ type: "hydrate", conversation });
   }
 
+  /** 合并同一会话的服务端元数据，保留当前窗口的草稿和实时 Run。 */
+  function mergeDetail(conversation: ConversationDetail): void {
+    dispatch({ type: "mergeDetail", conversation });
+  }
+
   function start(conversationId: string, blocked: boolean): void {
     if (blocked || activeRef.current !== null) return;
     const trimmed = input.trim();
@@ -634,6 +639,7 @@ export function useConversationRun(
     removeAttachment: attachmentDrafts.removeAttachment,
     reset,
     hydrate,
+    mergeDetail,
     start,
     steer,
     stop,

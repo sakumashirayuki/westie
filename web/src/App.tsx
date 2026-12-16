@@ -139,6 +139,8 @@ function ConversationPage() {
   const currentRootId = conversationRootId(conversation, conversationId);
   const fork = useConversationFork({
     detail: conversation,
+    reload: loader.reload,
+    setRedirectNotice: loader.setRedirectNotice,
     running: run.status === "running",
     navigate: (path, options) => navigate(path, options),
     onConversationChanged: (rootId) => {
@@ -161,11 +163,10 @@ function ConversationPage() {
     if (seq === null || conversation === null) return;
     pendingLocateSeq.current = null;
     // 继承区默认折叠：定位时先展开，再滚到对应序号。
-    const details = document.querySelector(".conversation-inheritance");
+    const target = document.getElementById(`fork-anchor-${seq}`);
+    const details = target?.closest(".conversation-inheritance");
     if (details instanceof HTMLDetailsElement) details.open = true;
-    document
-      .getElementById(`fork-anchor-${seq}`)
-      ?.scrollIntoView({ block: "center" });
+    target?.scrollIntoView({ block: "center" });
   }, [conversation]);
   // 切换、新建会话都不受当前 Run 限制；打开项目与删除彼此独占。
   const projectDialogOpen = projectOpen.state.status !== "closed";
@@ -269,7 +270,10 @@ function ConversationPage() {
                   conversation={conversation}
                   running={run.status === "running"}
                   onNavigate={navigateToConversation}
-                  onOpenTree={() => setTreeOpen(true)}
+                  onOpenTree={() => {
+                    setTreeOpen(true);
+                    void loader.reload();
+                  }}
                   onFork={() => {
                     if (conversation.defaultForkSeq !== null) {
                       fork.openForkDialog(conversation.defaultForkSeq);

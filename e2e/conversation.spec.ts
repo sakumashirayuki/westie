@@ -525,3 +525,37 @@ test("discards a child conversation while its summary draft is generating", asyn
     error: { code: "CONVERSATION_CLOSED", state: "discarded", redirectId: conversationId },
   });
 });
+
+test("opens inherited images and inspects tool arguments and results", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    workspace: "isolated",
+    responses: [
+      { type: "tool_call", name: "write", arguments: { path: "demo.md", content: "# preview" } },
+      { type: "text", chunks: ["写入完成"] },
+    ],
+  });
+  const parentUrl = `${url}/conversations/${conversationId}`;
+  await page.goto(parentUrl);
+  await expect(page.locator("#attachment-picker")).toBeEnabled();
+  await page.locator("#attachment-picker").setInputFiles(pixel);
+  await expect(page.locator("form").getByRole("img")).toHaveJSProperty("naturalWidth", 1);
+  await page.locator("#task").fill("根据图片写文件");
+  await page.getByRole("button", { name: "发送" }).click();
+  await page.getByRole("button", { name: "从此处分叉" }).click();
+  await page.getByRole("button", { name: "创建子会话" }).click();
+  const history = page.locator(".conversation-inheritance");
+  await history.locator("summary").first().click();
+  const image = history.getByRole("button", { name: "查看 继承图片 1" });
+  await expect(image).toBeVisible();
+  await image.click();
+  await expect(page.getByRole("dialog").getByRole("img")).toHaveJSProperty("naturalWidth", 1);
+  await page.keyboard.press("Escape");
+  await history.getByText("查看工具调用").click();
+  await expect(history.locator("pre")).toContainText("# preview");
+  await history.getByText("查看工具结果").click();
+  await expect(history.locator("pre").last()).toContainText("bytesWritten");
+  await expect(history.getByRole("button", { name: "从此处分叉" })).toHaveCount(1);
+  await page.getByRole("button", { name: "结束子会话", exact: true }).click();
+  await page.getByRole("button", { name: "丢弃子会话" }).click();
+  await expect(page).toHaveURL(parentUrl);
+});

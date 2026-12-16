@@ -58,6 +58,8 @@ export type ConversationAction =
   | { type: "reset" }
   /** 根据接口返回的会话详情，恢复各轮对话、父子 Run 和累计用量。 */
   | { type: "hydrate"; conversation: ConversationDetail }
+  /** 将同一会话的服务端元数据合并到实时状态，不清空草稿或流式内容。 */
+  | { type: "mergeDetail"; conversation: ConversationDetail }
   | {
       type: "restoreTurn";
       turnId: string;
@@ -139,6 +141,9 @@ export function conversationReducer(
   if (action.type === "reset") return initialConversationState;
   if (action.type === "hydrate") {
     return hydrateConversation(action.conversation);
+  }
+  if (action.type === "mergeDetail") {
+    return mergeConversationDetail(state, action.conversation);
   }
   if (action.type === "restoreTurn") {
     const restored = hydrateTurn(action.turn, action.conversationId);
@@ -231,6 +236,25 @@ export function conversationReducer(
       ? { activeTurnId: state.activeTurnId }
       : {}),
   };
+}
+
+function mergeConversationDetail(
+  state: ConversationState,
+  conversation: ConversationDetail,
+): ConversationState {
+  const saved = hydrateConversation(conversation);
+  const byRun = new Map(state.turns.map((turn) => [turn.run.runId, turn]));
+  const turns = saved.turns.map((turn) => {
+    const local = turn.run.runId === undefined ? undefined : byRun.get(turn.run.runId);
+    if (local === undefined || local.run.status !== turn.run.status) return turn;
+    // 实时轮次使用临时 ID，按 Run 匹配以保留本窗口的过程记录和展开状态。
+    return { ...local, openingSeq: turn.openingSeq, runFirstSeqs: turn.runFirstSeqs };
+  });
+  // 未受理的提交只存在于本窗口，保留错误提示与重试对应的临时轮次。
+  for (const turn of state.turns) {
+    if (turn.run.runId === undefined && turn.run.status === "error") turns.push(turn);
+  }
+  return { ...saved, turns };
 }
 
 function applySnapshotInteractions(

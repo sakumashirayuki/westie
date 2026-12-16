@@ -38,7 +38,10 @@ export function ConversationTurn({
   const todo = latestTodo(turn.run.steps);
   return (
     <article className={`${surfaceClasses} overflow-hidden rounded-[18px]`}>
-      <div className="border-b border-[rgba(20,32,27,0.09)] px-[22px] py-[17px]">
+      <div
+        id={turn.openingSeq === undefined ? undefined : `fork-anchor-${turn.openingSeq}`}
+        className="border-b border-[rgba(20,32,27,0.09)] px-[22px] py-[17px]"
+      >
         <div className="mb-2 flex items-center justify-between gap-2">
           <span className="font-mono text-xs font-bold tracking-[0.08em] text-[#657068]">
             TURN {number}

@@ -1,7 +1,6 @@
 /**
  * 继承历史里的转录消息。结构对齐 `src/transcript.ts` 的 `TranscriptMessage`，
- * 但 Web 端只把它渲染成纯文本预览，不参与运行事件处理，因此这里保留最少字段：
- * 角色、用户文本与图片数量、助手工具调用名称、工具结果名称。
+ * 用于预览消息、打开图片和查看工具调用与结果。
  *
  * 解析函数返回 `null` 表示结构无效，由调用方统一抛出 `RunProtocolError`。
  */
@@ -16,6 +15,8 @@ export interface TranscriptToolResult {
   toolCallId: string;
   status: "success" | "error";
   tool?: string;
+  output?: unknown;
+  error?: unknown;
 }
 
 export type TranscriptMessage =
@@ -73,6 +74,8 @@ function readToolResults(value: unknown): TranscriptToolResult[] | null {
       toolCallId: entry.toolCallId,
       status,
       ...(typeof entry.result.tool === "string" ? { tool: entry.result.tool } : {}),
+      ...(entry.result.output === undefined ? {} : { output: entry.result.output }),
+      ...(entry.result.error === undefined ? {} : { error: entry.result.error }),
     });
   }
   return results;

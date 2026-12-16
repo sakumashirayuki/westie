@@ -9,6 +9,7 @@ import {
   finishFork,
   forkConversation,
   generateForkSummary,
+  getConversation,
   HttpRunError,
   RunProtocolError,
   type ConversationAttachment,
@@ -48,9 +49,9 @@ export interface FinishForkDialogState {
   generating: boolean;
   /** 服务端只用近期消息生成时的提示。 */
   partial: boolean;
-  status: "editing" | "submitting" | "error";
+  status: "editing" | "submitting" | "unconfirmed" | "error";
   error?: string;
-  /** 子会话没有本地消息时禁用生成。 */
+  /** 生成摘要只使用本层的消息和已排定回传。 */
   canGenerate: boolean;
 }
 
@@ -63,6 +64,8 @@ export interface ConversationForkOptions {
   navigate: (path: string, options?: { replace?: boolean }) => void;
   /** 分叉或结束成功后刷新所属根会话；同源窗口广播由页面负责。 */
   onConversationChanged: (rootId: string) => void;
+  reload: () => Promise<ConversationDetail | undefined>;
+  setRedirectNotice: (text: string) => void;
 }
 
 /**
@@ -74,6 +77,8 @@ export function useConversationFork({
   running,
   navigate,
   onConversationChanged,
+  reload,
+  setRedirectNotice,
 }: ConversationForkOptions) {
   const [forkDialog, setForkDialog] = useState<ForkDialogState | null>(null);
   const [finishDialog, setFinishDialog] = useState<FinishForkDialogState | null>(
@@ -146,29 +151,44 @@ export function useConversationFork({
     if (dialog === null || !isCurrent(dialog)) return;
     if (dialog.status === "submitting") return;
     setForkDialog({ ...dialog, status: "submitting", error: undefined });
+    let childId: string;
     try {
-      const { conversationId } = await forkConversation(
+      const result = await forkConversation(
         dialog.conversationId,
         dialog.forkSeq,
       );
-      notifyChanged();
-      if (!isCurrent(dialog)) return;
-      setForkDialog(null);
-      navigate(`/conversations/${encodeURIComponent(conversationId)}`);
+      childId = result.conversationId;
     } catch (error) {
       if (!isCurrent(dialog)) return;
-      setForkDialog({
-        ...dialog,
-        status: "error",
-        error: forkErrorMessage(error),
-      });
+      const uncertain = responseUncertain(error);
+      const parent = uncertain || (error instanceof HttpRunError && error.status === 409)
+        ? await reload()
+        : undefined;
+      if (!isCurrent(dialog)) return;
+      const child = parent?.chain[chainIndexOf(parent.chain, dialog.conversationId) + 1];
+      if (!uncertain || child?.forkSeq !== dialog.forkSeq) {
+        setForkDialog({
+          ...dialog,
+          status: "error",
+          error: uncertain && !parent
+            ? "暂时无法确认创建结果，请恢复连接后查看会话树。"
+            : forkErrorMessage(error),
+        });
+        return;
+      }
+      childId = child.id;
     }
+    notifyChanged();
+    if (!isCurrent(dialog)) return;
+    setForkDialog(null);
+    navigate(`/conversations/${encodeURIComponent(childId)}`);
   }
 
   function openFinishDialog(): void {
     const current = latestDetail.current;
     if (current === null) return;
     const parent = current.chain[chainIndexOf(current.chain, current.id) - 1];
+    const forkSeq = current.fork?.forkSeq ?? -1;
     setFinishDialog({
       conversationId: current.id,
       parentTitle: parent?.title ?? current.title ?? current.workspace.name,
@@ -177,7 +197,8 @@ export function useConversationFork({
       generating: false,
       partial: false,
       status: "editing",
-      canGenerate: current.turns.length > 0,
+      canGenerate: current.turns.length > 0 ||
+        current.returns.some((item) => item.seq !== null && item.seq > forkSeq),
     });
   }
 
@@ -213,6 +234,7 @@ export function useConversationFork({
       !isCurrent(dialog) ||
       dialog.generating ||
       dialog.status === "submitting" ||
+      dialog.status === "unconfirmed" ||
       !dialog.canGenerate
     ) {
       return;
@@ -258,10 +280,52 @@ export function useConversationFork({
     }
   }
 
-  async function submitFinish(action: "return" | "discard"): Promise<void> {
+  function completeFinish(
+    dialog: FinishForkDialogState,
+    result: FinishForkResult,
+    action?: "return" | "discard",
+  ): void {
+    notifyChanged();
+    if (!isCurrent(dialog)) return;
+    const expected = action === "return" ? "returned" : "discarded";
+    if (action === undefined || result.state !== expected) {
+      setRedirectNotice(result.state === "returned"
+        ? "子会话已回传并结束，请在上级会话查看实际回传内容。"
+        : "子会话已丢弃，没有回传摘要。");
+    }
+    setFinishDialog(null);
+    navigate(redirectPath(result), { replace: true });
+  }
+
+  /** 响应丢失后只查询结束结果，确认子会话仍开放时才恢复编辑。 */
+  async function checkFinish(dialog: FinishForkDialogState): Promise<void> {
+    try {
+      await getConversation(dialog.conversationId);
+      if (!isCurrent(dialog)) return;
+      setFinishDialog({ ...dialog, status: "error", error: "子会话尚未结束，可重新提交。" });
+    } catch (error) {
+      if (!isCurrent(dialog)) return;
+      if (error instanceof HttpRunError && error.closed) {
+        completeFinish(dialog, error.closed);
+        return;
+      }
+      setFinishDialog({
+        ...dialog,
+        status: "unconfirmed",
+        error: "暂时无法确认结束结果，请恢复连接后重新检查。",
+      });
+    }
+  }
+
+  async function submitFinish(action: "return" | "discard" | "check"): Promise<void> {
     const dialog = finishDialog;
     if (dialog === null || !isCurrent(dialog)) return;
-    if (dialog.status === "submitting" || running) return;
+    if (dialog.status === "submitting") return;
+    if (action === "check") {
+      setFinishDialog({ ...dialog, status: "submitting" });
+      return checkFinish(dialog);
+    }
+    if (dialog.status === "unconfirmed" || running) return;
     // 生成中暂停编辑与回传；丢弃不依赖模型结果，先中止请求再提交。
     if (dialog.generating) {
       if (action === "return") return;
@@ -283,15 +347,14 @@ export function useConversationFork({
           ? { revision: dialog.revision, action: "return", summary }
           : { revision: dialog.revision, action: "discard" },
       );
-      notifyChanged();
-      if (!isCurrent(dialog)) return;
-      setFinishDialog(null);
-      navigate(redirectPath(result), { replace: true });
+      completeFinish(dialog, result, action);
     } catch (error) {
       if (!isCurrent(dialog)) return;
-      // 409 的 NOT_CHILD / ARCHIVED 等直接展示服务端说明，子会话保持可续跑。
+      const draft = { ...dialog, generating: false };
+      if (responseUncertain(error)) return checkFinish(draft);
+      if (error instanceof HttpRunError && error.status === 409) void reload();
       setFinishDialog({
-        ...dialog,
+        ...draft,
         status: "error",
         error: finishErrorMessage(error),
       });
@@ -323,8 +386,15 @@ export function redirectPath(result: FinishForkResult): string {
   return result.archived ? `/archived/${id}` : `/conversations/${id}`;
 }
 
+function responseUncertain(error: unknown): boolean {
+  return !(error instanceof HttpRunError) || error.status >= 500;
+}
+
 function forkErrorMessage(error: unknown): string {
   if (error instanceof HttpRunError) {
+    if (error.code === "CONVERSATION_FORK_TOO_DEEP") {
+      return "已达到会话层数上限，请回到上级会话继续。";
+    }
     if (error.code === "CONVERSATION_HAS_OPEN_CHILD") {
       return "当前会话已有未结束的子会话，请先结束它。";
     }
