@@ -14,6 +14,7 @@ import {
   ConversationArchivingError,
   ConversationClosedError,
   ConversationForkAnchorError,
+  ConversationForkDepthError,
   ConversationHasOpenChildError,
   ConversationNotChildError,
   ConversationNotRootError,
@@ -69,6 +70,14 @@ export function writeConversationForkError(
       status: 400,
       code: "FORK_ANCHOR_INVALID",
       message: "The fork position is not available in this conversation.",
+    });
+    return true;
+  }
+  if (error instanceof ConversationForkDepthError) {
+    writeHttpError(response, {
+      status: 409,
+      code: "CONVERSATION_FORK_TOO_DEEP",
+      message: error.message,
     });
     return true;
   }

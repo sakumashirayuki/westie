@@ -29,7 +29,7 @@ import {
 } from "./rows.js";
 
 /** 分段前缀的最大层数；超过说明数据里存在环，按损坏数据处理。 */
-const MAX_CHAIN_DEPTH = 64;
+export const MAX_CHAIN_DEPTH = 64;
 
 export interface ForkRow {
   readonly id: number;
@@ -389,34 +389,27 @@ export function readForkRedirect(
 }
 
 /**
- * 序号是否落在该会话的可见范围内，且指向一个可选的分叉点。
- *
- * 可选位置是原始转录里的 user 消息、assistant 最终回答，以及已排定的回传；
- * 工具结果和工具调用批次中间位置不可选，避免子会话从半个工具组开始。
+ * 历史位置与详情共用锚点。运行中选中的开场消息在确认前可能已收尾，
+ * 通过 turns.opening_seq 识别，避免把 steering 当成开场。
  */
 export function readForkAnchor(
   database: DatabaseSync,
-  conversationId: string,
+  segments: readonly VisibleSegment[],
   forkSeq: number,
 ): TranscriptMessage | undefined {
   if (!Number.isSafeInteger(forkSeq) || forkSeq < 0) return undefined;
-  for (const segment of readVisibleSegments(database, conversationId)) {
-    if (
-      forkSeq <= segment.lowerExclusive ||
-      forkSeq > segment.upperInclusive
-    ) continue;
-    const entry = readSegmentEntries(database, segment)
-      .find((candidate) => candidate.seq === forkSeq);
-    if (entry === undefined) return undefined;
-    return isForkableMessage(entry.message) ? entry.message : undefined;
+  const segment = segments.find(({ lowerExclusive, upperInclusive }) =>
+    forkSeq > lowerExclusive && forkSeq <= upperInclusive
+  );
+  if (segment === undefined) return undefined;
+  const opening = database.prepare(`
+    SELECT 1 FROM turns WHERE conversation_id = ? AND opening_seq = ?
+  `).get(segment.conversationId, forkSeq);
+  if (opening === undefined) {
+    const anchors = readConversationAnchors(database, segment.conversationId, [segment]);
+    if (!anchors.some(({ seq }) => seq === forkSeq)) return undefined;
   }
-  return undefined;
-}
-
-function isForkableMessage(message: TranscriptMessage): boolean {
-  if (message.role === "user") return true;
-  if (message.role === "assistant") return message.content !== null;
-  return false;
+  return readSegmentEntries(database, segment).find(({ seq }) => seq === forkSeq)?.message;
 }
 
 /**
@@ -450,9 +443,9 @@ export function describeMessageText(message: TranscriptMessage): string {
 export function readConversationAnchors(
   database: DatabaseSync,
   conversationId: string,
+  visible = readVisibleSegments(database, conversationId),
 ): readonly ConversationAnchorView[] {
   const anchors: ConversationAnchorView[] = [];
-  const visible = readVisibleSegments(database, conversationId);
   // 只扫可见段所属的会话：这条查询要读全库已完成轮次，不限定范围时成本随库内
   // 会话总量增长，而结果只会用到路径上的几层。
   const scope = visible.map((_, index) => `$conversationId${index}`);

@@ -104,6 +104,14 @@ export class ConversationForkAnchorError extends Error {
   }
 }
 
+/** 分叉链不能超过存储读取支持的最大深度。 */
+export class ConversationForkDepthError extends Error {
+  constructor(conversationId: string, maxDepth: number) {
+    super(`Conversation ${conversationId} cannot create a child beyond depth ${maxDepth}.`);
+    this.name = "ConversationForkDepthError";
+  }
+}
+
 /** 归档和永久删除只接受根会话。 */
 export class ConversationNotRootError extends Error {
   constructor(conversationId: string) {

@@ -14,6 +14,7 @@ import {
 import {
   ConversationClosedError,
   ConversationForkAnchorError,
+  ConversationForkDepthError,
   ConversationHasOpenChildError,
   ConversationNotChildError,
   ConversationNotRootError,
@@ -325,6 +326,26 @@ test("segmented inheritance reads only the parent prefix and the child's own tur
   );
   // 空子会话从分叉点后一条开始。
   assert.equal(store.getConversation(childD).turns[0]?.openingSeq, 1);
+});
+
+test("rejects a child beyond the maximum fork depth without corrupting the chain", (t) => {
+  const { store } = createStore(t);
+  const root = store.createConversation("/workspace/project", "workspace_sandbox");
+  runTurn(store, root.id, "root question", "run-root", "root answer");
+
+  let leaf = root.id;
+  for (let depth = 2; depth <= 64; depth += 1) {
+    leaf = store.createFork({ parentId: leaf, forkSeq: 1 });
+  }
+  assert.equal(store.getConversation(leaf).chain.length, 64);
+
+  assert.throws(
+    () => store.createFork({ parentId: leaf, forkSeq: 1 }),
+    ConversationForkDepthError,
+  );
+  assert.equal(store.getConversation(root.id).chain.length, 64);
+  store.finishFork({ conversationId: leaf, action: "discard", revision: 0 });
+  assert.equal(store.getConversation(root.id).chain.length, 63);
 });
 
 test("a return anchor shows up once as a return card and never in the inherited prefix", (t) => {

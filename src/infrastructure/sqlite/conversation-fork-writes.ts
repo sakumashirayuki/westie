@@ -17,6 +17,7 @@ import {
 } from "../../domain/conversation.js";
 import {
   ConversationForkAnchorError,
+  ConversationForkDepthError,
   ConversationHasOpenChildError,
   ConversationNotChildError,
   ConversationReturnTextError,
@@ -34,6 +35,8 @@ import {
   readForkRow,
   readOpenChildId,
   readVisibleEntryIndex,
+  readVisibleSegments,
+  MAX_CHAIN_DEPTH,
 } from "./conversation-forks.js";
 import { nextConversationSeq } from "./conversation-seq.js";
 import { readConversationCompactions } from "./context-compactions.js";
@@ -60,7 +63,11 @@ export function insertForkConversation(
   if (openChildId !== undefined) {
     throw new ConversationHasOpenChildError(command.parentId, openChildId);
   }
-  const anchor = readForkAnchor(database, command.parentId, command.forkSeq);
+  const segments = readVisibleSegments(database, command.parentId);
+  if (segments.length >= MAX_CHAIN_DEPTH) {
+    throw new ConversationForkDepthError(command.parentId, MAX_CHAIN_DEPTH);
+  }
+  const anchor = readForkAnchor(database, segments, command.forkSeq);
   if (anchor === undefined) {
     throw new ConversationForkAnchorError(command.parentId, command.forkSeq);
   }
