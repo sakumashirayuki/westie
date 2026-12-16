@@ -58,12 +58,18 @@ export function openDescendant(
   return chain.at(-1) ?? null;
 }
 
-/** 按 `turnId` 找到挂在该轮次上的分叉点。 */
+/** 实时轮次使用临时 ID，通过同一次 Run 找到服务端保存的轮次和分叉点。 */
 export function anchorForTurn(
-  anchors: readonly ConversationAnchor[],
-  turnId: string,
+  { anchors, turns }: Pick<ConversationDetail, "anchors" | "turns">,
+  turn: ConversationTurnState,
 ): ConversationAnchor | undefined {
-  return anchors.find((anchor) => anchor.turnId === turnId);
+  const anchor = anchors.find((entry) => entry.turnId === turn.id);
+  const runId = turn.run.runId;
+  if (anchor !== undefined || runId === undefined) return anchor;
+
+  const saved = turns.find((entry) => entry.runs.at(-1)?.id === runId);
+  if (saved === undefined) return undefined;
+  return anchors.find((entry) => entry.turnId === saved.id);
 }
 
 /** 按序号找到分叉点；`anchors` 是唯一来源，不猜测原文。 */

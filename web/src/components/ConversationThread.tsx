@@ -67,7 +67,7 @@ export function ConversationThread({
             </div>
           );
         }
-        const anchor = anchorForTurn(conversation.anchors, item.turn.id);
+        const anchor = anchorForTurn(conversation, item.turn);
         return (
           <div
             key={item.key}

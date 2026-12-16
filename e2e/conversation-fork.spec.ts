@@ -6,13 +6,15 @@ async function sendTurn(page: Page, question: string) {
   await page.getByRole("button", { name: "发送" }).click();
   const turn = page.getByRole("article").filter({ hasText: question });
   await expect(turn).toContainText("已完成");
-  // 预览与摘要读取已保存的会话详情。
-  await page.reload();
   await expect(turn.getByRole("button", { name: "从此处分叉" })).toBeVisible();
 }
 
 async function forkAt(page: Page, preview: string) {
   await page.getByRole("button", { name: "分叉", exact: true }).click();
+  await confirmFork(page, preview);
+}
+
+async function confirmFork(page: Page, preview: string) {
   const dialog = page.getByRole("dialog", { name: "分叉子会话" });
   await expect(dialog).toContainText(preview);
   const previousUrl = page.url();
@@ -26,6 +28,27 @@ async function discardChild(page: Page, parentUrl: string) {
   await page.getByRole("button", { name: "丢弃子会话" }).click();
   await expect(page).toHaveURL(parentUrl);
 }
+
+test("forks from an earlier streamed answer without reloading", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    responses: [
+      { type: "text", chunks: ["第一轮回答"] },
+      { type: "text", chunks: ["第二轮回答"] },
+    ],
+  });
+  const parentUrl = `${url}/conversations/${conversationId}`;
+  await page.goto(parentUrl);
+  await sendTurn(page, "第一轮问题");
+  await sendTurn(page, "第二轮问题");
+
+  const first = page.getByRole("article").filter({ hasText: "第一轮问题" });
+  await first.getByRole("button", { name: "从此处分叉" }).click();
+  await confirmFork(page, "第一轮回答");
+  const history = page.locator(".conversation-inheritance");
+  await history.locator("summary").click();
+  await expect(history.locator("li")).toHaveText([/第一轮问题/, /第一轮回答/]);
+  await discardChild(page, parentUrl);
+});
 
 test("closes the finish dialog when another window discards the same child", async ({ page, context, testSession }) => {
   const { url, conversationId } = await testSession.prepare({
