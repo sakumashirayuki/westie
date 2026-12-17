@@ -290,10 +290,9 @@ test("segmented inheritance reads only the parent prefix and the child's own tur
     { role: "user", content: "b1" },
     { role: "assistant", content: "b2" },
   ]);
-  assert.deepEqual(
-    store.readLocalTranscript(childB).map((entry) => entry.seq),
-    [2, 3],
-  );
+  const local = store.readLocalTranscript(childB);
+  assert.equal(local.inheritedCount, 2);
+  assert.deepEqual(local.entries.map((entry) => entry.seq), [2, 3]);
 
   const childC = store.createFork({ parentId: childB, forkSeq: 2 });
   assert.deepEqual(store.loadConversationTranscript(childC), [
@@ -309,6 +308,7 @@ test("segmented inheritance reads only the parent prefix and the child's own tur
       [childC, 2],
     ],
   );
+  assert.equal(store.readLocalTranscript(childC).inheritedCount, 3);
 
   // 从继承区再分叉：只继承到该位置为止，界面上的直接父节点仍是上一跳。
   const childD = store.createFork({ parentId: childC, forkSeq: 0 });
@@ -324,6 +324,7 @@ test("segmented inheritance reads only the parent prefix and the child's own tur
     texts(store.loadConversationTranscript(childD)),
     ["q1", "d1", "d2"],
   );
+  assert.equal(store.readLocalTranscript(childD).inheritedCount, 1);
   // 空子会话从分叉点后一条开始。
   assert.equal(store.getConversation(childD).turns[0]?.openingSeq, 1);
 });
@@ -365,6 +366,10 @@ test("a return anchor shows up once as a return card and never in the inherited 
   assert.equal(store.getConversation(root.id).defaultForkSeq, 2);
   const grandChild = store.createFork({ parentId: root.id, forkSeq: 2 });
   const detail = store.getConversation(grandChild);
+  const rootTranscript = store.readLocalTranscript(root.id);
+  assert.equal(rootTranscript.inheritedCount, 0);
+  assert.deepEqual(rootTranscript.entries.map(({ seq }) => seq), [0, 1, 2]);
+  assert.deepEqual(store.readLocalTranscript(grandChild), { inheritedCount: 3, entries: [] });
 
   // 继承区只放原始消息；回传由 `returns` 渲染成同位置的卡片。
   assert.deepEqual(detail.inherited.map(({ seq }) => seq), [0, 1]);

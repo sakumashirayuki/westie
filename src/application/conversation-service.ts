@@ -220,12 +220,12 @@ export class ConversationService {
         "The summary budget is unavailable on this server.",
       );
     }
-    const entries = this.conversationStore.readLocalTranscript(conversationId);
+    const transcript = this.conversationStore.readLocalTranscript(conversationId);
     const latest = this.conversationStore.loadConversationCompactions(conversationId).at(-1);
     return generateForkSummaryDraft({
       provider,
       budget,
-      context: selectForkSummaryContext(conversation, entries, latest),
+      context: selectForkSummaryContext(conversation, transcript, latest),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
   }

@@ -38,7 +38,7 @@
 ## 关键规则
 
 - 可见段：自当前层向上，初始上界为无限；每层取 `(本层 fork_seq, 上界]`，根的 `lowerExclusive` 为 −1；上界取两者较小值，收集完成后反转为根到叶的顺序。区间内没有条目的层自然贡献空段。段内合并本层 `transcript_messages.seq` 与以本层为 `parent_id` 的 `return_seq`，按序号升序。已排定回传在模型输入中映射为 `{"role":"user","content":"<确认文本>"}`。
-- 详情与模型输入共用同一套边界：`readVisibleTranscript` 供 Run 服务，`readInheritedTranscript` 供详情继承区，`readLocalEntries` 只取最后一段，草稿因此只总结本层。
+- 详情与模型输入共用同一套分段边界。`readVisibleTranscript` 供 Run 服务使用，`readInheritedTranscript` 供详情继承区使用。`readLocalTranscript` 返回本层记录和继承条数，祖先分段只统计原始消息和已排定回传的数量，供回传草稿换算压缩切点。
 - 序号：`nextConversationSeq` 取 `MAX(COALESCE(child fork_seq, -1), COALESCE(MAX(seq), -1), COALESCE(MAX(return_seq), -1)) + 1`，调用方必须已处于写事务。开轮、收尾、空闲回传共用这一分配器。
 - 结算：`settlePendingReturns` 只在 Run 收尾与 `recoverStaleRuns` 中调用，按关系 id 升序给 `state = 'returned' AND return_seq IS NULL` 的行连续编号。收尾顺序为追加本轮消息 → 写压缩记录 → 结算待定回传 → 写模型调用明细。
 - 锚点：只接受 user 消息与 `content` 非空的 assistant 消息；工具调用批次、工具结果、流式片段与未结算回传都不可选。历史入口取已完成轮次最后一次成功尝试的最后一条转录，或已排定回传；只有本层轮次带 `turnId`。

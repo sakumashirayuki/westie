@@ -7,6 +7,7 @@
 import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
+import type { LocalTranscript } from "../../application/conversation-store.js";
 import {
   parseTranscriptMessage,
   type TranscriptMessage,
@@ -160,21 +161,36 @@ export interface SegmentEntry {
   readonly message: TranscriptMessage;
 }
 
+// 继承条数和模型转录共用相同的可见范围。
+const SEGMENT_MESSAGES_SQL = `
+  FROM transcript_messages
+  WHERE conversation_id = $conversationId
+    AND seq > $lower
+    AND seq <= $upper`;
+
+const SEGMENT_RETURNS_SQL = `
+  FROM conversation_forks
+  WHERE parent_id = $conversationId
+    AND state = 'returned'
+    AND return_seq IS NOT NULL
+    AND return_seq > $lower
+    AND return_seq <= $upper`;
+
+function segmentParams(segment: VisibleSegment) {
+  return {
+    "$conversationId": segment.conversationId,
+    "$lower": segment.lowerExclusive,
+    "$upper": segment.upperInclusive,
+  };
+}
+
 function readSegmentMessages(
   database: DatabaseSync,
   segment: VisibleSegment,
 ): readonly SegmentEntry[] {
   return database.prepare(`
-    SELECT seq, message_json
-    FROM transcript_messages
-    WHERE conversation_id = $conversationId
-      AND seq > $lower
-      AND seq <= $upper
-  `).all({
-    "$conversationId": segment.conversationId,
-    "$lower": segment.lowerExclusive,
-    "$upper": segment.upperInclusive,
-  }).map((row) => ({
+    SELECT seq, message_json ${SEGMENT_MESSAGES_SQL}
+  `).all(segmentParams(segment)).map((row) => ({
     seq: expectInteger(row.seq, "seq"),
     message: parseTranscriptMessage(expectString(row.message_json, "message_json")),
   }));
@@ -186,18 +202,8 @@ function readSegmentEntries(
 ): readonly SegmentEntry[] {
   const entries: SegmentEntry[] = [...readSegmentMessages(database, segment)];
   const returns = database.prepare(`
-    SELECT return_seq, return_summary
-    FROM conversation_forks
-    WHERE parent_id = $conversationId
-      AND state = 'returned'
-      AND return_seq IS NOT NULL
-      AND return_seq > $lower
-      AND return_seq <= $upper
-  `).all({
-    "$conversationId": segment.conversationId,
-    "$lower": segment.lowerExclusive,
-    "$upper": segment.upperInclusive,
-  });
+    SELECT return_seq, return_summary ${SEGMENT_RETURNS_SQL}
+  `).all(segmentParams(segment));
   for (const row of returns) {
     // 回传在模型输入里就是一条普通 user 消息，只用用户确认的文本。
     entries.push({
@@ -264,19 +270,9 @@ export function readVisibleReturns(
   const settled: ConversationReturnView[] = [];
   for (const segment of segments) {
     const rows = database.prepare(`
-      SELECT return_seq, return_summary
-      FROM conversation_forks
-      WHERE parent_id = $conversationId
-        AND state = 'returned'
-        AND return_seq IS NOT NULL
-        AND return_seq > $lower
-        AND return_seq <= $upper
+      SELECT return_seq, return_summary ${SEGMENT_RETURNS_SQL}
       ORDER BY return_seq ASC
-    `).all({
-      "$conversationId": segment.conversationId,
-      "$lower": segment.lowerExclusive,
-      "$upper": segment.upperInclusive,
-    });
+    `).all(segmentParams(segment));
     for (const row of rows) {
       settled.push({
         seq: expectInteger(row.return_seq, "return_seq"),
@@ -566,17 +562,25 @@ function readSegmentEntryText(
     : expectString(returned.return_summary, "return_summary");
 }
 
-/**
- * 本层自己的可见条目：只取最后一个分段，也就是分叉点之后由本会话写入的消息与
- * 已排定的回传。生成回传草稿只总结这一层，继承前缀不重复计入。
- */
-export function readLocalEntries(
+/** 祖先分段只统计条数，最后一段读取本层消息和已排定的回传。 */
+export function readLocalTranscript(
   database: DatabaseSync,
   conversationId: string,
-): readonly SegmentEntry[] {
+): LocalTranscript {
   const segments = readVisibleSegments(database, conversationId);
-  const local = segments.at(-1);
-  return local === undefined ? [] : readSegmentEntries(database, local);
+  const count = database.prepare(`
+    SELECT (SELECT COUNT(*) ${SEGMENT_MESSAGES_SQL})
+         + (SELECT COUNT(*) ${SEGMENT_RETURNS_SQL}) AS entry_count
+  `);
+  let inheritedCount = 0;
+  for (const segment of segments.slice(0, -1)) {
+    const row = count.get(segmentParams(segment));
+    inheritedCount += expectInteger(row?.entry_count, "entry_count");
+  }
+  return {
+    inheritedCount,
+    entries: readSegmentEntries(database, segments[segments.length - 1]),
+  };
 }
 
 /** 可见条目总数；压缩切点是可见数组下标，用它校验切点没有越过已写入末尾。 */

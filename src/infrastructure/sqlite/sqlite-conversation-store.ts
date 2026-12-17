@@ -17,7 +17,7 @@ import {
   type BegunConversationRun,
   type ConversationListQuery,
   type ConversationStore,
-  type LocalTranscriptEntry,
+  type LocalTranscript,
   type CreateConversationForkCommand,
   type FinishConversationForkCommand,
   type RunContextCompaction,
@@ -58,7 +58,7 @@ import {
   isSeqVisible,
   readConversationAnchors,
   readForkRedirect,
-  readLocalEntries,
+  readLocalTranscript,
   readConversationChain,
   readForkRow,
   readInheritedTranscript,
@@ -460,11 +460,9 @@ export class SQLiteConversationStore implements ConversationStore {
     return readForkRedirect(this.database, conversationId);
   }
 
-  readLocalTranscript(
-    conversationId: string,
-  ): readonly LocalTranscriptEntry[] {
+  readLocalTranscript(conversationId: string): LocalTranscript {
     this.getConversationRow(conversationId);
-    return readLocalEntries(this.database, conversationId);
+    return readLocalTranscript(this.database, conversationId);
   }
 
   createFork(command: CreateConversationForkCommand): string {

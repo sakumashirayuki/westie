@@ -2,7 +2,7 @@ import type { ConversationView } from "../domain/conversation.js";
 import type { TranscriptMessage } from "../transcript.js";
 import { omitAttachmentImages } from "./attachment-collector.js";
 import type { ContextBudget } from "./context-budget.js";
-import type { LocalTranscriptEntry, RunContextCompaction } from "./conversation-store.js";
+import type { LocalTranscript, RunContextCompaction } from "./conversation-store.js";
 import { buildSummarySource } from "./summary-request.js";
 
 export const FORK_SUMMARY_SYSTEM_PROMPT = `你负责将当前子会话的工作成果整理成一份回传给父会话的摘要，供直接父会话继续完成原任务。
@@ -37,29 +37,26 @@ export interface ForkSummaryContext {
   readonly groups: readonly (readonly TranscriptMessage[])[];
 }
 
-/** 压缩切点是整段可见历史的数组下标，继承的回传也占一个位置。 */
 export function selectForkSummaryContext(
-  conversation: ConversationView,
-  entries: readonly LocalTranscriptEntry[],
+  { turns, returns }: Pick<ConversationView, "turns" | "returns">,
+  { entries, inheritedCount }: LocalTranscript,
   latest: RunContextCompaction | undefined,
 ): ForkSummaryContext {
-  const forkSeq = conversation.fork?.forkSeq ?? -1;
-  const starts = new Set(conversation.turns.map((turn) => turn.openingSeq));
-  let inheritedCount = conversation.inherited.length;
-  for (const { seq } of conversation.returns) {
-    if (seq === null) continue;
-    if (seq <= forkSeq) inheritedCount += 1;
-    else starts.add(seq);
-  }
-
   // 下层回传也会映射为 user 消息，首个本地 Turn 的开场才是分叉任务。
-  const openingSeq = conversation.turns[0]?.openingSeq;
+  const openingSeq = turns[0]?.openingSeq;
   const opening = entries.find((entry) => entry.seq === openingSeq);
   const task = opening && omitAttachmentImages(opening.message);
 
+  // 压缩切点是完整可见历史的下标，包含切点本身。
   const covered = Math.max(0, (latest?.coveredThroughSeq ?? -1) + 1 - inheritedCount);
+  const history = entries.slice(covered);
+
+  const starts = new Set(turns.map((turn) => turn.openingSeq));
+  for (const { seq } of returns) {
+    if (seq !== null) starts.add(seq);
+  }
   const groups: TranscriptMessage[][] = [];
-  for (const { seq, message } of entries.slice(covered)) {
+  for (const { seq, message } of history) {
     const current = groups.at(-1);
     if (current === undefined || starts.has(seq)) groups.push([message]);
     else current.push(message);

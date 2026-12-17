@@ -152,6 +152,13 @@ export interface LocalTranscriptEntry {
   readonly message: TranscriptMessage;
 }
 
+export interface LocalTranscript {
+  /** 完整模型历史中本层之前的条目数，包含继承的已排定回传。 */
+  readonly inheritedCount: number;
+  /** 本层的原始转录和已排定回传，按序号升序。 */
+  readonly entries: readonly LocalTranscriptEntry[];
+}
+
 export interface ConversationStore {
   createConversation(
     canonicalWorkspaceRoot: string,
@@ -263,13 +270,7 @@ export interface ConversationStore {
   loadConversationTranscript(
     conversationId: string,
   ): readonly TranscriptMessage[];
-  /**
-   * 本层自己的可见条目：分叉点之后的原始转录与已排定的回传，按序号升序。
-   * 生成回传草稿只总结这一层，继承来的前缀不重复计入。
-   */
-  readLocalTranscript(
-    conversationId: string,
-  ): readonly LocalTranscriptEntry[];
+  readLocalTranscript(conversationId: string): LocalTranscript;
   loadConversationCompactions(
     conversationId: string,
   ): readonly RunContextCompaction[];
