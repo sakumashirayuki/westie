@@ -19,7 +19,7 @@ export interface ConversationForkSummaryRouteOptions {
 
 /**
  * `POST /v1/agent/conversations/:id:summary`：让模型整理子会话结论，返回可编辑
- * 草稿。只使用近期完整轮次时响应带 `partial: true`。请求处理器把客户端断线信号
+ * 草稿。预算不足导致历史被裁剪时响应带 `partial: true`。请求处理器把客户端断线信号
  * 传给生成流程，断线后不再等待模型结果。
  */
 export class ConversationForkSummaryRoute {

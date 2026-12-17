@@ -422,7 +422,7 @@ export async function forkConversation(
 }
 
 /**
- * 让模型整理子会话结论，返回可编辑草稿。`partial` 为 true 表示只用了近期消息。
+ * 让模型整理子会话结论，返回可编辑草稿。`partial` 为 true 表示因输入预算省略了部分历史。
  */
 export async function generateForkSummary(
   childId: string,

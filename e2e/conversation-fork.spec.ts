@@ -223,3 +223,41 @@ test("rejects a steering message as a fork point through the HTTP API", async ({
   expect(response.status()).toBe(400);
   expect(await response.text()).toContain("FORK_ANCHOR_INVALID");
 });
+
+test("warns when only part of the local history fits and returns the edited draft", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    responses: [
+      { type: "text", chunks: ["根会话回答"] },
+      { type: "text", chunks: ["模型草稿"] },
+    ],
+  });
+  const root = `${url}/conversations/${conversationId}`;
+  await page.goto(root);
+  await sendTurn(page, "核对重试");
+  await forkAt(page, "根会话回答");
+  const child = page.url();
+  const finish = page.getByRole("button", { name: "结束子会话", exact: true });
+  const summary = page.locator("#fork-return-summary");
+  const submit = page.getByRole("button", { name: "回传并结束" });
+
+  // 两条下层回传单独都小于 64 KiB，合并后超过本地模型的输入预算。
+  for (const label of ["第一份", "第二份"]) {
+    await page.getByRole("button", { name: "分叉", exact: true }).click();
+    await page.getByRole("button", { name: "创建子会话" }).click();
+    await expect(page).not.toHaveURL(child);
+    await finish.click();
+    await summary.fill(label + "结果".repeat(6_000));
+    await submit.click();
+    await expect(page).toHaveURL(child);
+    await expect(page.locator(".conversation-return-card").last()).toContainText(label);
+  }
+
+  await finish.click();
+  await page.getByRole("button", { name: "生成摘要" }).click();
+  await expect(summary).toHaveValue("模型草稿");
+  await expect(page.getByText("部分历史消息未纳入摘要，请核对后再回传。")).toBeVisible();
+  await summary.fill("已核对的结论");
+  await submit.click();
+  await expect(page).toHaveURL(root);
+  await expect(page.locator(".conversation-return-card")).toContainText("已核对的结论");
+});

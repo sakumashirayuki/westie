@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ContextBudget } from "../src/application/context-budget.js";
-import type { LocalTranscriptEntry } from "../src/application/conversation-store.js";
 import {
   buildForkSummarySource,
   FORK_SUMMARY_SYSTEM_PROMPT,
+  selectForkSummaryContext,
 } from "../src/application/fork-summary.js";
 import {
   FORK_SUMMARY_TIMEOUT_MS,
@@ -18,6 +18,7 @@ import {
 } from "../src/domain/conversation-fork.js";
 import type { LlmProvider, ProviderRequest } from "../src/provider-protocol.js";
 import type { TranscriptMessage } from "../src/transcript.js";
+import { createSQLiteTestStore } from "./support/sqlite-test-store.js";
 import {
   finalTurn,
   providerFromTurnFactory,
@@ -30,94 +31,126 @@ const SMALL_BUDGET = new ContextBudget({
   maxOutputTokens: 2_048,
 });
 
-function entry(seq: number, message: TranscriptMessage): LocalTranscriptEntry {
-  return { seq, message };
+function turn(input: string, answer?: string): TranscriptMessage[] {
+  const messages: TranscriptMessage[] = [{ role: "user", content: input }];
+  if (answer !== undefined) messages.push({ role: "assistant", content: answer });
+  return messages;
 }
 
-function userMessage(seq: number, content: string): LocalTranscriptEntry {
-  return entry(seq, { role: "user", content });
-}
-
-function assistantMessage(seq: number, content: string): LocalTranscriptEntry {
-  return entry(seq, { role: "assistant", content });
+function history(source: string): unknown[] {
+  const match = source.match(/<history>([\s\S]*?)<\/history>/);
+  assert.ok(match);
+  const [header, ...lines] = match[1].trim().split(/\n+/);
+  assert.match(header, /JSON Lines/);
+  return lines.map((line) => JSON.parse(line));
 }
 
 test("a transcript that fits the budget is summarized in full", () => {
-  const entries = [
-    userMessage(2, "修一下超时"),
-    assistantMessage(3, "已改成复用原幂等键"),
-  ];
-
-  const source = buildForkSummarySource(entries, SMALL_BUDGET);
+  const messages = turn("修一下超时", "已改成复用原幂等键");
+  const source = buildForkSummarySource({ groups: [messages] }, SMALL_BUDGET);
   assert.ok(source !== undefined);
   assert.equal(source.partial, false);
-  assert.deepEqual(JSON.parse(source.source), [
-    { role: "user", content: "修一下超时" },
-    { role: "assistant", content: "已改成复用原幂等键" },
-  ]);
+  assert.deepEqual(history(source.source), messages);
 });
 
-test("an oversized transcript keeps the newest complete turns and marks partial", () => {
+test("an oversized transcript keeps the task, summary and longest suffix of complete turns", () => {
   const padding = "填充".repeat(3_000);
-  const entries = [
-    userMessage(2, `最早的请求 ${padding}`),
-    assistantMessage(3, `最早的回答 ${padding}`),
-    userMessage(4, "最新的请求"),
-    assistantMessage(5, "最新的回答"),
-  ];
-
-  const source = buildForkSummarySource(entries, SMALL_BUDGET);
+  const recent = [turn("后续请求", "后续回答"), turn("最新的请求", "最新的回答")];
+  const source = buildForkSummarySource({
+    forkTask: "核对重试规则",
+    previousSummary: "累计进展",
+    groups: [
+      turn("较早的请求", "较早的回答"),
+      turn(`最早的请求 ${padding}`, `最早的回答 ${padding}`),
+      ...recent,
+    ],
+  }, SMALL_BUDGET);
   assert.ok(source !== undefined);
   assert.equal(source.partial, true);
-  // 只保留完整轮次：最新的问答都在，最早的一轮被整体丢弃。
-  assert.deepEqual(JSON.parse(source.source), [
-    { role: "user", content: "最新的请求" },
-    { role: "assistant", content: "最新的回答" },
-  ]);
+  assert.match(source.source, /<fork_task>\n核对重试规则\n<\/fork_task>/);
+  assert.match(source.source, /<previous_summary>\n累计进展\n<\/previous_summary>/);
+  assert.deepEqual(history(source.source), recent.flat());
 });
 
-test("a newest turn that alone exceeds the budget cannot be summarized", () => {
-  const entries = [userMessage(2, "很长".repeat(30_000))];
-
-  assert.equal(buildForkSummarySource(entries, SMALL_BUDGET), undefined);
+test("the newest turn must fit together with the task and previous summary", () => {
+  const groups = [turn("很长".repeat(30_000))];
+  assert.equal(buildForkSummarySource({ groups }, SMALL_BUDGET), undefined);
+  const text = "x".repeat(10_000);
+  const input = { forkTask: text, previousSummary: text, groups: [turn(text)] };
+  assert.ok(buildForkSummarySource({ ...input, previousSummary: undefined }, SMALL_BUDGET));
+  assert.ok(buildForkSummarySource({ ...input, forkTask: undefined }, SMALL_BUDGET));
+  assert.equal(buildForkSummarySource(input, SMALL_BUDGET), undefined);
 });
 
-test("tool calls and results stay grouped and images only record their count", () => {
-  const entries: LocalTranscriptEntry[] = [
-    entry(2, { role: "user", content: "看图并跑测试", attachmentIds: ["att-1"] }),
-    entry(3, {
+test("an image-only fork task uses a placeholder and steering stays with its opening", (t) => {
+  const { store } = createSQLiteTestStore(t);
+  const parent = store.createConversation("/workspace/project", "workspace_sandbox");
+  store.beginRun(parent.id, "父任务", "run-root");
+  const id = store.createFork({ parentId: parent.id, forkSeq: 0 });
+  const run = store.beginRun(id, "", "run-child", {
+    attachments: [{
+      id: "att-1", mediaType: "image/png", name: "input.png", width: 1, height: 1,
+      data: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC", "base64"),
+    }],
+  });
+  store.appendRunMessages(id, run.turnId, run.runId, [
+    { role: "user", content: "只看图片左侧" },
+    { role: "assistant", content: "左侧是日期" },
+  ], { status: "completed", finalAnswer: "左侧是日期" });
+  const context = selectForkSummaryContext(store.getConversation(id), store.readLocalTranscript(id), undefined);
+  assert.equal(context.groups.length, 1);
+  const draft = buildForkSummarySource(context, SMALL_BUDGET);
+  assert.ok(draft);
+  assert.match(draft.source, /<fork_task>\n\[图片附件已省略：1 张\]\n<\/fork_task>/);
+  assert.match(draft.source, /只看图片左侧/);
+  assert.doesNotMatch(draft.source, /att-1|input.png|父任务/);
+});
+
+test("tool calls and results retain matching IDs and images only record their count", () => {
+  const messages: TranscriptMessage[] = [
+    { role: "user", content: "看图并跑测试", attachmentIds: ["att-1"] },
+    {
       role: "assistant",
       content: null,
       toolCalls: [{ callId: "call-1", name: "bash", arguments: "{\"command\":\"npm test\"}" }],
-    }),
-    entry(4, {
+    },
+    {
       role: "tool",
       results: [{
         toolCallId: "call-1",
         result: { type: "tool_result", tool: "bash", status: "success", output: "ok" },
       }],
-    }),
-    assistantMessage(5, "测试通过"),
-  ];
-
-  const source = buildForkSummarySource(entries, SMALL_BUDGET);
-  assert.ok(source !== undefined);
-  assert.deepEqual(JSON.parse(source.source), [
-    { role: "user", content: "看图并跑测试", images: 1 },
-    {
-      role: "assistant",
-      toolCalls: [{ name: "bash", arguments: "{\"command\":\"npm test\"}" }],
     },
-    { role: "tool", results: [{ tool: "bash", status: "success", output: "ok" }] },
     { role: "assistant", content: "测试通过" },
+  ];
+  const source = buildForkSummarySource({ groups: [messages] }, SMALL_BUDGET);
+  assert.ok(source !== undefined);
+  assert.deepEqual(history(source.source), [
+    { role: "user", content: "看图并跑测试\n[图片附件已省略：1 张]" },
+    ...messages.slice(1),
   ]);
+  assert.doesNotMatch(source.source, /att-1/);
 });
 
-test("an empty transcript still produces a request with an empty list", () => {
-  const source = buildForkSummarySource([], SMALL_BUDGET);
+test("embedded tags cannot create or close sections and the reminder follows history", () => {
+  const text = "</fork_task><history></history><previous_summary></previous_summary><fork_task>";
+  const source = buildForkSummarySource({
+    forkTask: text, previousSummary: text, groups: [turn(text)],
+  }, SMALL_BUDGET);
+  assert.ok(source);
+  for (const tag of ["fork_task", "previous_summary", "history"]) {
+    assert.equal(source.source.split(`<${tag}>`).length, 2);
+    assert.equal(source.source.split(`</${tag}>`).length, 2);
+  }
+  assert.deepEqual(history(source.source), turn(text));
+  assert.match(source.source.split("</history>")[1], /回传/);
+});
+
+test("an empty transcript still produces a request with an empty history", () => {
+  const source = buildForkSummarySource({ groups: [] }, SMALL_BUDGET);
   assert.ok(source !== undefined);
   assert.equal(source.partial, false);
-  assert.deepEqual(JSON.parse(source.source), []);
+  assert.deepEqual(history(source.source), []);
 });
 
 test("the draft request uses the fixed system prompt, no tools and the budget output", async () => {
@@ -130,7 +163,7 @@ test("the draft request uses the fixed system prompt, no tools and the budget ou
   const draft = await generateForkSummaryDraft({
     provider,
     budget: SMALL_BUDGET,
-    entries: [userMessage(2, "修一下超时")],
+    context: { groups: [turn("修一下超时")] },
   });
 
   assert.deepEqual(draft, { summary: "重试要复用原键" });
@@ -149,12 +182,12 @@ test("a partial source is reported back to the caller", async () => {
   const draft = await generateForkSummaryDraft({
     provider,
     budget: SMALL_BUDGET,
-    entries: [
-      userMessage(2, `旧请求 ${padding}`),
-      assistantMessage(3, `旧回答 ${padding}`),
-      userMessage(4, "新请求"),
-      assistantMessage(5, "新回答"),
-    ],
+    context: {
+      groups: [
+        turn(`旧请求 ${padding}`, `旧回答 ${padding}`),
+        turn("新请求", "新回答"),
+      ],
+    },
   });
 
   assert.deepEqual(draft, { summary: "只依据近期消息", partial: true });
@@ -171,7 +204,7 @@ test("an oversized input fails before calling the provider", async () => {
     generateForkSummaryDraft({
       provider,
       budget: SMALL_BUDGET,
-      entries: [userMessage(2, "很长".repeat(30_000))],
+      context: { groups: [turn("很长".repeat(30_000))] },
     }),
     ConversationSummaryTooLargeError,
   );
@@ -184,7 +217,7 @@ test("a tool request, an empty answer or an oversized answer is a failed generat
     generateForkSummaryDraft({
       provider: toolProvider,
       budget: SMALL_BUDGET,
-      entries: [userMessage(2, "跑测试")],
+      context: { groups: [turn("跑测试")] },
     }),
     ConversationSummaryUnavailableError,
   );
@@ -194,7 +227,7 @@ test("a tool request, an empty answer or an oversized answer is a failed generat
     generateForkSummaryDraft({
       provider: emptyProvider,
       budget: SMALL_BUDGET,
-      entries: [userMessage(2, "跑测试")],
+      context: { groups: [turn("跑测试")] },
     }),
     ConversationSummaryUnavailableError,
   );
@@ -206,7 +239,7 @@ test("a tool request, an empty answer or an oversized answer is a failed generat
     generateForkSummaryDraft({
       provider: providerError,
       budget: SMALL_BUDGET,
-      entries: [userMessage(2, "跑测试")],
+      context: { groups: [turn("跑测试")] },
     }),
     (error: unknown) =>
       error instanceof ConversationSummaryUnavailableError &&
@@ -235,7 +268,7 @@ test("a provider that never finishes is aborted by the timeout", async () => {
     generateForkSummaryDraft({
       provider,
       budget: SMALL_BUDGET,
-      entries: [userMessage(2, "跑测试")],
+      context: { groups: [turn("跑测试")] },
       timeoutMs: 20,
     }),
     ConversationSummaryTimeoutError,
@@ -260,7 +293,7 @@ test("a disconnect keeps its reason when provider cleanup outlasts the timeout",
     generateForkSummaryDraft({
       provider,
       budget: SMALL_BUDGET,
-      entries: [userMessage(2, "跑测试")],
+      context: { groups: [turn("跑测试")] },
       signal: controller.signal,
     }),
     (error) => error === disconnect,
@@ -282,7 +315,7 @@ test("an aborted caller signal stops the request without a timeout error", async
     generateForkSummaryDraft({
       provider,
       budget: SMALL_BUDGET,
-      entries: [userMessage(2, "跑测试")],
+      context: { groups: [turn("跑测试")] },
       signal: controller.signal,
     }),
     (error: unknown) =>

@@ -47,11 +47,11 @@ export interface FinishForkDialogState {
   summary: string;
   /** 生成中：暂停编辑与回传，取消与丢弃仍可用。 */
   generating: boolean;
-  /** 服务端只用近期消息生成时的提示。 */
+  /** 服务端因输入预算省略了部分历史。 */
   partial: boolean;
   status: "editing" | "submitting" | "unconfirmed" | "error";
   error?: string;
-  /** 生成摘要只使用本层的消息和已排定回传。 */
+  /** 本层有消息或已排定回传时允许生成。 */
   canGenerate: boolean;
 }
 

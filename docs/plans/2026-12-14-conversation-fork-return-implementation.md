@@ -20,7 +20,7 @@
 | 方案 | 实施 | 原因 |
 | --- | --- | --- |
 | 归档期间在会话服务内标记「归档中」 | 独立 `ConversationArchiveGate`，`server-bootstrap` 构造一个实例同时交给 `ConversationService` 与 `ConversationRunService`；`startRun` 在开轮前 `assertOpen` | 归档与开轮分属两个服务，各自持有一份状态会漏掉另一条写入路径 |
-| 4.5 只描述草稿的输入与一次 `generateProviderSummary` 调用 | 拆成 `fork-summary.ts`（序列化、预算裁剪）与 `fork-summary-generation.ts`（超时、断线信号合并、错误映射），会话服务只做状态校验与读取本地消息 | 纯函数可单独测试；计时器、监听器和 provider 生命周期不混进会话服务 |
+| 4.5 只描述草稿的输入与一次 `generateProviderSummary` 调用 | `fork-summary.ts` 选择本层任务、可用的累计摘要和最近历史，按预算裁剪。`summary-request.ts` 与压缩流程共用序列化。`fork-summary-generation.ts` 负责模型调用、超时和错误映射 | 纯函数可单独测试；计时器、监听器和 provider 生命周期不混进会话服务 |
 | 复制 `covered_through_seq <= fork_seq` 的压缩记录 | 先用 `readVisibleEntryIndex` 把 `forkSeq` 换算成可见数组下标，再按该下标过滤 | `covered_through_seq` 存的是可见数组下标，`fork_seq` 是消息序号，直接比较会错拷或漏拷摘要 |
 | 压缩写入只把 `position` 改为 `base + position` | 同时传入 `lastWrittenIndex`，校验新批首切点超过已存最大切点、末切点不超过本轮已写入末尾；该下标取结算待定回传之前的可见条目数减一 | 继承摘要后 position 会冲突，切点也可能越过本轮；视图必须与当次模型请求一致 |
 | `hasActiveConversationAt` 排除已关闭的会话 | 用 `NOT EXISTS (... conversation_forks.state <> 'open')` 排除已结束的子会话 | 已结束子会话的轮次已回收，只剩跳转用的基础行，不再占用工作目录 |
@@ -56,7 +56,7 @@
 | 分叉初始标题 | 120 字符，取锚点原文首行 | 截断；空文本或纯图用「子会话」 |
 | 确认回传文本 | UTF-8 64 KiB（`MAX_CONTEXT_SUMMARY_BYTES`） | 413 `CONVERSATION_RETURN_TOO_LARGE`，前端保留草稿 |
 | 结束请求体 | 128 KiB，回传文本上限的 2 倍 | 413 `CONVERSATION_RETURN_TOO_LARGE` |
-| 草稿输入 | `ContextBudget` 的 `inputTokenLimit`，单位 token | 按完整轮次从近到远取连续后缀并返回 `partial: true`；最新一组仍超限返回 413 `CONVERSATION_SUMMARY_TOO_LARGE` |
+| 草稿输入 | `ContextBudget` 的 `inputTokenLimit`，单位 token | 超限时保留任务和累计摘要，按轮次与回传裁剪历史并返回 `partial: true`。加上最新一组仍超限返回 413 `CONVERSATION_SUMMARY_TOO_LARGE` |
 | 草稿输出 | `summaryOutputTokens` 与 `summaryMaxBytes` | 空结果、工具请求、超限或模型失败按生成失败处理，保留原稿 |
 | 单次草稿生成 | 60 秒（`FORK_SUMMARY_TIMEOUT_MS`） | 终止 provider 请求，504 `CONVERSATION_SUMMARY_TIMEOUT`，可重试 |
 | 分叉链深度 | 64 层（`MAX_CHAIN_DEPTH`） | 按环或过深处理，服务端报错 |
@@ -123,7 +123,7 @@
 - 首版同一父会话只允许一个开放子节点，兄弟并行未实现。后续支持时需要同时调整局部唯一索引、路径选择、树展示与回传排序。
 - 已结束子会话保留基础行与关系，只随根永久删除一起清理，不提供单独清理入口；其详情不可读取，只能通过 410 跳转。
 - 回传文本上限与上下文压缩摘要共用 64 KiB 常量，更长的结论需要用户自行压缩。
-- 草稿只总结本层消息，继承前缀不重复总结；父侧后来产生的摘要也不进入子会话。
+- 草稿聚焦本层结论。覆盖本层的累计摘要可能混有祖先背景，用户在回传前核对成果归属。分叉后父侧产生的摘要不进入子会话。
 - 归档门闩是进程内状态，多进程部署或桌面端同时运行两个后端时不能互斥。
 - 回传按 `seq` 在父会话内定位：同一会话重试产生的多个 `attempt` 共用 `firstSeq`，服务端没有按尝试分别排定回传位置。当前 HTTP 入口不接受 `attempt`，重试只发生在测试与 CLI。界面已按 `firstSeq` 把回传穿插到轮内各次尝试之间，但没有新增转录的重试（`firstSeq` 为 null）不产生位置。
 - 锚点取已完成 Run 的末条消息。`step_limit` 收尾会先写入 assistant 消息再结束 Run（`DEFAULT_MAX_STEPS = 512`），锚点落在工具结果上的情形没有构造出真实链路，列为验证缺口。

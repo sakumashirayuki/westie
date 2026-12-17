@@ -247,6 +247,74 @@ test("POST :summary returns an editable draft and maps conflicts", async (t) => 
   assert.equal(invalid.status, 422);
 });
 
+test("POST :summary uses the local task and only the history after the latest child compaction", async (t) => {
+  const requests: string[] = [];
+  const provider: LlmProvider = {
+    model: "test-model",
+    async *stream(request) {
+      const message = request.transcript[0];
+      assert.equal(message?.role, "user");
+      requests.push(message.content);
+      yield { type: "completed", turn: { type: "final", content: "整理后的子会话结论" } };
+    },
+  };
+  const { store, origin } = await startForkServer(t, { provider });
+
+  // 压缩切点落在工具结果上，同一轮的最终回答仍在未压缩的尾部。
+  function compactTurn(id: string, input: string, summary: string, through: number) {
+    const run = store.beginRun(id, input, `run-${id}`);
+    const answer = `${input}的最终回答`;
+    store.appendRunMessages(id, run.turnId, run.runId, [
+      { role: "assistant", content: null, toolCalls: [{ callId: "call", name: "read", arguments: "{}" }] },
+      { role: "tool", results: [{
+        toolCallId: "call",
+        result: { type: "tool_result", tool: "read", status: "success", output: "已压缩的文件内容" },
+      }] },
+      { role: "assistant", content: answer },
+    ], {
+      status: "completed", finalAnswer: answer,
+      contextCompactions: [{ position: 0, coveredThroughSeq: through, summary, createdAt: new Date().toISOString() }],
+    });
+  }
+
+  function addReturn(parentId: string, forkSeq: number, summary: string) {
+    const id = store.createFork({ parentId, forkSeq });
+    store.finishFork({ conversationId: id, revision: 0, action: "return", summary });
+  }
+
+  const root = store.createConversation("/workspace/project", "workspace_sandbox");
+  compactTurn(root.id, "父任务", "父侧累计摘要", 2);
+  addReturn(root.id, 3, "父侧回传");
+  const child = store.createFork({ parentId: root.id, forkSeq: 4 });
+  async function draft() {
+    const response = await postJson(
+      `${origin}/v1/agent/conversations/${child}:summary`,
+      { revision: store.getConversation(child).revision },
+    );
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { summary: "整理后的子会话结论" });
+    assert.equal(requests.length, 1);
+    return requests.pop()!;
+  }
+
+  // 本层先收到回传，尚无本地用户请求，继承的摘要只覆盖父侧。
+  addReturn(child, 4, "先收到的下层回传");
+  const first = await draft();
+  assert.match(first, /先收到的下层回传/);
+  assert.doesNotMatch(first, /<fork_task>|<previous_summary>|父侧|父任务/);
+
+  // 继承 5 条、本地回传 1 条，开场、调用和结果的可见下标分别为 6、7、8。
+  compactTurn(child, "子任务", "混合了祖先背景和早期工作的摘要", 8);
+  addReturn(child, 9, "最新下层回传");
+  runTurn(store, child, "后续要求", "run-later", "最新结论");
+  const source = await draft();
+  assert.match(source, /<fork_task>\n子任务\n<\/fork_task>/);
+  assert.match(source, /<previous_summary>\n混合了祖先背景和早期工作的摘要\n<\/previous_summary>/);
+  assert.match(source, /<history>[\s\S]*子任务的最终回答[\s\S]*最新下层回传[\s\S]*后续要求[\s\S]*最新结论[\s\S]*<\/history>/);
+  assert.doesNotMatch(source, /父任务|父侧|已压缩的文件内容|先收到的下层回传/);
+  assert.equal(store.loadConversationCompactions(child).length, 2);
+});
+
 test("POST :summary answers 413 when the child is too large and 409 without a provider", async (t) => {
   const { store, origin } = await startForkServer(t, {
     budget: new ContextBudget({ contextWindowTokens: 16_384, maxOutputTokens: 2_048 }),

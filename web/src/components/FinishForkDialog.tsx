@@ -163,7 +163,7 @@ function statusText(
 ): string {
   if (state.generating) return "正在生成摘要…可直接丢弃子会话。";
   if (state.status === "unconfirmed") return "摘要草稿已保留。";
-  if (state.partial) return "仅依据近期消息生成，可编辑后回传。";
+  if (state.partial) return "部分历史消息未纳入摘要，请核对后再回传。";
   if (running) return "子会话正在运行，结束前请先停止或等待。";
   if (!state.canGenerate) return "子会话产生消息后可生成摘要。";
   if (state.summary.trim() === "") return "填写摘要后可回传，也可以直接丢弃。";

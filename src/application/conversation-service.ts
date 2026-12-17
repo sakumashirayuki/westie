@@ -28,6 +28,7 @@ import {
 import type { LlmProvider } from "../provider-protocol.js";
 import type { ContextBudget } from "./context-budget.js";
 import { ConversationArchiveGate } from "./conversation-archive-gate.js";
+import { selectForkSummaryContext } from "./fork-summary.js";
 import { generateForkSummaryDraft, type ForkSummaryDraft } from "./fork-summary-generation.js";
 import type { GitRunner } from "../infrastructure/git-process-runner.js";
 import { GIT_WORKTREE_TIMEOUT_MS } from "../infrastructure/git-process-runner.js";
@@ -220,10 +221,11 @@ export class ConversationService {
       );
     }
     const entries = this.conversationStore.readLocalTranscript(conversationId);
+    const latest = this.conversationStore.loadConversationCompactions(conversationId).at(-1);
     return generateForkSummaryDraft({
       provider,
       budget,
-      entries,
+      context: selectForkSummaryContext(conversation, entries, latest),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
   }

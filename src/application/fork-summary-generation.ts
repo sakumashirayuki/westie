@@ -8,13 +8,11 @@ import {
   ConversationSummaryUnavailableError,
 } from "../domain/conversation-fork.js";
 import type { ContextBudget } from "./context-budget.js";
-import {
-  MAX_CONTEXT_SUMMARY_BYTES,
-  type LocalTranscriptEntry,
-} from "./conversation-store.js";
+import { MAX_CONTEXT_SUMMARY_BYTES } from "./conversation-store.js";
 import {
   buildForkSummarySource,
   FORK_SUMMARY_SYSTEM_PROMPT,
+  type ForkSummaryContext,
 } from "./fork-summary.js";
 import { generateProviderSummary } from "./summary-request.js";
 
@@ -24,8 +22,7 @@ export const FORK_SUMMARY_TIMEOUT_MS = 60_000;
 export interface GenerateForkSummaryDraftRequest {
   readonly provider: LlmProvider;
   readonly budget: ContextBudget;
-  /** 子会话分叉后新增的本地消息，按序号升序。 */
-  readonly entries: readonly LocalTranscriptEntry[];
+  readonly context: ForkSummaryContext;
   /** 客户端断线信号；触发后不再等待模型结果。 */
   readonly signal?: AbortSignal;
   /** 覆盖默认时限，仅供测试或调用方收紧。 */
@@ -34,7 +31,7 @@ export interface GenerateForkSummaryDraftRequest {
 
 export interface ForkSummaryDraft {
   readonly summary: string;
-  /** 只使用了近期完整轮次时为 true。 */
+  /** 输入预算不足，省略部分本地历史时为 true。 */
   readonly partial?: true;
 }
 
@@ -47,7 +44,7 @@ export interface ForkSummaryDraft {
 export async function generateForkSummaryDraft(
   request: GenerateForkSummaryDraftRequest,
 ): Promise<ForkSummaryDraft> {
-  const source = buildForkSummarySource(request.entries, request.budget);
+  const source = buildForkSummarySource(request.context, request.budget);
   if (source === undefined) {
     throw new ConversationSummaryTooLargeError();
   }
