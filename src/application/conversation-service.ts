@@ -136,19 +136,7 @@ export class ConversationService {
    * `ConversationNotFoundError`。
    */
   async getConversation(conversationId: string): Promise<ConversationView> {
-    const fork = this.conversationStore.findFork(conversationId);
-    if (fork !== null && fork.state !== "open") {
-      const redirect = this.conversationStore.readForkRedirect(conversationId);
-      if (redirect === undefined) {
-        throw new ConversationNotFoundError(conversationId);
-      }
-      throw new ConversationClosedError(
-        conversationId,
-        fork.state,
-        redirect.id,
-        redirect.archived,
-      );
-    }
+    this.#assertNotClosed(conversationId);
     const conversation = this.conversationStore.getConversation(conversationId);
     const resolved = await this.#enrichConversationOrFallback(conversation);
     return {
