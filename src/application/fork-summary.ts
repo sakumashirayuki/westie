@@ -33,7 +33,7 @@ const FORK_SUMMARY_REMINDER =
 export interface ForkSummaryContext {
   readonly forkTask?: string;
   readonly previousSummary?: string;
-  /** 未压缩的本地历史，按轮次和已排定的回传分组。 */
+  /** 输入超限时按组裁剪历史，同一组的消息一起保留或移除。 */
   readonly groups: readonly (readonly TranscriptMessage[])[];
 }
 
@@ -51,14 +51,16 @@ export function selectForkSummaryContext(
   const covered = Math.max(0, (latest?.coveredThroughSeq ?? -1) + 1 - inheritedCount);
   const history = entries.slice(covered);
 
-  const starts = new Set(turns.map((turn) => turn.openingSeq));
+  // 同一轮次的消息（含 steering、工具调用和结果）归为一组，每条已排定的回传单独成组。
+  // 如果压缩切点落在轮次中间，该轮剩余的消息构成第一组。
+  const groupStartSeqs = new Set(turns.map((turn) => turn.openingSeq));
   for (const { seq } of returns) {
-    if (seq !== null) starts.add(seq);
+    if (seq !== null) groupStartSeqs.add(seq);
   }
   const groups: TranscriptMessage[][] = [];
   for (const { seq, message } of history) {
     const current = groups.at(-1);
-    if (current === undefined || starts.has(seq)) groups.push([message]);
+    if (current === undefined || groupStartSeqs.has(seq)) groups.push([message]);
     else current.push(message);
   }
   return {
