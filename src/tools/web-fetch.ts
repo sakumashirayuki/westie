@@ -9,6 +9,7 @@ import {
   isBlockedHostname,
 } from "../security/network-address-policy.js";
 import type { JsonValue } from "../protocol.js";
+import { createTimeoutSignal } from "../timeout-signal.js";
 import { defineTool, ToolExecutionError, type Tool } from "../tools.js";
 import { decodeEntities, htmlToText } from "./html-to-text.js";
 
@@ -62,29 +63,20 @@ export function createWebFetchTool(options: WebFetchToolOptions): Tool {
       return { url };
     },
     async execute({ url, offset, limit }, context) {
-      const timeoutController = new AbortController();
-      const timeout = setTimeout(
-        () => timeoutController.abort(
-          new DOMException("Fetch timed out.", "TimeoutError"),
-        ),
+      using timeout = createTimeoutSignal(
+        context.signal,
         timeoutMs,
+        new DOMException("Fetch timed out.", "TimeoutError"),
       );
-      const signal = context.signal === undefined
-        ? timeoutController.signal
-        : AbortSignal.any([context.signal, timeoutController.signal]);
-      try {
-        return await fetchWithRedirects({
-          url,
-          fetchRequest,
-          lookup,
-          executionMode,
-          signal,
-          offset,
-          limit,
-        });
-      } finally {
-        clearTimeout(timeout);
-      }
+      return await fetchWithRedirects({
+        url,
+        fetchRequest,
+        lookup,
+        executionMode,
+        signal: timeout.signal,
+        offset,
+        limit,
+      });
     },
   });
 }

@@ -243,6 +243,30 @@ test("a provider that never finishes is aborted by the timeout", async () => {
   assert.ok(Date.now() - started < FORK_SUMMARY_TIMEOUT_MS);
 });
 
+test("a disconnect keeps its reason when provider cleanup outlasts the timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controller = new AbortController();
+  const disconnect = new Error("client disconnected");
+  const provider: LlmProvider = {
+    model: "test-model",
+    async *stream() {
+      controller.abort(disconnect);
+      t.mock.timers.tick(FORK_SUMMARY_TIMEOUT_MS);
+      throw new Error("provider stopped");
+    },
+  };
+
+  await assert.rejects(
+    generateForkSummaryDraft({
+      provider,
+      budget: SMALL_BUDGET,
+      entries: [userMessage(2, "跑测试")],
+      signal: controller.signal,
+    }),
+    (error) => error === disconnect,
+  );
+});
+
 test("an aborted caller signal stops the request without a timeout error", async () => {
   const controller = new AbortController();
   const provider: LlmProvider = {

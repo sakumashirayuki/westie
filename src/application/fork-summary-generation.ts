@@ -1,9 +1,7 @@
-// 一次回传草稿生成的编排：预算裁剪、超时与断线信号合并、错误映射。
-//
-// 服务层只负责校验会话状态与读取本地消息；模型调用、计时器和监听器清理都收在
-// 这里，避免把资源生命周期混进会话服务。
+// 回传草稿生成负责预算裁剪、模型调用、超时与错误映射。
 
 import type { LlmProvider } from "../provider-protocol.js";
+import { createTimeoutSignal } from "../timeout-signal.js";
 import {
   ConversationSummaryTimeoutError,
   ConversationSummaryTooLargeError,
@@ -54,14 +52,11 @@ export async function generateForkSummaryDraft(
     throw new ConversationSummaryTooLargeError();
   }
 
-  const controller = new AbortController();
-  let timedOut = false;
-  const timeoutMs = request.timeoutMs ?? FORK_SUMMARY_TIMEOUT_MS;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error("Summary generation timed out."));
-  }, timeoutMs);
-  const detach = forwardAbort(request.signal, controller);
+  using timeout = createTimeoutSignal(
+    request.signal,
+    request.timeoutMs ?? FORK_SUMMARY_TIMEOUT_MS,
+    new ConversationSummaryTimeoutError(),
+  );
   try {
     const generated = await generateProviderSummary({
       provider: request.provider,
@@ -70,15 +65,14 @@ export async function generateForkSummaryDraft(
       maxOutputTokens: request.budget.summaryOutputTokens,
       // 字节上限是存储层允许的摘要大小，与按输入字节估算的预留空间无关。
       maxSummaryBytes: MAX_CONTEXT_SUMMARY_BYTES,
-      signal: controller.signal,
+      signal: timeout.signal,
     });
     return {
       summary: generated.summary,
       ...(source.partial ? { partial: true as const } : {}),
     };
   } catch (error) {
-    if (timedOut) throw new ConversationSummaryTimeoutError();
-    if (request.signal?.aborted === true) throw error;
+    timeout.signal.throwIfAborted();
     if (
       error instanceof ConversationSummaryTooLargeError ||
       error instanceof ConversationSummaryTimeoutError ||
@@ -91,23 +85,5 @@ export async function generateForkSummaryDraft(
         ? `Generating the summary draft failed: ${error.message}`
         : "Generating the summary draft failed.",
     );
-  } finally {
-    clearTimeout(timer);
-    detach();
   }
-}
-
-/** 把调用方的中断转发给本次请求的 controller；返回清理监听器的函数。 */
-function forwardAbort(
-  source: AbortSignal | undefined,
-  controller: AbortController,
-): () => void {
-  if (source === undefined) return () => {};
-  if (source.aborted) {
-    controller.abort(source.reason);
-    return () => {};
-  }
-  const abort = (): void => controller.abort(source.reason);
-  source.addEventListener("abort", abort, { once: true });
-  return () => source.removeEventListener("abort", abort);
 }
