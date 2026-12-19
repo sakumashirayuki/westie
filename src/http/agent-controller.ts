@@ -22,6 +22,9 @@ import {
 import { ConversationRunSseRoute } from "./conversation-run-sse-route.js";
 import { ConversationAttachmentRoute } from "./conversation-attachment-route.js";
 import { ConversationArchiveRoute } from "./conversation-archive-route.js";
+import { ConversationFinishForkRoute } from "./conversation-finish-fork-route.js";
+import { ConversationForkRoute } from "./conversation-fork-route.js";
+import { ConversationForkSummaryRoute } from "./conversation-fork-summary-route.js";
 import { ConversationRunEventsRoute } from "./conversation-run-events-route.js";
 import { ConversationRunCancelRoute } from "./conversation-run-cancel-route.js";
 import { RunActivityRoute } from "./run-activity-route.js";
@@ -47,6 +50,14 @@ const WORKTREE_OPERATION_PATH =
 const CONVERSATION_PATH = /^\/v1\/agent\/conversations\/([^/]+)$/;
 const CONVERSATION_ARCHIVE_PATH =
   /^\/v1\/agent\/conversations\/([^/]+):archive$/;
+// `:` 也属于 `[^/]+`，三条分叉端点同时满足 `CONVERSATION_PATH`；分发必须先于
+// 详情路由，否则 `A:fork` 会被当成会话 ID 查询。
+const CONVERSATION_FORK_PATH =
+  /^\/v1\/agent\/conversations\/([^/]+):fork$/;
+const CONVERSATION_FORK_SUMMARY_PATH =
+  /^\/v1\/agent\/conversations\/([^/]+):summary$/;
+const CONVERSATION_FINISH_FORK_PATH =
+  /^\/v1\/agent\/conversations\/([^/]+):finishFork$/;
 const LARK_BINDING_CODE_PATH =
   /^\/v1\/agent\/conversations\/([^/]+)\/lark-binding\/code$/;
 const LARK_BINDING_PATH =
@@ -115,6 +126,9 @@ export class AgentController {
   readonly #subAgentCancelRoute: ConversationSubAgentCancelRoute;
   readonly #conversationRunSteerRoute: ConversationRunSteerRoute;
   readonly #conversationArchiveRoute: ConversationArchiveRoute;
+  readonly #conversationForkRoute: ConversationForkRoute;
+  readonly #conversationForkSummaryRoute: ConversationForkSummaryRoute;
+  readonly #conversationFinishForkRoute: ConversationFinishForkRoute;
   readonly #runActivityRoute: RunActivityRoute;
   readonly #larkBindingRoutes: LarkBindingRoutes | undefined;
   readonly #larkBindingStore: LarkBindingStore | undefined;
@@ -128,6 +142,9 @@ export class AgentController {
     readonly subAgentCancel: ParamRouteHandler<[string, string, string]>;
     readonly runCancel: ParamRouteHandler<[string, string]>;
     readonly archive: ParamRouteHandler<[string]>;
+    readonly fork: ParamRouteHandler<[string]>;
+    readonly forkSummary: ParamRouteHandler<[string]>;
+    readonly finishFork: ParamRouteHandler<[string]>;
   };
   readonly #interactionRoutes: InteractionRoutes;
   readonly #interactionRespond: ParamRouteHandler<[string]>;
@@ -153,6 +170,13 @@ export class AgentController {
     this.#subAgentCancelRoute = new ConversationSubAgentCancelRoute(options);
     this.#conversationRunSteerRoute = new ConversationRunSteerRoute(options);
     this.#conversationArchiveRoute = new ConversationArchiveRoute(options);
+    this.#conversationForkRoute = new ConversationForkRoute(options);
+    this.#conversationForkSummaryRoute = new ConversationForkSummaryRoute(
+      options,
+    );
+    this.#conversationFinishForkRoute = new ConversationFinishForkRoute(
+      options,
+    );
     this.#runActivityRoute = new RunActivityRoute(options);
     this.#larkBindingRoutes = options.larkBindingRoutes;
     this.#larkBindingStore = options.larkBindingStore;
@@ -340,6 +364,44 @@ export class AgentController {
         routeContext,
         (request, response, conversationId) =>
           this.#conversationArchiveRoute.handle(
+            request,
+            response,
+            conversationId,
+          ),
+      ),
+      fork: guardRoute(
+        {
+          methods: ["POST"],
+          origin: "trusted",
+          denyMessage: "This origin cannot fork a conversation.",
+        },
+        routeContext,
+        (request, response, parentId) =>
+          this.#conversationForkRoute.handle(request, response, parentId),
+      ),
+      forkSummary: guardRoute(
+        {
+          methods: ["POST"],
+          origin: "trusted",
+          denyMessage: "This origin cannot summarize a conversation.",
+        },
+        routeContext,
+        (request, response, conversationId) =>
+          this.#conversationForkSummaryRoute.handle(
+            request,
+            response,
+            conversationId,
+          ),
+      ),
+      finishFork: guardRoute(
+        {
+          methods: ["POST"],
+          origin: "trusted",
+          denyMessage: "This origin cannot finish a conversation.",
+        },
+        routeContext,
+        (request, response, conversationId) =>
+          this.#conversationFinishForkRoute.handle(
             request,
             response,
             conversationId,
@@ -591,6 +653,39 @@ export class AgentController {
         request,
         response,
         decodeURIComponent(conversationArchiveMatch[1]),
+      );
+      return;
+    }
+
+    // 三条分叉端点都带 `:`，必须早于下面的详情路径判断。
+    const conversationForkMatch = CONVERSATION_FORK_PATH.exec(pathname);
+    if (conversationForkMatch !== null) {
+      await this.#guarded.fork(
+        request,
+        response,
+        decodeURIComponent(conversationForkMatch[1]),
+      );
+      return;
+    }
+
+    const conversationForkSummaryMatch =
+      CONVERSATION_FORK_SUMMARY_PATH.exec(pathname);
+    if (conversationForkSummaryMatch !== null) {
+      await this.#guarded.forkSummary(
+        request,
+        response,
+        decodeURIComponent(conversationForkSummaryMatch[1]),
+      );
+      return;
+    }
+
+    const conversationFinishForkMatch =
+      CONVERSATION_FINISH_FORK_PATH.exec(pathname);
+    if (conversationFinishForkMatch !== null) {
+      await this.#guarded.finishFork(
+        request,
+        response,
+        decodeURIComponent(conversationFinishForkMatch[1]),
       );
       return;
     }

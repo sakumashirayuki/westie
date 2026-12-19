@@ -33,14 +33,24 @@ export function DeleteConversationDialog({
             title="删除会话？"
             description={
               <>
-                将删除项目 <strong>{state.conversation.workspace.name}</strong> 的会话
+                将永久删除项目 <strong>{state.conversation.workspace.name}</strong> 的根会话
                 <span className="ml-1 font-mono">
                   {state.conversation.id.slice(0, 8)}
                 </span>
-                。删除后无法恢复。
+                ，删除范围包括：
               </>
             }
           />
+          {/* 删除以根会话为单位：范围逐项列出，避免用户以为只删当前这一层。 */}
+          <ul className="list-disc space-y-1 px-6 pt-3 text-sm text-[#3c4741] max-[600px]:px-[18px]">
+            <li>该根会话及其全部消息、插话与 Run 记录。</li>
+            <li>这些轮次里的图片附件。</li>
+            <li>该根会话收到的子会话回传摘要。</li>
+            <li>它下面已结束的子会话记录（子会话本身没有独立入口）。</li>
+          </ul>
+          <p className="px-6 pt-2 text-sm text-[#a33d35] max-[600px]:px-[18px]">
+            删除后无法恢复。
+          </p>
           {state.status === "error" && (
             <p className="px-6 pt-3 text-sm text-[#a33d35] max-[600px]:px-[18px]" role="alert">
               {state.error}

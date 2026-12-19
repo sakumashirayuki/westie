@@ -27,6 +27,7 @@ import type {
   ConversationStore,
 } from "./conversation-store.js";
 import { ContextBuilder } from "./context-builder.js";
+import type { ConversationArchiveGate } from "./conversation-archive-gate.js";
 import { createAgentRun } from "../agent-run.js";
 import type { WorkspaceRuntimeProvider } from "./workspace-runtime.js";
 import { assembleSystemPrompt } from "../system-prompt.js";
@@ -132,6 +133,11 @@ export interface ConversationRunServiceOptions {
     begunRun: BegunConversationRun,
     signal?: AbortSignal,
   ) => Promise<RunMemory>;
+  /**
+   * 归档门闩；与 `ConversationService` 共享同一实例。归档中的根在开轮前就被拒绝，
+   * 避免目录已删除而会话仍写入新 Run。
+   */
+  readonly archiveGate?: ConversationArchiveGate;
 }
 
 export class ConversationRunService {
@@ -140,6 +146,7 @@ export class ConversationRunService {
   startRun(
     command: StartConversationRunCommand,
   ): StartedConversationRun {
+    this.options.archiveGate?.assertOpen(command.conversationId);
     const runId = randomUUID();
     const begunRun = this.options.conversationStore.beginRun(
       command.conversationId,

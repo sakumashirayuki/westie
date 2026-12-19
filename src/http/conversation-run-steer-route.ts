@@ -5,15 +5,14 @@ import { z } from "zod";
 import type { ConversationService } from "../application/conversation-service.js";
 import type { RunSteeringQueue } from "../application/run-steering-queue.js";
 import {
-  ConversationNotFoundError,
   SteeringQueueFullError,
 } from "../domain/conversation.js";
 import {
   MAX_PENDING_STEERING_MESSAGES,
   MAX_STEERING_MESSAGE_BYTES,
 } from "../protocol.js";
+import { writeConversationAccessError } from "./conversation-fork-errors.js";
 import {
-  writeConversationNotFound,
   writeFullAccessRequiresLoopback,
   writeHttpError,
   writeJson,
@@ -80,10 +79,7 @@ export class ConversationRunSteerRoute {
         conversationId,
       );
     } catch (error) {
-      if (error instanceof ConversationNotFoundError) {
-        writeConversationNotFound(response);
-        return;
-      }
+      if (writeConversationAccessError(response, error)) return;
       throw error;
     }
 

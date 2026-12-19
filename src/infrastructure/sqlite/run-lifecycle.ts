@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 import { ConversationStateError } from "../../domain/conversation.js";
+import { nextConversationSeq } from "./conversation-seq.js";
 import { expectInteger, expectString } from "./rows.js";
 
 export interface OpenedTurn {
@@ -27,12 +28,8 @@ export function openNewTurn(
     WHERE conversation_id = $conversationId
   `).get({ "$conversationId": conversationId });
   const position = expectInteger(positionRow?.next_position, "next_position");
-  const openingSeqRow = database.prepare(`
-    SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq
-    FROM transcript_messages
-    WHERE conversation_id = $conversationId
-  `).get({ "$conversationId": conversationId });
-  const openingSeq = expectInteger(openingSeqRow?.next_seq, "next_seq");
+  // 序号要跨原始转录、分叉点和回传共用，不能只看本层 transcript_messages。
+  const openingSeq = nextConversationSeq(database, conversationId);
 
   const turnId = randomUUID();
   database.prepare(`

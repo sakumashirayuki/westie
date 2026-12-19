@@ -47,7 +47,15 @@ interface ActiveRun {
 const RECONNECT_BACKOFF_MS = [500, 1_000, 2_000, 4_000];
 const MAX_RECONNECT_ATTEMPTS = 5;
 
-export function useConversationRun(onRunSettled: () => void) {
+/**
+ * 会话运行状态机。`onRunSettled` 在 Run 收尾后触发，用于刷新详情与侧栏；
+ * `onRunAccepted` 在本次 Run 第一次被服务端受理后触发一次，此时开场消息已在
+ * `beginRun` 事务里落库，详情可以取到本轮的开场序号与附件。
+ */
+export function useConversationRun(
+  onRunSettled: () => void,
+  onRunAccepted?: () => void,
+) {
   const [input, setInput] = useState("");
   const [state, dispatch] = useReducer(
     conversationReducer,
@@ -109,6 +117,11 @@ export function useConversationRun(onRunSettled: () => void) {
     clearActiveRun();
     clearDraft();
     dispatch({ type: "hydrate", conversation });
+  }
+
+  /** 合并同一会话的服务端元数据，保留当前窗口的草稿和实时 Run。 */
+  function mergeDetail(conversation: ConversationDetail): void {
+    dispatch({ type: "mergeDetail", conversation });
   }
 
   function start(conversationId: string, blocked: boolean): void {
@@ -412,9 +425,13 @@ export function useConversationRun(onRunSettled: () => void) {
   }
 
   function acceptRun(active: ActiveRun, runId: string): void {
+    const firstAccept = !active.accepted;
     active.runId = runId;
     active.accepted = true;
     setCanSteer(true);
+    // 开场消息在服务端受理时随 beginRun 事务落库；这里只通知一次，让详情取到
+    // 本轮的 openingSeq 与附件，顶部「分叉」才能预览本轮开场而不是上一个锚点。
+    if (firstAccept) onRunAccepted?.();
   }
 
   function handleEvent(turnId: string, event: AgentEvent, source?: RunEventSource["subAgent"]): void {
@@ -622,6 +639,7 @@ export function useConversationRun(onRunSettled: () => void) {
     removeAttachment: attachmentDrafts.removeAttachment,
     reset,
     hydrate,
+    mergeDetail,
     start,
     steer,
     stop,

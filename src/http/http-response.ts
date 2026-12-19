@@ -81,6 +81,29 @@ export function writeConversationNotFound(response: ServerResponse): void {
   });
 }
 
+/**
+ * 已结束的子会话不再作为会话打开。410 的 `error` 里带结束状态、最近可访问上级和
+ * 归档标记，前端据此选择活动或归档路由并提示已回到上级。
+ */
+export function writeConversationClosed(
+  response: ServerResponse,
+  closed: {
+    readonly state: "returned" | "discarded";
+    readonly redirectId: string;
+    readonly archived: boolean;
+  },
+): void {
+  writeJson(response, 410, {
+    error: {
+      code: "CONVERSATION_CLOSED",
+      message: `Conversation is already ${closed.state}.`,
+      state: closed.state,
+      redirectId: closed.redirectId,
+      archived: closed.archived,
+    },
+  });
+}
+
 export function writeNotFound(response: ServerResponse): void {
   writeHttpError(response, {
     status: 404,

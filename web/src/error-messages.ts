@@ -46,6 +46,15 @@ export function conversationDeletionErrorMessage(error: unknown): string {
     if (error.code === "CONVERSATION_BUSY") {
       return "会话正在运行，请等待运行结束后再删除。";
     }
+    if (error.code === "CONVERSATION_HAS_OPEN_CHILD") {
+      return "该会话还有未结束的子会话，请先结束最深层子会话再删除。";
+    }
+    if (error.code === "CONVERSATION_NOT_ROOT") {
+      return "只能删除根会话，子会话请先结束。";
+    }
+    if (error.code === "CONVERSATION_ARCHIVING") {
+      return "该会话正在归档，请稍后再删除。";
+    }
     if (error.code === "UNTRUSTED_ORIGIN") {
       return "当前页面来源不能删除会话。";
     }
@@ -60,6 +69,15 @@ export function conversationArchiveErrorMessage(error: unknown): string {
     }
     if (error.code === "CONVERSATION_ARCHIVED") {
       return "该会话已归档。";
+    }
+    if (error.code === "CONVERSATION_HAS_OPEN_CHILD") {
+      return "该会话还有未结束的子会话，请先结束最深层子会话再归档。";
+    }
+    if (error.code === "CONVERSATION_NOT_ROOT") {
+      return "只能归档根会话，子会话请先结束。";
+    }
+    if (error.code === "CONVERSATION_ARCHIVING") {
+      return "该会话正在归档，请稍后再试。";
     }
     if (error.code === "CONVERSATION_WORKSPACE_SHARED") {
       return "该会话的 worktree 正被其他活动会话使用，无法归档。";
