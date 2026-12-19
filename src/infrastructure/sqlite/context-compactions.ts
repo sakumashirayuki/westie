@@ -6,6 +6,7 @@ import {
   MAX_CONTEXT_SUMMARY_BYTES,
   type RunContextCompaction,
 } from "../../application/conversation-store.js";
+import { readVisibleEntryCount } from "./conversation-forks.js";
 import { expectInteger, expectString } from "./rows.js";
 
 export function validateRunContextCompactions(
@@ -42,31 +43,25 @@ export function validateRunContextCompactions(
   });
 }
 
-/**
- * 写入一批新的压缩记录。
- *
- * `compaction.position` 是当次批次内的位置，由 `ContextCompactor.adopt` 从 0 编排；
- * 持久化位置要接在已有记录之后，因为子会话在创建时已经继承了父会话的摘要。
- * `lastWrittenIndex` 是本轮消息写入后可见数组的最后一个下标，用来确认新切点没有
- * 越过已落库的末尾。
- */
+/** 每个 Run 的压缩记录从 0 编号，落库时接续当前会话已有的记录（含继承摘要）。 */
 export function insertContextCompactions(
   database: DatabaseSync,
   conversationId: string,
   compactions: readonly RunContextCompaction[],
-  lastWrittenIndex: number,
 ): void {
   if (compactions.length === 0) return;
 
-  // 压缩器在每个 Run 内从 0 编号，落库时接续当前会话的已有记录。
-  const row = database.prepare(`
-    SELECT COALESCE(MAX(position), -1) + 1 AS next_position
+  const previous = database.prepare(`
+    SELECT position, covered_through_seq
     FROM conversation_context_compactions
     WHERE conversation_id = $conversationId
+    ORDER BY position DESC
+    LIMIT 1
   `).get({ "$conversationId": conversationId });
-  const base = expectInteger(row?.next_position, "next_position");
-  const existing = readConversationCompactions(database, conversationId);
-  const storedCoverage = existing.at(-1)?.coveredThroughSeq ?? -1;
+  const base = previous === undefined ? 0 : expectInteger(previous.position, "position") + 1;
+  const storedCoverage = previous === undefined
+    ? -1
+    : expectInteger(previous.covered_through_seq, "covered_through_seq");
   const first = compactions[0];
   if (first.coveredThroughSeq <= storedCoverage) {
     throw new Error(
@@ -74,7 +69,7 @@ export function insertContextCompactions(
     );
   }
   const last = compactions[compactions.length - 1];
-  if (last.coveredThroughSeq > lastWrittenIndex) {
+  if (last.coveredThroughSeq >= readVisibleEntryCount(database, conversationId)) {
     throw new Error(
       "Context compaction coverage must not exceed the written transcript.",
     );

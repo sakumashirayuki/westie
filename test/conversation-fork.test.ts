@@ -506,6 +506,42 @@ test("fork copies only compactions covered by the fork point and keeps positions
   );
 });
 
+test("compaction coverage includes inherited returns but excludes pending returns", (t) => {
+  const { store } = createStore(t);
+  const root = store.createConversation("/workspace/project", "workspace_sandbox");
+  runTurn(store, root.id, "q1", "run-1", "a1", {
+    compactions: [compaction(1, "根摘要")],
+  });
+
+  function addReturn(parentId: string, forkSeq: number) {
+    const child = store.createFork({ parentId, forkSeq });
+    store.finishFork({ conversationId: child, revision: 0, action: "return", summary: "子结论" });
+  }
+
+  addReturn(root.id, 1);
+  const branch = store.createFork({ parentId: root.id, forkSeq: 2 });
+  const run = store.beginRun(branch, "q2", "run-2");
+  addReturn(branch, 3);
+
+  function finish(coverage: number) {
+    store.appendRunMessages(branch, run.turnId, run.runId, [{ role: "assistant", content: "a2" }], {
+      status: "completed",
+      finalAnswer: "a2",
+      contextCompactions: [compaction(coverage, "本层摘要")],
+    });
+  }
+
+  // 继承两条消息和一条回传，本轮新增两条消息。待定回传在本轮收尾后才可见。
+  assert.throws(() => finish(0), /must exceed the stored coverage/);
+  assert.throws(() => finish(5), /must not exceed the written transcript/);
+  assert.equal(store.loadConversationCompactions(branch).length, 1);
+  finish(4);
+  assert.deepEqual(
+    store.loadConversationCompactions(branch).map(({ position, coveredThroughSeq }) => [position, coveredThroughSeq]),
+    [[0, 1], [1, 4]],
+  );
+});
+
 test("fork anchors accept user messages and completed answers, not tool batches", (t) => {
   const { store } = createStore(t);
   const conversation = store.createConversation("/workspace/project", "workspace_sandbox");

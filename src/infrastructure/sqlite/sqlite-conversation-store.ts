@@ -63,7 +63,6 @@ import {
   readForkRow,
   readInheritedTranscript,
   readOpenChildId,
-  readVisibleEntryCount,
   readVisibleReturns,
   readVisibleTranscript,
 } from "./conversation-forks.js";
@@ -1138,12 +1137,7 @@ export class SQLiteConversationStore implements ConversationStore {
       }
 
       // 压缩切点是可见数组下标；此时待定回传还没结算，正与本轮请求使用的视图一致。
-      insertContextCompactions(
-        this.database,
-        conversationId,
-        validatedCompactions,
-        readVisibleEntryCount(this.database, conversationId) - 1,
-      );
+      insertContextCompactions(this.database, conversationId, validatedCompactions);
       // 先追加本轮实际后缀，再给待定回传连续编号：回传因此始终排在本轮之后。
       settlePendingReturns(this.database, conversationId, nextSeq);
       insertRunModelCallSuffix(this.database, runId, validatedModelCalls);

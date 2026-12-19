@@ -161,7 +161,7 @@ export interface SegmentEntry {
   readonly message: TranscriptMessage;
 }
 
-// 继承条数和模型转录共用相同的可见范围。
+// 条目计数和模型转录共用相同的可见范围。
 const SEGMENT_MESSAGES_SQL = `
   FROM transcript_messages
   WHERE conversation_id = $conversationId
@@ -568,27 +568,33 @@ export function readLocalTranscript(
   conversationId: string,
 ): LocalTranscript {
   const segments = readVisibleSegments(database, conversationId);
-  const count = database.prepare(`
-    SELECT (SELECT COUNT(*) ${SEGMENT_MESSAGES_SQL})
-         + (SELECT COUNT(*) ${SEGMENT_RETURNS_SQL}) AS entry_count
-  `);
-  let inheritedCount = 0;
-  for (const segment of segments.slice(0, -1)) {
-    const row = count.get(segmentParams(segment));
-    inheritedCount += expectInteger(row?.entry_count, "entry_count");
-  }
   return {
-    inheritedCount,
+    inheritedCount: countSegmentEntries(database, segments.slice(0, -1)),
     entries: readSegmentEntries(database, segments[segments.length - 1]),
   };
 }
 
-/** 可见条目总数；压缩切点是可见数组下标，用它校验切点没有越过已写入末尾。 */
 export function readVisibleEntryCount(
   database: DatabaseSync,
   conversationId: string,
 ): number {
-  return readVisibleEntries(database, conversationId).length;
+  return countSegmentEntries(database, readVisibleSegments(database, conversationId));
+}
+
+function countSegmentEntries(
+  database: DatabaseSync,
+  segments: readonly VisibleSegment[],
+): number {
+  const count = database.prepare(`
+    SELECT (SELECT COUNT(*) ${SEGMENT_MESSAGES_SQL})
+         + (SELECT COUNT(*) ${SEGMENT_RETURNS_SQL}) AS entry_count
+  `);
+  let total = 0;
+  for (const segment of segments) {
+    const row = count.get(segmentParams(segment));
+    total += expectInteger(row?.entry_count, "entry_count");
+  }
+  return total;
 }
 
 /** 序号是否落在某会话的可见范围内。附件读取用它判断轮次是否继承可见。 */
