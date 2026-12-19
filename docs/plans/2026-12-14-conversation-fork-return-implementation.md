@@ -82,7 +82,7 @@
 - 继承区与回传卡片不重复：`readInheritedTranscript` 改用只读 `transcript_messages` 的 `readSegmentMessages`，已排定的回传只经 `readSegmentEntries` 合并进模型输入，不再进入继承前缀。修复前从 `return(seq 2)` 分叉时，`inherited` 与 `returns` 同时包含 seq 2，`InheritedHistory` 与 `ConversationReturnCard` 各渲染一次并共用 `id="fork-anchor-2"`，`App.tsx` 的 `getElementById` 定位失效。
 - 锚点查询范围：`readConversationAnchors` 的 completed-runs 查询先按 `readVisibleSegments` 限定 `turns.conversation_id IN (...)`，`MAX(seq)` 子查询补 `conversation_id = turns.conversation_id`。`EXPLAIN QUERY PLAN` 由全表扫描改为走索引，同一查询 2.087 ms → 0.034 ms（200 次均值，120 会话 / 1200 Run / 8400 消息）。
 - 已结束子会话的归档与删除：`archiveConversation` 与 `deleteConversation` 在写事务前先调 `#assertNotClosed`，`conversation-archive-route.ts` 的 catch 先走 `writeConversationAccessError`。修复前归档返回 500 `INTERNAL_ERROR`（`getActiveRunId` 抛 `ConversationClosedError` 未映射），删除返回 409 `CONVERSATION_NOT_ROOT`（根校验先于状态校验）；现在两者都返回 410 `CONVERSATION_CLOSED`，与详情、分叉、改名、附件与 Run 入口一致。
-- 飞书绑定入口：`#getBinding` 与 `#unbind` 先经 `conversationService.getConversation` 校验可访问性，已结束子会话返回 410，绑定行不被改写；`#issueCode` 本已校验。`LarkMessageRouter.#handleBinding` 在消费绑定码之后、写绑定之前再查一次会话，遇到 `ConversationClosedError` 还码并回复「原会话已结束」，消除「开放期签发码 → 结束子会话 → 有效期内绑定写入已结束子会话」的竞态。
+- 飞书绑定入口的 `#issueCode`、`#getBinding` 和 `#unbind` 通过 `conversationService.getConversation` 检查会话，已结束子会话返回 410。`LarkBindingStore.bind` 在同一个 SQLite 写事务中调用 `assertForkOpen` 并写入绑定。目标会话在签发后已结束或已删除时，`LarkMessageRouter` 恢复绑定码并提示重新选择会话。
 - 按尝试穿插回传：`hydrateTurn` 从 `runs`（按 `attempt` 升序）收集非 null 的 `firstSeq` 写入 `ConversationTurnState.runFirstSeqs`，`buildThreadItems` 在每轮开场之后按这些位置推进回传卡片。修复前只按轮次 `openingSeq` 与回传 `seq` 排序，同一轮失败后重试期间落定的回传会排到整个轮次之前。服务端 `firstSeq` 在 `getConversation` 中已下发，无需改动接口。
 
 ## 验证

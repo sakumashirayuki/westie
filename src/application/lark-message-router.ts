@@ -136,24 +136,6 @@ export class LarkMessageRouter {
       return;
     }
     const consumedEntry = consumed.entry;
-    // 签发后、绑定前会话可能已结束：此时不落库，还码并提示重新选择会话。
-    try {
-      await this.#options.conversationService.getConversation(
-        consumedEntry.conversationId,
-      );
-    } catch (error) {
-      if (error instanceof ConversationClosedError) {
-        this.#options.tokenStore.restore(consumedEntry);
-        await this.#reply(
-          context.chatId,
-          "原会话已结束，请在 Westie 重新选择会话生成绑定码。",
-          context.messageId,
-          "conversation-gone",
-        );
-        return;
-      }
-      throw error;
-    }
     let result: ReturnType<LarkBindingStore["bind"]>;
     try {
       result = this.#options.store.bind({
@@ -163,7 +145,7 @@ export class LarkMessageRouter {
         createdAt: this.#options.now?.() ?? new Date().toISOString(),
       });
     } catch (error) {
-      // 落库失败一律还码，用户可用原码重试；会话已删除时给出明确提示。
+      // 绑定失败时恢复原码，目标会话已删除或结束时提示重新选择。
       this.#options.tokenStore.restore(consumedEntry);
       if (error instanceof ConversationNotFoundError) {
         await this.#reply(

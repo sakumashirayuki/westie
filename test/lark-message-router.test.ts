@@ -4,7 +4,9 @@ import test from "node:test";
 import { LarkMessageRouter } from "../src/application/lark-message-router.js";
 import { LarkBindingTokenStore } from "../src/application/lark-binding-token-store.js";
 import { ConversationArchivedError, ConversationBusyError, ConversationNotFoundError, SteeringQueueFullError } from "../src/domain/conversation.js";
-import { ConversationClosedError } from "../src/domain/conversation-fork.js";
+import { ConversationService } from "../src/application/conversation-service.js";
+import { LarkBindingStore } from "../src/infrastructure/sqlite/index.js";
+import { createSQLiteTestStore } from "./support/sqlite-test-store.js";
 import { MAX_STEERING_MESSAGE_BYTES } from "../src/protocol.js";
 
 interface RegistryLike {
@@ -278,40 +280,35 @@ test("binding conflict restores the code so the original code stays valid", asyn
   assert.equal(h.tokenStore.consume(issued.code, "oc-1").status, "valid");
 });
 
-test("binding to a deleted conversation restores the code and explains the failure", async () => {
+test("binding to a deleted conversation restores the code and explains the failure", async (t) => {
+  const { database, store } = createSQLiteTestStore(t);
+  const root = store.createConversation("/workspace/lark", "workspace_sandbox");
+  const service = new ConversationService(store);
+  const bindings = new LarkBindingStore(database);
   const h = makeHarness({
-    store: {
-      findByChatId: () => undefined,
-      bind: () => {
-        throw new ConversationNotFoundError("c1");
-      },
-    },
+    store: bindings,
+    conversationService: { getConversation: (id) => service.getConversation(id) },
   });
-  const issued = h.tokenStore.issue("c1");
+  const issued = h.tokenStore.issue(root.id);
+  service.deleteConversation(root.id);
   await h.router.route(p2p("oc-1", issued.code));
+  assert.equal(bindings.findByChatId("oc-1"), undefined);
   assert.match(h.sent[0]!.content, /原会话已不存在/);
   assert.equal(h.tokenStore.consume(issued.code, "oc-1").status, "valid");
 });
 
-test("binding to a closed child restores the code and does not write a binding", async () => {
-  let bound = 0;
-  const h = makeHarness({
-    store: {
-      findByChatId: () => undefined,
-      bind: () => {
-        bound += 1;
-        return { status: "bound" };
-      },
-    },
-    conversationService: {
-      getConversation: async () => {
-        throw new ConversationClosedError("c1", "returned", "root", false);
-      },
-    },
-  });
-  const issued = h.tokenStore.issue("c1");
+test("binding to a closed child restores the code and does not write a binding", async (t) => {
+  const { database, store } = createSQLiteTestStore(t);
+  const root = store.createConversation("/workspace/lark", "workspace_sandbox");
+  store.beginRun(root.id, "父任务", "run-root");
+  const child = store.createFork({ parentId: root.id, forkSeq: 0 });
+  const bindings = new LarkBindingStore(database);
+  const h = makeHarness({ store: bindings });
+  const issued = h.tokenStore.issue(child);
+  store.finishFork({ conversationId: child, revision: 0, action: "return", summary: "子任务完成" });
   await h.router.route(p2p("oc-1", issued.code));
-  assert.equal(bound, 0);
+  assert.equal(bindings.findByChatId("oc-1"), undefined);
+  assert.equal(database.isTransaction, false);
   assert.match(h.sent[0]!.content, /原会话已结束/);
   assert.equal(h.tokenStore.consume(issued.code, "oc-1").status, "valid");
 });

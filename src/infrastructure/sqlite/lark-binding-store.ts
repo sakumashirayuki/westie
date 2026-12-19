@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 
 import { ConversationNotFoundError } from "../../domain/conversation.js";
+import { assertForkOpen } from "./conversation-forks.js";
+import { immediateTransaction } from "./transaction.js";
 
 /** 入站消息去重记录仅保留 24 小时。 */
 export const LARK_INBOUND_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -30,31 +32,34 @@ export class LarkBindingStore {
 
   /** 插入绑定行。冲突时由调用方按返回结果区分「单聊已绑」与「会话已绑」。 */
   bind(binding: LarkChatBinding): BindResult {
-    try {
-      this.database.prepare(`
-        INSERT INTO lark_chat_bindings (chat_id, open_id, conversation_id, created_at)
-        VALUES ($chatId, $openId, $conversationId, $createdAt)
-      `).run({
-        "$chatId": binding.chatId,
-        "$openId": binding.openId,
-        "$conversationId": binding.conversationId,
-        "$createdAt": binding.createdAt,
-      });
-      return { status: "bound" };
-    } catch (error) {
-      if (isUniqueViolation(error)) {
-        const chatBound = this.findByChatId(binding.chatId) !== undefined;
-        return chatBound
-          ? { status: "chat_already_bound" }
-          : { status: "conversation_already_bound" };
+    return immediateTransaction(this.database, () => {
+      assertForkOpen(this.database, binding.conversationId);
+      try {
+        this.database.prepare(`
+          INSERT INTO lark_chat_bindings (chat_id, open_id, conversation_id, created_at)
+          VALUES ($chatId, $openId, $conversationId, $createdAt)
+        `).run({
+          "$chatId": binding.chatId,
+          "$openId": binding.openId,
+          "$conversationId": binding.conversationId,
+          "$createdAt": binding.createdAt,
+        });
+        return { status: "bound" };
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          const chatBound = this.findByChatId(binding.chatId) !== undefined;
+          return chatBound
+            ? { status: "chat_already_bound" }
+            : { status: "conversation_already_bound" };
+        }
+        // 会话已被删除时外键约束失败：转成领域错误，交由路由层提示用户重新绑定，
+        // 避免原始 SQLite 错误穿透到 worker 被静默吞掉。
+        if (isForeignKeyViolation(error)) {
+          throw new ConversationNotFoundError(binding.conversationId);
+        }
+        throw error;
       }
-      // 会话已被删除时外键约束失败：转成领域错误，交由路由层提示用户重新绑定，
-      // 避免原始 SQLite 错误穿透到 worker 被静默吞掉。
-      if (isForeignKeyViolation(error)) {
-        throw new ConversationNotFoundError(binding.conversationId);
-      }
-      throw error;
-    }
+    });
   }
 
   findByChatId(chatId: string): LarkChatBinding | undefined {
