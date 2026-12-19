@@ -479,8 +479,7 @@ export class SQLiteConversationStore implements ConversationStore {
 
   getActiveRunId(conversationId: string): string | undefined {
     const conversation = this.getConversationRow(conversationId);
-    // 已结束的子会话不再对外提供运行状态：飞书入站与 steering 入口都读这里，
-    // 统一按 410 拒绝，避免对已回收的轮次继续写入。
+    // 已结束的子会话不再对外提供运行状态，避免向已回收的轮次追加消息。
     assertForkOpen(this.database, conversationId);
     return conversation.activeRunId ?? undefined;
   }

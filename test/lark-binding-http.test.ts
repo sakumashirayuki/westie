@@ -276,7 +276,7 @@ test("rename response keeps the larkBound decoration in sync with the binding", 
     false,
   );
 });
-test("lark binding routes answer 410 for a closed child conversation", async (t) => {
+test("lark binding codes require a root and closed child routes answer 410", async (t) => {
   const database = openSqliteDatabase(":memory:");
   initializeSqliteSchema(database);
   const conversationStore = new SQLiteConversationStore(database);
@@ -290,13 +290,11 @@ test("lark binding routes answer 410 for a closed child conversation", async (t)
     { role: "assistant", content: "回答一" },
   ], { status: "completed", finalAnswer: "回答一" });
   const child = conversationStore.createFork({ parentId: root.id, forkSeq: 1 });
-  // 开放期间绑定过一次，随后结束子会话；绑定行保留在已结束的会话上。
-  larkBindingStore.bind({
-    chatId: "oc-closed",
-    openId: "ou-1",
-    conversationId: child,
-    createdAt: "2026-01-01T00:00:00.000Z",
-  });
+  // 存量子会话绑定只能显式解绑，不能用于入站消息。
+  database.prepare(`
+    INSERT INTO lark_chat_bindings (chat_id, open_id, conversation_id, created_at)
+    VALUES ('oc-closed', 'ou-1', ?, '2026-01-01T00:00:00.000Z')
+  `).run(child);
   const conversationService = new ConversationService(conversationStore);
   const conversationRunService = new ConversationRunService({
     conversationStore,
@@ -332,6 +330,16 @@ test("lark binding routes answer 410 for a closed child conversation", async (t)
   const { port } = server.address() as AddressInfo;
   const origin = `http://127.0.0.1:${port}`;
 
+  const codeUrl = `${origin}/v1/agent/conversations/${child}/lark-binding/code`;
+  const denied = await fetch(codeUrl, { method: "POST" });
+  assert.equal(denied.status, 409);
+  assert.equal((await denied.json() as { error: { code: string } }).error.code, "CONVERSATION_NOT_ROOT");
+  const rootCode = await fetch(
+    `${origin}/v1/agent/conversations/${root.id}/lark-binding/code`,
+    { method: "POST" },
+  );
+  assert.equal(rootCode.status, 200);
+
   const detail = await fetch(
     `${origin}/v1/agent/conversations/${child}`,
   ).then((response) => response.json() as Promise<{ revision: number }>);
@@ -344,6 +352,7 @@ test("lark binding routes answer 410 for a closed child conversation", async (t)
     },
   );
   assert.equal(finished.status, 200);
+  assert.equal((await fetch(codeUrl, { method: "POST" })).status, 410);
 
   const bindingUrl = `${origin}/v1/agent/conversations/${child}/lark-binding`;
   const get = await fetch(bindingUrl);

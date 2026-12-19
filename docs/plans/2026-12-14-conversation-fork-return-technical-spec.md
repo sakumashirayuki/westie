@@ -136,7 +136,7 @@ CREATE INDEX IF NOT EXISTS conversation_forks_parent_idx
 
 预览保留原文、附件和序号。提交时在 [写事务](../../src/infrastructure/sqlite/transaction.ts) 内重新检查父会话可访问、未归档、没有开放子节点、锚点属于该会话可见范围。预览的开场按已落库的轮次开场校验，允许它在确认前变为终态。使用原序号，禁止重新取最新值。两个窗口同时创建时只允许一个成功。
 
-**创建**　在同一事务插入普通会话、关系和压缩记录。继承 `workspace_root`、`execution_mode`、`project_key`、`project_root`、`workspace_kind`，新 ID、独立 revision、空 active_run_id。标题初值取预览文字首行，按已有标题限制截断，纯图用「子会话」。沿用现有改名能力。无新 worktree、工具授权、飞书绑定或自动 Run。
+**创建**　在同一事务插入普通会话、关系和压缩记录。继承 `workspace_root`、`execution_mode`、`project_key`、`project_root`、`workspace_kind`，新 ID、独立 revision、空 active_run_id。标题初值取预览文字首行，按已有标题限制截断，纯图用「子会话」。沿用现有改名能力。无新 worktree、工具授权或自动 Run。飞书单聊只允许绑定根会话。开放子会话申请绑定码返回 409 `CONVERSATION_NOT_ROOT`，已结束子会话返回 410。
 
 **前缀读取**　在 [ConversationStore](../../src/application/conversation-store.ts) 的 SQLite 实现中共用一套分段规则。举例，A → B 截至 79，B → C 若选 95，C 读 A 的 0～79、B 的 80～95、C 的 96 起。若 B → C 改选继承区的 39，C 读 A 的 0～39 和 C 的 40 起。界面上的直接父节点仍是 B。
 

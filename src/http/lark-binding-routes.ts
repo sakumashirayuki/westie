@@ -101,7 +101,15 @@ export class LarkBindingRoutes {
       return;
     }
     try {
-      await this.options.conversationService.getConversation(conversationId);
+      const conversation = await this.options.conversationService.getConversation(conversationId);
+      if (conversation.fork !== null) {
+        writeHttpError(response, {
+          status: 409,
+          code: "CONVERSATION_NOT_ROOT",
+          message: "Only a root conversation can be bound to a Lark chat.",
+        });
+        return;
+      }
     } catch (error) {
       if (writeConversationAccessError(response, error)) return;
       throw error;
@@ -154,8 +162,7 @@ export class LarkBindingRoutes {
   }
 
   /**
-   * 查询与解绑同样只接受可访问的会话：不存在的 404，已结束的子会话 410，
-   * 与详情页和签发绑定码口径一致；已写出响应时返回 false。
+   * 查询与解绑保留对存量绑定的访问。会话不存在时返回 404，子会话已结束时返回 410。
    */
   async #isAccessible(
     conversationId: string,

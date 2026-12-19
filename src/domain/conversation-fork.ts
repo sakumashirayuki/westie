@@ -112,7 +112,7 @@ export class ConversationForkDepthError extends Error {
   }
 }
 
-/** 归档和永久删除只接受根会话。 */
+/** 归档、永久删除和飞书绑定只接受根会话。 */
 export class ConversationNotRootError extends Error {
   constructor(conversationId: string) {
     super(`Conversation ${conversationId} is a child conversation.`);

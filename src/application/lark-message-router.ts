@@ -14,7 +14,7 @@ import {
 } from "../domain/conversation.js";
 import {
   ConversationArchivingError,
-  ConversationClosedError,
+  ConversationNotRootError,
 } from "../domain/conversation-fork.js";
 import {
   MAX_PENDING_STEERING_MESSAGES,
@@ -145,7 +145,7 @@ export class LarkMessageRouter {
         createdAt: this.#options.now?.() ?? new Date().toISOString(),
       });
     } catch (error) {
-      // 绑定失败时恢复原码，目标会话已删除或结束时提示重新选择。
+      // 绑定失败时恢复原码。
       this.#options.tokenStore.restore(consumedEntry);
       if (error instanceof ConversationNotFoundError) {
         await this.#reply(
@@ -156,10 +156,10 @@ export class LarkMessageRouter {
         );
         return;
       }
-      if (error instanceof ConversationClosedError) {
+      if (error instanceof ConversationNotRootError) {
         await this.#reply(
           context.chatId,
-          "原会话已结束，请在 Westie 重新选择会话生成绑定码。",
+          "飞书单聊仅支持绑定根会话，请在 Westie 侧栏重新生成绑定码。",
           context.messageId,
           "conversation-gone",
         );
@@ -238,10 +238,6 @@ export class LarkMessageRouter {
         );
         return;
       }
-      if (error instanceof ConversationClosedError) {
-        await this.#replyClosed(context);
-        return;
-      }
       throw error;
     }
 
@@ -280,11 +276,6 @@ export class LarkMessageRouter {
           );
           return;
         }
-        if (error instanceof ConversationClosedError) {
-          // 子会话已结束：本地轮次已回收，不能再开 Run；不自动解绑。
-          await this.#replyClosed(context);
-          return;
-        }
         if (error instanceof ConversationArchivingError) {
           // 该根正在归档：目录可能已被清理，让用户稍后重试而不是排队。
           await this.#reply(
@@ -317,16 +308,7 @@ export class LarkMessageRouter {
     conversationId: string,
     allowRetryStart: boolean,
   ): Promise<void> {
-    let activeRunId: string | undefined;
-    try {
-      activeRunId = this.#options.conversationStore.getActiveRunId(conversationId);
-    } catch (error) {
-      if (error instanceof ConversationClosedError) {
-        await this.#replyClosed(context);
-        return;
-      }
-      throw error;
-    }
+    const activeRunId = this.#options.conversationStore.getActiveRunId(conversationId);
     if (activeRunId === undefined) {
       // 忙闲竞态反转：排队等待时 Run 已结束，退回按空闲处理（新开任务）。
       if (allowRetryStart) {
@@ -371,19 +353,6 @@ export class LarkMessageRouter {
       }
       throw error;
     }
-  }
-
-  /**
-   * 子会话已结束：本地轮次与压缩已回收，绑定仍然有效但不能再驱动。提示用户
-   * 显式 `/unbind` 后重新绑定，与归档会话一致，避免静默失效。
-   */
-  async #replyClosed(context: InboundMessageContext): Promise<void> {
-    await this.#reply(
-      context.chatId,
-      "该会话已结束，处于只读状态，不能再发起任务。请先发送 /unbind 解绑，再绑定新的会话。",
-      context.messageId,
-      "conversation-closed",
-    );
   }
 
   async #conversationName(conversationId: string): Promise<string> {

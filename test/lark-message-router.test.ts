@@ -297,7 +297,7 @@ test("binding to a deleted conversation restores the code and explains the failu
   assert.equal(h.tokenStore.consume(issued.code, "oc-1").status, "valid");
 });
 
-test("binding to a closed child restores the code and does not write a binding", async (t) => {
+test("a child code cannot bind a chat before or after the child closes", async (t) => {
   const { database, store } = createSQLiteTestStore(t);
   const root = store.createConversation("/workspace/lark", "workspace_sandbox");
   store.beginRun(root.id, "父任务", "run-root");
@@ -305,12 +305,41 @@ test("binding to a closed child restores the code and does not write a binding",
   const bindings = new LarkBindingStore(database);
   const h = makeHarness({ store: bindings });
   const issued = h.tokenStore.issue(child);
-  store.finishFork({ conversationId: child, revision: 0, action: "return", summary: "子任务完成" });
+
   await h.router.route(p2p("oc-1", issued.code));
+  assert.equal(bindings.findByConversationId(child), undefined);
+  assert.match(h.sent[0]!.content, /根会话/);
+  store.finishFork({ conversationId: child, revision: 0, action: "return", summary: "子任务完成" });
+  await h.router.route(p2p("oc-1", issued.code, "om-2"));
+  assert.equal(bindings.findByConversationId(child), undefined);
   assert.equal(bindings.findByChatId("oc-1"), undefined);
   assert.equal(database.isTransaction, false);
-  assert.match(h.sent[0]!.content, /原会话已结束/);
+  assert.match(h.sent[1]!.content, /根会话/);
   assert.equal(h.tokenStore.consume(issued.code, "oc-1").status, "valid");
+});
+
+test("a legacy child binding cannot route messages and can be explicitly unbound", async (t) => {
+  const { database, store } = createSQLiteTestStore(t);
+  const root = store.createConversation("/workspace/lark", "workspace_sandbox");
+  store.beginRun(root.id, "父任务", "run-root");
+  const child = store.createFork({ parentId: root.id, forkSeq: 0 });
+  database.prepare(`
+    INSERT INTO lark_chat_bindings (chat_id, open_id, conversation_id, created_at)
+    VALUES ('oc-1', 'ou-1', ?, 'now')
+  `).run(child);
+  const bindings = new LarkBindingStore(database);
+  const h = makeHarness({ store: bindings, conversationStore: store });
+  await h.router.route(p2p("oc-1", "开始任务"));
+  assert.equal(h.registry.calls.length, 0);
+  assert.match(h.sent[0]!.content, /绑定/);
+  const issued = h.tokenStore.issue(root.id);
+  await h.router.route(p2p("oc-1", issued.code, "om-2"));
+  assert.match(h.sent[1]!.content, /\/unbind/);
+  assert.ok(bindings.findByConversationId(child));
+  await h.router.route(p2p("oc-1", "/unbind", "om-3"));
+  assert.equal(bindings.findByConversationId(child), undefined);
+  await h.router.route(p2p("oc-1", issued.code, "om-4"));
+  assert.equal(bindings.findByChatId("oc-1")?.conversationId, root.id);
 });
 
 test("oversized inbound text on the idle path is rejected without starting a run", async () => {

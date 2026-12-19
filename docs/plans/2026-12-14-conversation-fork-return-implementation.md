@@ -31,7 +31,7 @@
 | 详情刷新未区分场景 | `useConversationLoader` 拆出 `reload()`（hydrate 为 true）与 `refreshDetail()`（hydrate 为 false），Run 收尾用后者 | 收尾时整份 hydrate 会覆盖刚渲染的流式内容与草稿 |
 | 410 后「提示已回到上级」 | 提示先存进 `pendingNoticeRef`，在目标会话加载时再写入 `notice` | 跳转后路由 effect 会先清空旧提示 |
 | 侧栏选中项未规定 | `selectedId` 用 `currentRootId ?? conversationId`，只有根详情 upsert 侧栏 | 子会话不是侧栏条目，选中子会话时高亮其根 |
-| 飞书入口未提及 | `lark-message-router` 新增 `#replyClosed`（提示先 `/unbind` 再重新绑定）、归档中提示，并在 `getActiveRunId` 捕获 `ConversationClosedError` | 绑定入口复用 `getActiveRunId`，不处理会把 410 变成 500 |
+| 飞书入口未提及 | 飞书单聊只能绑定根会话，签发和写入时均检查目标 | 与侧栏的绑定入口一致 |
 | 归档详情「只读展示原轮次、附件和已排定回传」 | `ArchivedConversationDetail` 复用 `buildThreadItems` 与 `ConversationReturnCard` | 与未归档线程共用一套排序，避免两处规则漂移 |
 | 未规定测试断言随版本变化 | `test/sqlite-migrations.test.ts` 的 v8 用例终点从硬编码 9 改为 `LATEST_SCHEMA_VERSION` | v10 落地后该用例终点是 10，用常量避免每加一版都改 |
 
@@ -71,7 +71,7 @@
 - 收尾刷新：Run 收尾回调改用 `refreshDetail()`，保留本轮已渲染的流式内容与输入草稿。
 - 410 提示：跳转后的路由 effect 会清空提示，改用 `pendingNoticeRef` 跨跳转保留，并同时处理首次加载与重载两条路径。
 - 多入口一致：`writeConversationAccessError` 被 run-access、attachment、item、sse、steer、lark-binding 复用；`writeConversationClosed` 统一写 410 的三个字段；sse 另把 `ConversationArchivingError` 映射为 409 retryable。
-- 飞书：`#replyClosed` 提示先 `/unbind` 再重新绑定，归档中提示稍后重试，`getActiveRunId` 的 `ConversationClosedError` 转成同样回复。
+- 飞书入站消息只路由到根会话。存量子会话绑定保留，用户可以发送 `/unbind` 解绑后重新绑定根会话。
 - 测试断言：v8 → 当前版本的迁移用例终点改为 `LATEST_SCHEMA_VERSION`，不再硬编码版本号。
 - 运行中预览：`defaultForkSeq` 指向本轮 `openingSeq` 时，`anchors` 还没有这一条，确认框回退到 `turns` 取开场原文与附件，并把包含范围标为「本轮开场消息 · 包含本条」；纯图片开场显示「（本条消息只有图片）」加缩略图。
 - 纯图开场标题：锚点是 user 消息且原文为空时，`forkTitleText` 返回空串，创建时落「子会话」，避免子会话标题为空。
@@ -82,7 +82,7 @@
 - 继承区与回传卡片不重复：`readInheritedTranscript` 改用只读 `transcript_messages` 的 `readSegmentMessages`，已排定的回传只经 `readSegmentEntries` 合并进模型输入，不再进入继承前缀。修复前从 `return(seq 2)` 分叉时，`inherited` 与 `returns` 同时包含 seq 2，`InheritedHistory` 与 `ConversationReturnCard` 各渲染一次并共用 `id="fork-anchor-2"`，`App.tsx` 的 `getElementById` 定位失效。
 - 锚点查询范围：`readConversationAnchors` 的 completed-runs 查询先按 `readVisibleSegments` 限定 `turns.conversation_id IN (...)`，`MAX(seq)` 子查询补 `conversation_id = turns.conversation_id`。`EXPLAIN QUERY PLAN` 由全表扫描改为走索引，同一查询 2.087 ms → 0.034 ms（200 次均值，120 会话 / 1200 Run / 8400 消息）。
 - 已结束子会话的归档与删除：`archiveConversation` 与 `deleteConversation` 在写事务前先调 `#assertNotClosed`，`conversation-archive-route.ts` 的 catch 先走 `writeConversationAccessError`。修复前归档返回 500 `INTERNAL_ERROR`（`getActiveRunId` 抛 `ConversationClosedError` 未映射），删除返回 409 `CONVERSATION_NOT_ROOT`（根校验先于状态校验）；现在两者都返回 410 `CONVERSATION_CLOSED`，与详情、分叉、改名、附件与 Run 入口一致。
-- 飞书绑定入口的 `#issueCode`、`#getBinding` 和 `#unbind` 通过 `conversationService.getConversation` 检查会话，已结束子会话返回 410。`LarkBindingStore.bind` 在同一个 SQLite 写事务中调用 `assertForkOpen` 并写入绑定。目标会话在签发后已结束或已删除时，`LarkMessageRouter` 恢复绑定码并提示重新选择会话。
+- 飞书绑定码仅对根会话签发。开放子会话返回 409 `CONVERSATION_NOT_ROOT`，已结束子会话返回 410。`LarkBindingStore.bind` 在写事务内拒绝子会话。查询和解绑沿用会话访问规则。
 - 按尝试穿插回传：`hydrateTurn` 从 `runs`（按 `attempt` 升序）收集非 null 的 `firstSeq` 写入 `ConversationTurnState.runFirstSeqs`，`buildThreadItems` 在每轮开场之后按这些位置推进回传卡片。修复前只按轮次 `openingSeq` 与回传 `seq` 排序，同一轮失败后重试期间落定的回传会排到整个轮次之前。服务端 `firstSeq` 在 `getConversation` 中已下发，无需改动接口。
 
 ## 验证
@@ -103,8 +103,8 @@
 - `web/src/components/ArchivedConversationDetail.test.tsx`（2 个）：归档详情穿插已排定与待定回传、只读且没有输入框与分叉入口。
 - `web/src/components/DeleteConversationDialog.test.ts`（新增 1 个）：列出根会话的删除范围。
 - `web/src/conversation-tree.test.ts`（10 个）：前 7 个为路径、锚点辅助函数；新增 3 个覆盖 `buildThreadItems`：轮内按各次尝试的 `firstSeq` 穿插回传、无重试位置时保持轮次顺序、待定回传排在最后。
-- `test/lark-message-router.test.ts`（新增 1 个）：绑定码有效期内目标子会话已结束时还码、不写绑定并回复「原会话已结束」。
-- `test/lark-binding-http.test.ts`（新增 1 个）：已结束子会话的 `GET` 与 `DELETE /lark-binding` 返回 410 `CONVERSATION_CLOSED`，绑定行不被改写。
+- `test/lark-message-router.test.ts` 验证子会话绑定码无法写入绑定、存量绑定无法驱动任务、显式解绑后可以绑定根会话。
+- `test/lark-binding-http.test.ts` 验证开放子会话申请绑定码返回 409，根会话仍可签发。已结束子会话的签发、查询和解绑返回 410，绑定行保持不变。
 - `web/src/conversation-state.test.ts`（新增 1 个）：`hydrateConversation` 按 `attempt` 升序收集非 null 的 `firstSeq` 写入 `runFirstSeqs`。
 - `web/src/hooks/useConversationFork.test.ts`（4 个）：运行中按开场消息打开确认框、已完成轮次优先用历史锚点原文、既非锚点也非开场的 `seq` 不打开、生成中锁回传但允许丢弃。
 - `web/src/components/ForkDialog.test.tsx`（3 个）：历史锚点标为分叉点、运行中开场标为「本轮开场消息」并展示图片、失败后就地提示并保持打开。

@@ -1,7 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 
 import { ConversationNotFoundError } from "../../domain/conversation.js";
-import { assertForkOpen } from "./conversation-forks.js";
+import { ConversationNotRootError } from "../../domain/conversation-fork.js";
+import { readForkRow } from "./conversation-forks.js";
 import { immediateTransaction } from "./transaction.js";
 
 /** 入站消息去重记录仅保留 24 小时。 */
@@ -33,7 +34,9 @@ export class LarkBindingStore {
   /** 插入绑定行。冲突时由调用方按返回结果区分「单聊已绑」与「会话已绑」。 */
   bind(binding: LarkChatBinding): BindResult {
     return immediateTransaction(this.database, () => {
-      assertForkOpen(this.database, binding.conversationId);
+      if (readForkRow(this.database, binding.conversationId) !== null) {
+        throw new ConversationNotRootError(binding.conversationId);
+      }
       try {
         this.database.prepare(`
           INSERT INTO lark_chat_bindings (chat_id, open_id, conversation_id, created_at)
@@ -47,7 +50,10 @@ export class LarkBindingStore {
         return { status: "bound" };
       } catch (error) {
         if (isUniqueViolation(error)) {
-          const chatBound = this.findByChatId(binding.chatId) !== undefined;
+          // 存量子会话绑定仍占用单聊，用户可以通过 /unbind 解除。
+          const chatBound = this.database.prepare(
+            "SELECT 1 FROM lark_chat_bindings WHERE chat_id = ?",
+          ).get(binding.chatId);
           return chatBound
             ? { status: "chat_already_bound" }
             : { status: "conversation_already_bound" };
@@ -62,11 +68,15 @@ export class LarkBindingStore {
     });
   }
 
+  /** 只有根会话绑定可以接收入站消息。 */
   findByChatId(chatId: string): LarkChatBinding | undefined {
     const row = this.database.prepare(`
       SELECT chat_id, open_id, conversation_id, created_at
       FROM lark_chat_bindings
       WHERE chat_id = $chatId
+        AND NOT EXISTS (
+          SELECT 1 FROM conversation_forks WHERE child_id = lark_chat_bindings.conversation_id
+        )
     `).get({ "$chatId": chatId });
     return row === undefined ? undefined : mapBindingRow(row);
   }
