@@ -352,7 +352,9 @@ test("rejects a child beyond the maximum fork depth without corrupting the chain
 test("a return anchor shows up once as a return card and never in the inherited prefix", (t) => {
   const { store } = createStore(t);
   const root = store.createConversation("/workspace/project", "workspace_sandbox");
-  runTurn(store, root.id, "q1", "run-1", "a1");
+  runTurn(store, root.id, "q1", "run-1", "a1", {
+    compactions: [compaction(1, "父摘要")],
+  });
   const child = store.createFork({ parentId: root.id, forkSeq: 1 });
   runTurn(store, child, "b1", "run-b1", "b2");
   store.finishFork({
@@ -384,6 +386,13 @@ test("a return anchor shows up once as a return card and never in the inherited 
     texts(store.loadConversationTranscript(grandChild)),
     ["q1", "a1", "子结论"],
   );
+  // 从继承的回传再分叉，标题取回传内容，分叉点之后的摘要不随之继承。
+  runTurn(store, grandChild, "q2", "run-2", "a2", {
+    compactions: [compaction(3, "后续摘要")],
+  });
+  const nested = store.createFork({ parentId: grandChild, forkSeq: 2 });
+  assert.equal(store.getConversation(nested).title, "子结论");
+  assert.deepEqual(store.loadConversationCompactions(nested), [compaction(1, "父摘要")]);
 });
 
 test("attachments are readable only inside the visible prefix", (t) => {
@@ -585,8 +594,23 @@ test("fork anchors accept user messages and completed answers, not tool batches"
     { seq: 0, message: { role: "user", content: "跑一下" } },
   ]);
   store.finishFork({ conversationId: fromOpening, revision: 0, action: "discard" });
-  // 单个工具调用、工具结果和越界序号都不可选。
-  for (const forkSeq of [1, 2, 4, -1]) {
+  // 已完成轮次的末尾也是可选分叉点，标题和继承范围都取该序号对应的消息。
+  const fromCompletedAnswer = store.createFork({ parentId: conversation.id, forkSeq: 3 });
+  const detail = store.getConversation(fromCompletedAnswer);
+  assert.equal(detail.title, "完成");
+  assert.deepEqual(detail.inherited.map(({ seq }) => seq), [0, 1, 2, 3]);
+  store.finishFork({
+    conversationId: fromCompletedAnswer,
+    revision: 0,
+    action: "discard",
+  });
+  const next = store.beginRun(conversation.id, "继续", "run-2");
+  store.appendRunMessages(conversation.id, next.turnId, next.runId, [
+    { role: "user", content: "运行中追加" },
+    { role: "assistant", content: "第二轮完成" },
+  ], { status: "completed", finalAnswer: "第二轮完成" });
+  // 工具调用、工具结果、steering 和越界序号都不可选。
+  for (const forkSeq of [1, 2, 5, 7, -1]) {
     assert.throws(
       () => store.createFork({ parentId: conversation.id, forkSeq }),
       ConversationForkAnchorError,

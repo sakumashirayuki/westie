@@ -385,29 +385,52 @@ export function readForkRedirect(
 }
 
 /**
- * 分叉锚点（anchor）是可见历史中允许创建子会话的位置，子会话继承到该条消息为止。
- * 历史锚点包括已完成轮次的末尾和已排定的回传。运行中还可选中本轮开场消息，
- * 即使确认时该轮已结束，也能通过 turns.opening_seq 识别开场消息，排除 steering。
- * 返回 forkSeq 对应的消息，位置不可见或不符合分叉条件时返回 undefined。
+ * 分叉锚点（anchor）是允许创建子会话的位置，继承范围包含该条消息。
+ * 返回消息和它在完整可见历史中的下标，位置不可见或不允许分叉时返回 undefined。
  */
 export function readForkAnchor(
   database: DatabaseSync,
   segments: readonly VisibleSegment[],
   forkSeq: number,
-): TranscriptMessage | undefined {
+): { readonly message: TranscriptMessage; readonly index: number } | undefined {
   if (!Number.isSafeInteger(forkSeq) || forkSeq < 0) return undefined;
-  const segment = segments.find(({ lowerExclusive, upperInclusive }) =>
+  const segmentIndex = segments.findIndex(({ lowerExclusive, upperInclusive }) =>
     forkSeq > lowerExclusive && forkSeq <= upperInclusive
   );
-  if (segment === undefined) return undefined;
-  const opening = database.prepare(`
+  if (segmentIndex < 0) return undefined;
+  const segment = segments[segmentIndex];
+
+  const returned = database.prepare(`
+    SELECT return_summary ${SEGMENT_RETURNS_SQL} AND return_seq = $seq
+  `).get({ ...segmentParams(segment), "$seq": forkSeq });
+  const isSettledReturn = returned !== undefined;
+  const forkable =
+    isSettledReturn ||
+    isTurnOpening(database, segment.conversationId, forkSeq) ||
+    isCompletedTurnEnd(database, segment, forkSeq);
+  if (!forkable) return undefined;
+
+  const message: TranscriptMessage | undefined = isSettledReturn
+    ? { role: "user", content: expectString(returned.return_summary, "return_summary") }
+    : readTranscriptMessage(database, segment.conversationId, forkSeq);
+  if (message === undefined) return undefined;
+
+  // 分叉点之前的可见条数就是它的数组下标，包含祖先消息和已排定的回传。
+  const prefix = segments.slice(0, segmentIndex);
+  prefix.push({ ...segment, upperInclusive: forkSeq - 1 });
+  return { message, index: countSegmentEntries(database, prefix) };
+}
+
+// 用户选中开场后，轮次可能在确认前结束。按 opening_seq 识别开场，排除 steering。
+function isTurnOpening(database: DatabaseSync, conversationId: string, seq: number): boolean {
+  return database.prepare(`
     SELECT 1 FROM turns WHERE conversation_id = ? AND opening_seq = ?
-  `).get(segment.conversationId, forkSeq);
-  if (opening === undefined) {
-    const anchors = readConversationAnchors(database, segment.conversationId, [segment]);
-    if (!anchors.some(({ seq }) => seq === forkSeq)) return undefined;
-  }
-  return readSegmentEntries(database, segment).find(({ seq }) => seq === forkSeq)?.message;
+  `).get(conversationId, seq) !== undefined;
+}
+
+function isCompletedTurnEnd(database: DatabaseSync, segment: VisibleSegment, seq: number): boolean {
+  const ends = readCompletedTurnEnds(database, [segment], { conversationId: segment.conversationId, seq });
+  return ends.some((end) => end.lastSeq === seq);
 }
 
 /**
@@ -434,16 +457,12 @@ export function describeMessageText(message: TranscriptMessage): string {
   return "[工具结果]";
 }
 
-/**
- * 历史分叉入口：可见范围内每个已完成轮次的最后一条转录，以及已排定的回传，
- * 按序号升序。继承来的完整轮次与回传同样可选，只有当前层的轮次带 `turnId`。
- */
-export function readConversationAnchors(
+/** 详情展示和创建分叉共用同一套轮次末尾判定。 */
+function readCompletedTurnEnds(
   database: DatabaseSync,
-  conversationId: string,
-  visible = readVisibleSegments(database, conversationId),
-): readonly ConversationAnchorView[] {
-  const anchors: ConversationAnchorView[] = [];
+  visible: readonly VisibleSegment[],
+  target?: { readonly conversationId: string; readonly seq: number },
+) {
   // 只扫可见段所属的会话：这条查询要读全库已完成轮次，不限定范围时成本随库内
   // 会话总量增长，而结果只会用到路径上的几层。
   const scope = visible.map((_, index) => `$conversationId${index}`);
@@ -453,12 +472,18 @@ export function readConversationAnchors(
       segment.conversationId,
     ]),
   );
+  // 校验单个位置时只查所属轮次，仍保留该轮的全部成功尝试。
+  const turnFilter = target === undefined ? "" : `
+    AND turns.id = (
+      SELECT runs.turn_id FROM transcript_messages AS message
+      JOIN runs ON runs.id = message.run_id
+      WHERE message.conversation_id = $owner AND message.seq = $seq
+    )`;
   const completedTurnEnds = database.prepare(`
     SELECT
       turns.conversation_id AS conversation_id,
       turns.id AS turn_id,
       turns.opening_seq AS opening_seq,
-      runs.id AS run_id,
       (
         SELECT MAX(seq) FROM transcript_messages
         WHERE conversation_id = turns.conversation_id
@@ -468,8 +493,11 @@ export function readConversationAnchors(
     INNER JOIN runs ON runs.turn_id = turns.id
     WHERE runs.status = 'completed'
       AND turns.conversation_id IN (${scope.join(", ")})
+    ${turnFilter}
     ORDER BY turns.conversation_id ASC, turns.position ASC, runs.attempt ASC
-  `).all(scopeParams);
+  `).all(target === undefined ? scopeParams : {
+    ...scopeParams, "$owner": target.conversationId, "$seq": target.seq,
+  });
 
   const endsByTurn = new Map<
     string,
@@ -489,6 +517,7 @@ export function readConversationAnchors(
       lastSeq,
     });
   }
+  const ends = [];
   for (const [turnId, end] of endsByTurn) {
     const segment = visible.find((candidate) =>
       candidate.conversationId === end.conversationId
@@ -498,33 +527,35 @@ export function readConversationAnchors(
     if (end.openingSeq > segment.upperInclusive) continue;
     // 只有整轮都在快照内的轮次才可选，半个轮次的末尾落在范围外。
     if (end.lastSeq > segment.upperInclusive) continue;
-    const text = readSegmentEntryText(
-      database,
-      end.conversationId,
-      end.lastSeq,
-    );
-    if (text === undefined) continue;
+    ends.push({ turnId, ...end });
+  }
+  return ends;
+}
+
+/**
+ * 可选分叉点：可见范围内每个已完成轮次的最后一条转录，以及已排定的回传，
+ * 按序号升序。继承来的完整轮次与回传同样可选，只有当前层的轮次带 `turnId`。
+ */
+export function readConversationAnchors(
+  database: DatabaseSync,
+  conversationId: string,
+  visible = readVisibleSegments(database, conversationId),
+): readonly ConversationAnchorView[] {
+  const anchors: ConversationAnchorView[] = [];
+  for (const end of readCompletedTurnEnds(database, visible)) {
+    const message = readTranscriptMessage(database, end.conversationId, end.lastSeq);
+    if (message === undefined) continue;
     anchors.push({
       seq: end.lastSeq,
-      text,
-      ...(end.conversationId === conversationId ? { turnId } : {}),
+      text: describeMessageText(message),
+      ...(end.conversationId === conversationId ? { turnId: end.turnId } : {}),
     });
   }
 
   for (const segment of visible) {
     const rows = database.prepare(`
-      SELECT return_seq, return_summary
-      FROM conversation_forks
-      WHERE parent_id = $conversationId
-        AND state = 'returned'
-        AND return_seq IS NOT NULL
-        AND return_seq > $lower
-        AND return_seq <= $upper
-    `).all({
-      "$conversationId": segment.conversationId,
-      "$lower": segment.lowerExclusive,
-      "$upper": segment.upperInclusive,
-    });
+      SELECT return_seq, return_summary ${SEGMENT_RETURNS_SQL}
+    `).all(segmentParams(segment));
     for (const row of rows) {
       anchors.push({
         seq: expectInteger(row.return_seq, "return_seq"),
@@ -535,33 +566,17 @@ export function readConversationAnchors(
   return anchors.sort((left, right) => left.seq - right.seq);
 }
 
-/** 某层里某个序号的展示文本；只读该层自己的转录与回传。 */
-function readSegmentEntryText(
+function readTranscriptMessage(
   database: DatabaseSync,
   conversationId: string,
   seq: number,
-): string | undefined {
-  const message = database.prepare(`
-    SELECT message_json
-    FROM transcript_messages
-    WHERE conversation_id = $conversationId
-      AND seq = $seq
-  `).get({ "$conversationId": conversationId, "$seq": seq });
-  if (message !== undefined) {
-    return describeMessageText(
-      parseTranscriptMessage(expectString(message.message_json, "message_json")),
-    );
-  }
-  const returned = database.prepare(`
-    SELECT return_summary
-    FROM conversation_forks
-    WHERE parent_id = $conversationId
-      AND state = 'returned'
-      AND return_seq = $seq
-  `).get({ "$conversationId": conversationId, "$seq": seq });
-  return returned === undefined
+): TranscriptMessage | undefined {
+  const row = database.prepare(`
+    SELECT message_json FROM transcript_messages WHERE conversation_id = ? AND seq = ?
+  `).get(conversationId, seq);
+  return row === undefined
     ? undefined
-    : expectString(returned.return_summary, "return_summary");
+    : parseTranscriptMessage(expectString(row.message_json, "message_json"));
 }
 
 /** 祖先分段只统计条数，最后一段读取本层消息和已排定的回传。 */
@@ -611,18 +626,4 @@ export function isSeqVisible(
     seq > segment.lowerExclusive &&
     seq <= segment.upperInclusive
   );
-}
-
-/**
- * 分叉点在可见数组中的下标。压缩记录里的 `covered_through_seq` 是可见数组下标，
- * 创建子会话时按这个下标判断哪些摘要落在快照内。
- */
-export function readVisibleEntryIndex(
-  database: DatabaseSync,
-  conversationId: string,
-  seq: number,
-): number | undefined {
-  const index = readVisibleEntries(database, conversationId)
-    .findIndex((entry) => entry.seq === seq);
-  return index < 0 ? undefined : index;
 }

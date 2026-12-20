@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | 归档期间在会话服务内标记「归档中」 | 独立 `ConversationArchiveGate`，`server-bootstrap` 构造一个实例同时交给 `ConversationService` 与 `ConversationRunService`；`startRun` 在开轮前 `assertOpen` | 归档与开轮分属两个服务，各自持有一份状态会漏掉另一条写入路径 |
 | 4.5 只描述草稿的输入与一次 `generateProviderSummary` 调用 | `fork-summary.ts` 选择本层任务、可用的累计摘要和最近历史，按预算裁剪。`summary-request.ts` 与压缩流程共用序列化。`fork-summary-generation.ts` 负责模型调用、超时和错误映射 | 纯函数可单独测试；计时器、监听器和 provider 生命周期不混进会话服务 |
-| 复制 `covered_through_seq <= fork_seq` 的压缩记录 | 先用 `readVisibleEntryIndex` 把 `forkSeq` 换算成可见数组下标，再按该下标过滤 | `covered_through_seq` 存的是可见数组下标，`fork_seq` 是消息序号，直接比较会错拷或漏拷摘要 |
+| 复制 `covered_through_seq <= fork_seq` 的压缩记录 | `readForkAnchor` 返回目标消息和可见数组下标，按下标过滤 | `covered_through_seq` 存的是可见数组下标，`fork_seq` 是消息序号，直接比较会错拷或漏拷摘要 |
 | 压缩写入只把 `position` 改为 `base + position` | 同时传入 `lastWrittenIndex`，校验新批首切点超过已存最大切点、末切点不超过本轮已写入末尾；该下标取结算待定回传之前的可见条目数减一 | 继承摘要后 position 会冲突，切点也可能越过本轮；视图必须与当次模型请求一致 |
 | `hasActiveConversationAt` 排除已关闭的会话 | 用 `NOT EXISTS (... conversation_forks.state <> 'open')` 排除已结束的子会话 | 已结束子会话的轮次已回收，只剩跳转用的基础行，不再占用工作目录 |
 | 列表「在分页和计数前排除所有 child_id」 | 把 `NOT EXISTS (child_id = conversations.id)` 放进与 `archived` 共用的 `filters`，分页查询与计数共用同一 `WHERE` | 一处拼接保证分页结果与 total 一致 |
@@ -41,7 +41,7 @@
 - 详情与模型输入共用同一套分段边界。`readVisibleTranscript` 供 Run 服务使用，`readInheritedTranscript` 供详情继承区使用。`readLocalTranscript` 返回本层记录和继承条数，祖先分段只统计原始消息和已排定回传的数量，供回传草稿换算压缩切点。
 - 序号：`nextConversationSeq` 取 `MAX(COALESCE(child fork_seq, -1), COALESCE(MAX(seq), -1), COALESCE(MAX(return_seq), -1)) + 1`，调用方必须已处于写事务。开轮、收尾、空闲回传共用这一分配器。
 - 结算：`settlePendingReturns` 只在 Run 收尾与 `recoverStaleRuns` 中调用，按关系 id 升序给 `state = 'returned' AND return_seq IS NULL` 的行连续编号。收尾顺序为追加本轮消息 → 写压缩记录 → 结算待定回传 → 写模型调用明细。
-- 锚点：只接受 user 消息与 `content` 非空的 assistant 消息；工具调用批次、工具结果、流式片段与未结算回传都不可选。历史入口取已完成轮次最后一次成功尝试的最后一条转录，或已排定回传；只有本层轮次带 `turnId`。
+- 可选分叉点包括轮次开场消息、已完成轮次最后一次成功尝试的末尾消息和已排定回传。开场消息按 `opening_seq` 识别，steering 不可选。服务端只读取目标消息的正文，统计它之前的可见条数得到下标。
 - 默认分叉位置：运行中取最后一条 running 轮次的 `opening_seq`，空闲取 `anchors` 末项；没有可用锚点时为 `null`，顶部「分叉」禁用并说明原因。
 - 压缩继承：创建子会话时复制 `coveredThroughSeq <= forkIndex` 的记录，按覆盖范围升序把 `position` 从 0 重排，保留原 `summary_text` 与 `created_at`。
 - 单子会话：局部唯一索引 `conversation_forks_open_idx` 限制同一父会话只有一个 `state = 'open'` 子行。创建前还检查父未归档、没有开放子节点、锚点属于父会话可见范围；两个窗口同时创建只允许一个成功。

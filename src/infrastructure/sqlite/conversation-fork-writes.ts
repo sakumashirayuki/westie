@@ -34,7 +34,6 @@ import {
   readForkRedirect,
   readForkRow,
   readOpenChildId,
-  readVisibleEntryIndex,
   readVisibleSegments,
   MAX_CHAIN_DEPTH,
 } from "./conversation-forks.js";
@@ -71,17 +70,6 @@ export function insertForkConversation(
   if (anchor === undefined) {
     throw new ConversationForkAnchorError(command.parentId, command.forkSeq);
   }
-  // `covered_through_seq` 是可见数组下标（见 `ContextCompactor.createCompaction`），
-  // 分叉点要换算成同一个下标再比较：子会话继承的是父会话可见数组的前缀，
-  // 下标在下一层保持不变，摘要切点因此可以直接沿用。
-  const forkIndex = readVisibleEntryIndex(
-    database,
-    command.parentId,
-    command.forkSeq,
-  );
-  if (forkIndex === undefined) {
-    throw new ConversationForkAnchorError(command.parentId, command.forkSeq);
-  }
 
   const id = randomUUID();
   const now = new Date().toISOString();
@@ -112,7 +100,7 @@ export function insertForkConversation(
     "$workspaceKind": parent.workspaceKind,
     "$now": now,
     // 标题取锚点自身文字；纯图片开场没有文字，由 `deriveForkTitle` 回退到「子会话」。
-    "$title": command.title ?? deriveForkTitle(forkTitleText(anchor)),
+    "$title": command.title ?? deriveForkTitle(forkTitleText(anchor.message)),
   });
 
   database.prepare(`
@@ -135,7 +123,7 @@ export function insertForkConversation(
   // 分叉点之前的累计摘要按覆盖范围复制，position 从 0 重排；更早的版本一并保留，
   // 供下一层从更早位置分叉。
   const inherited = readConversationCompactions(database, command.parentId)
-    .filter((compaction) => compaction.coveredThroughSeq <= forkIndex);
+    .filter((compaction) => compaction.coveredThroughSeq <= anchor.index);
   if (inherited.length > 0) {
     const insert = database.prepare(`
       INSERT INTO conversation_context_compactions (

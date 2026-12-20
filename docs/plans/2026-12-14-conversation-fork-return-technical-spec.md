@@ -170,7 +170,7 @@ SELECT MAX(
 +  const openingSeq = nextConversationSeq(database, conversationId);
 ```
 
-**固定压缩视图**　创建时复制父会话所有 `covered_through_seq <= fork_seq` 的压缩记录到子会话，按覆盖范围升序从 0 编排 position。只复制摘要文本、切点和原创建时间。保留较早版本供下一层从更早位置分叉。每次模型请求只采用最后一份有效的累计摘要。此后只查本层压缩表。
+**固定压缩视图**　`readForkAnchor` 返回分叉点消息及其在可见历史中的数组下标 `index`。创建时复制父会话中 `covered_through_seq <= index` 的压缩记录，按覆盖范围升序从 0 编排 position。只复制摘要文本、切点和原创建时间。保留较早版本供下一层从更早位置分叉。每次模型请求只采用最后一份有效的累计摘要。此后只查本层压缩表。
 
 以 100 条消息、切点在第 60 和 90 条为例，下表按第几条计数。模型列描述首次发送前的历史部分，实际请求还会带上子会话新输入。
 
