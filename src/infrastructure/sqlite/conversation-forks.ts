@@ -385,8 +385,10 @@ export function readForkRedirect(
 }
 
 /**
- * 历史位置与详情共用锚点。运行中选中的开场消息在确认前可能已收尾，
- * 通过 turns.opening_seq 识别，避免把 steering 当成开场。
+ * 分叉锚点（anchor）是可见历史中允许创建子会话的位置，子会话继承到该条消息为止。
+ * 历史锚点包括已完成轮次的末尾和已排定的回传。运行中还可选中本轮开场消息，
+ * 即使确认时该轮已结束，也能通过 turns.opening_seq 识别开场消息，排除 steering。
+ * 返回 forkSeq 对应的消息，位置不可见或不符合分叉条件时返回 undefined。
  */
 export function readForkAnchor(
   database: DatabaseSync,
