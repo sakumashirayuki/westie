@@ -111,6 +111,8 @@ export interface AgentToolEnvironment {
 }
 
 export interface AgentRunLifecycle {
+  /** 未结束的工具批次只包含已完成的调用对，后续进度会替换这一对消息。 */
+  onProgress?(transcript: readonly TranscriptMessage[], partialBatch?: boolean): void;
   beforeCompleted?(result: CompletedAgentRun): void | Promise<void>;
   beforeFailed?(result: FailedAgentRun): void | Promise<void>;
 }
@@ -161,6 +163,7 @@ interface AgentLoopOptions {
   readonly toolPermissionContext: ToolPermissionContext;
   readonly runStartedData?: RunStartedData;
   readonly subAgents?: SubAgentRunControl;
+  readonly onProgress?: AgentRunLifecycle["onProgress"];
   readonly beforeRunCompleted?: (
     result: CompletedAgentRun,
   ) => void | Promise<void>;
@@ -217,6 +220,7 @@ function prepareAgentRun(options: RunAgentOptions): {
     eventFactory,
     usageLog,
     signal: options.signal,
+    onProgress: options.lifecycle?.onProgress,
     beforeRunCompleted: options.lifecycle?.beforeCompleted,
     subAgents: options.subAgents,
     steeringSource: options.steeringSource,
@@ -312,6 +316,7 @@ async function* runEventLoop(
       subAgents?.throwIfFailed();
     }
     applyReadySubAgentResults(transcript, subAgents);
+    options.onProgress?.(transcript);
     if (!forcesFinalAnswer) yield* applySteering(transcript, options, stepNumber);
 
     const { turn, usage, stagedText } = yield* runProviderAttempts(
@@ -368,6 +373,7 @@ async function* applySteering(
   if (steering === undefined) return;
   for (const message of steering) {
     transcript.push({ role: "user", content: message.content });
+    options.onProgress?.(transcript);
     yield options.eventFactory.steeringApplied(
       stepNumber,
       message.seq,
@@ -522,6 +528,23 @@ async function* runToolStep(
     signal?.throwIfAborted();
     results = yield* executeAgentToolBatch({
       calls,
+      onResults: (completed) => {
+        if (options.onProgress === undefined) return;
+        // 并行工具按完成顺序返回，入库时仍按模型调用顺序配对。
+        const toolCalls: NativeToolCall[] = [];
+        const results: AgentToolBatchResult[] = [];
+        completed.forEach((result, index) => {
+          if (result === undefined) return;
+          const call = calls[index]!;
+          toolCalls.push(call);
+          results.push({ toolCallId: call.callId, result });
+        });
+        options.onProgress([
+          ...transcript.slice(0, -1),
+          { role: "assistant", content: null, toolCalls },
+          { role: "tool", results },
+        ], results.length < calls.length);
+      },
       stepNumber,
       registry: options.registry,
       eventFactory,

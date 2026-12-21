@@ -36,7 +36,6 @@ import { createSkillTool } from "../tools/skill.js";
 import { createSubAgentTools } from "../tools/sub-agents.js";
 import type { Tool } from "../tools.js";
 import type { RunContextCompaction } from "./conversation-store.js";
-import type { TranscriptMessage } from "../transcript.js";
 import { createCommandStopHook } from "./command-stop-hook.js";
 import type { StopHook } from "../stop-hook.js";
 import type { RunStartedData } from "../agent-events.js";
@@ -349,6 +348,8 @@ export class ConversationRunService {
             steeringSource?.onEnqueued?.(listener) ?? (() => {}),
         }),
       ];
+      let savedLength = initialTranscript.length;
+      let replacePartialBatch = false;
       const events = streamAgentRun({
         transcript: initialTranscript,
         systemPrompt,
@@ -367,13 +368,26 @@ export class ConversationRunService {
         subAgents: coordinator,
         contextBuilder,
         lifecycle: {
+          onProgress: (transcript, partialBatch = false) => {
+            if (transcript.length === savedLength) return;
+            this.options.conversationStore.appendRunMessages(
+              begunRun.conversationId,
+              begunRun.turnId,
+              begunRun.runId,
+              transcript.slice(savedLength),
+              { status: "running", replacePartialBatch },
+            );
+            savedLength = partialBatch ? transcript.length - 2 : transcript.length;
+            replacePartialBatch = partialBatch;
+          },
           beforeCompleted: ({ answer, transcript }) => {
             this.options.conversationStore.appendRunMessages(
               begunRun.conversationId,
               begunRun.turnId,
               begunRun.runId,
-              appendedMessages(initialTranscript, transcript),
+              transcript.slice(savedLength),
               {
+                replacePartialBatch,
                 status: "completed",
                 finalAnswer: answer,
                 contextCompactions: contextBuilder.compactions,
@@ -387,8 +401,9 @@ export class ConversationRunService {
               begunRun.conversationId,
               begunRun.turnId,
               begunRun.runId,
-              appendedMessages(initialTranscript, transcript),
+              transcript.slice(savedLength),
               {
+                replacePartialBatch,
                 status: cancelled ? "cancelled" : "failed",
                 ...(error === undefined
                   ? {}
@@ -624,11 +639,4 @@ function runStartedDataOption(
   memory: RunMemory | undefined,
 ): { readonly runStartedData?: RunStartedData } {
   return memory === undefined ? {} : { runStartedData: { memory: memory.status } };
-}
-
-function appendedMessages(
-  initialTranscript: readonly TranscriptMessage[],
-  finalTranscript: readonly TranscriptMessage[],
-): readonly TranscriptMessage[] {
-  return finalTranscript.slice(initialTranscript.length);
 }

@@ -4,7 +4,6 @@ import type { DatabaseSync } from "node:sqlite";
 
 import {
   serializeTranscriptMessage,
-  transcriptBytes,
   type TranscriptMessage,
 } from "../../transcript.js";
 import type { ValidatedAttachment } from "../../attachments.js";
@@ -103,6 +102,7 @@ import {
   validateRunModelCalls,
 } from "./run-model-calls.js";
 import { SQLiteSubAgentRunStore } from "./sub-agent-runs.js";
+import { recoverRunTranscript, runTranscriptStats, writeRunMessages } from "./run-transcript.js";
 import { immediateTransaction } from "./transaction.js";
 
 export const MAX_SQLITE_RUN_TRANSCRIPT_BYTES = MAX_RUN_TRANSCRIPT_BYTES;
@@ -1094,12 +1094,6 @@ export class SQLiteConversationStore implements ConversationStore {
   ): void {
     const status = outcome.status;
     const finalAnswer = outcome.finalAnswer ?? null;
-    const bytes = transcriptBytes(messages);
-    if (bytes > MAX_SQLITE_RUN_TRANSCRIPT_BYTES) {
-      throw new Error(
-        `Run transcript exceeds ${MAX_SQLITE_RUN_TRANSCRIPT_BYTES} bytes.`,
-      );
-    }
     const validatedCompactions = validateRunContextCompactions(
       outcome.contextCompactions ?? [],
     );
@@ -1111,34 +1105,16 @@ export class SQLiteConversationStore implements ConversationStore {
       this.assertActiveRun(conversationId, turnId, runId);
       const now = new Date().toISOString();
 
-      // 收尾和开轮共用同一套序号：本层转录、分叉点与已排定回传三者取最大值加一。
-      let nextSeq = nextConversationSeq(this.database, conversationId);
-
-      const insertMessage = this.database.prepare(`
-        INSERT INTO transcript_messages (
-          conversation_id,
-          seq,
-          run_id,
-          role,
-          message_json
-        ) VALUES (
-          $conversationId,
-          $seq,
-          $runId,
-          $role,
-          $messageJson
-        )
-      `);
-      for (const message of messages) {
-        insertMessage.run({
-          "$conversationId": conversationId,
-          "$seq": nextSeq,
-          "$runId": runId,
-          "$role": message.role,
-          "$messageJson": serializeTranscriptMessage(message),
-        });
-        nextSeq += 1;
+      const nextSeq = writeRunMessages(
+        this.database, conversationId, runId, messages, outcome.replacePartialBatch,
+      );
+      const stats = runTranscriptStats(this.database, conversationId, turnId, runId);
+      if (stats.bytes > MAX_SQLITE_RUN_TRANSCRIPT_BYTES) {
+        throw new Error(
+          `Run transcript exceeds ${MAX_SQLITE_RUN_TRANSCRIPT_BYTES} bytes.`,
+        );
       }
+      if (status === "running") return;
 
       // 压缩切点是可见数组下标；此时待定回传还没结算，正与本轮请求使用的视图一致。
       insertContextCompactions(this.database, conversationId, validatedCompactions);
@@ -1163,8 +1139,8 @@ export class SQLiteConversationStore implements ConversationStore {
       `).run({
         "$status": status,
         "$finalAnswer": finalAnswer,
-        "$messageCount": messages.length,
-        "$transcriptBytes": bytes,
+        "$messageCount": stats.count,
+        "$transcriptBytes": stats.bytes,
         "$errorCode": outcome.errorCode ?? null,
         "$errorMessage": outcome.errorMessage ?? null,
         "$internalError": outcome.internalError ?? null,
@@ -1245,21 +1221,20 @@ export class SQLiteConversationStore implements ConversationStore {
       }
 
       const now = new Date().toISOString();
-      const failRuns = this.database.prepare(`
+      const staleRuns = this.database.prepare(`
+        SELECT runs.id, runs.turn_id FROM runs JOIN turns ON turns.id = runs.turn_id
+        WHERE turns.conversation_id = ? AND runs.status = 'running'
+      `);
+      const failRun = this.database.prepare(`
         UPDATE runs
         SET
           status = 'failed',
           error_code = 'RUN_INTERRUPTED',
           error_message = 'Agent service stopped before the run completed.',
-          message_count = 0,
-          transcript_bytes = 0,
-          updated_at = $now
-        WHERE status = 'running'
-          AND turn_id IN (
-            SELECT id
-            FROM turns
-            WHERE conversation_id = $conversationId
-          )
+          message_count = ?,
+          transcript_bytes = ?,
+          updated_at = ?
+        WHERE id = ? AND status = 'running'
       `);
       const failTurns = this.database.prepare(`
         UPDATE turns
@@ -1280,7 +1255,14 @@ export class SQLiteConversationStore implements ConversationStore {
           "$now": now,
           "$conversationId": conversationId,
         };
-        failRuns.run(parameters);
+        for (const row of staleRuns.all(conversationId)) {
+          const runId = expectString(row.id, "id");
+          const stats = recoverRunTranscript(
+            this.database, conversationId, expectString(row.turn_id, "turn_id"),
+            runId, this.listSubAgentRuns(runId),
+          );
+          failRun.run(stats.count, stats.bytes, now, runId);
+        }
         failTurns.run(parameters);
         recoverConversation.run(parameters);
         // 恢复后父侧已空闲，待定回传可以按关系 id 排在已写入的历史之后。

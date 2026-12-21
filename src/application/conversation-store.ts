@@ -64,7 +64,9 @@ export interface StoredRunUsage {
 export interface RunOutcome extends StoredRunUsage {}
 
 export interface AppendRunMessagesOutcome extends RunOutcome {
-  readonly status: "completed" | "failed" | "cancelled";
+  readonly status: "running" | "completed" | "failed" | "cancelled";
+  /** 用同一批次的新结果替换末尾的 assistant / tool 消息。 */
+  readonly replacePartialBatch?: boolean;
   readonly finalAnswer?: string;
   readonly errorCode?: string;
   readonly errorMessage?: string;

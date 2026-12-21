@@ -102,7 +102,7 @@ npm run desktop:pack    # 生成 arm64 .app 和 .dmg
 
 ## 后续规划
 
-- [ ] 在 Run 执行过程中增量保存 transcript，确保服务意外中断后，下一轮仍能读取已完成的工具调用、结果和子 Agent 交接报告。
+- [x] 在 Run 执行过程中增量保存 transcript，确保服务意外中断后，下一轮仍能读取已完成的工具调用、结果和子 Agent 交接报告。
 - [ ] 基于 worktree 的 sub-agent 写隔离：给需要写隔离的 sub agent 分配独立 Git worktree，消除并发写同一文件的冲突。
 - [ ] 上下文投影计算优化：`buildContext` 复用同一次 `estimateRequestBytes`；缓存工具 schema 的序列化字节；增量维护 transcript 字节，避免每个 step 对全量 transcript 做 Zod 校验与 JSON 序列化。
 - [ ] 在 `eval-repos` 中对照评测 `AGENTS.md` 的任务收敛与压缩后恢复指引，比较功能验收通过数、重复读取、运行耗时和 Token 用量。

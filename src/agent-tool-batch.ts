@@ -20,6 +20,8 @@ const PARALLEL_SAFE_TOOL_NAMES = new Set<string>(PARALLEL_TOOL_NAMES);
 export interface ExecuteAgentToolBatchOptions
   extends Omit<ExecuteAgentToolCallOptions, "call"> {
   readonly calls: readonly NativeToolCall[];
+  /** 在发布 tool.completed 前保存已返回的结果，下标与 calls 一致。 */
+  readonly onResults?: (results: readonly (ToolResult | undefined)[]) => void;
 }
 
 export interface AgentToolBatchResult {
@@ -72,6 +74,7 @@ export async function* executeAgentToolBatch(
       prepared.push(call);
       if (call.type === "complete") {
         results[index] = call.result;
+        options.onResults?.(results);
         yield options.eventFactory.toolCompleted(
           options.stepNumber,
           call.call.callId,
@@ -83,7 +86,9 @@ export async function* executeAgentToolBatch(
 
     // 等待工具独占一个批次：它挂起时会阻塞同批其他调用，因此混用或重复调用直接
     // 按无效输入拒绝；其他调用沿用现有规则继续执行。
-    for (const rejection of rejectSharedWaitAgentCalls(options, results)) {
+    const rejections = rejectSharedWaitAgentCalls(options, results);
+    if (rejections.length > 0) options.onResults?.(results);
+    for (const rejection of rejections) {
       yield rejection;
     }
 
@@ -247,6 +252,7 @@ async function* executeReadyCalls(
       // 3. 处理刚结束的调用。
       running.delete(wakeup.index);
       results[wakeup.index] = wakeup.executed.result;
+      options.onResults?.(results);
       yield completedEvent(options, wakeup.executed);
     }
   } catch (error) {
