@@ -1394,6 +1394,39 @@ test("cancelling while awaiting approval closes the transcript into valid batche
   }
 });
 
+test("only GET reads conversation attachments", async (t) => {
+  const database = openSqliteDatabase(":memory:");
+  initializeSqliteSchema(database);
+  const store = new SQLiteConversationStore(database);
+  const data = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const read = t.mock.method(store, "readAttachment", () => ({ mediaType: "image/png", data }));
+  const server = await createAgentServer({
+    provider: providerReturning("unused"),
+    conversationStore: store,
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    database.close();
+  });
+  const { port } = server.address() as AddressInfo;
+  const url = `http://127.0.0.1:${port}/v1/agent/conversations/abc/attachments/img`;
+  for (const method of ["HEAD", "POST", "PUT", "PATCH", "DELETE"]) {
+    const response = await fetch(url, { method });
+    assert.equal(response.status, 405, method);
+    assert.equal(response.headers.get("allow"), "GET, OPTIONS", method);
+  }
+  assert.equal((await fetch(url, { method: "OPTIONS" })).status, 204);
+  assert.equal(read.mock.callCount(), 0);
+
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), data);
+  assert.equal(read.mock.callCount(), 1);
+  assert.deepEqual(read.mock.calls[0].arguments, ["abc", "img"]);
+});
+
 test("Nest preserves literal actions, raw IDs and method checks before Origin", async (t) => {
   const broker = new InMemoryInteractionBroker();
   const resolveInteraction = t.mock.method(broker, "resolve");

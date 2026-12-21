@@ -19,6 +19,7 @@ import { RawParam } from "./raw-param.js";
 import { parseJsonRequest } from "./request-json.js";
 import { TrustedOrigin } from "./trusted-origin.guard.js";
 
+const attachmentPath = ":id/attachments/:attachmentId";
 const archivePath = ":id\\:archive";
 const forkPath = ":id\\:fork";
 const summaryPath = ":id\\:summary";
@@ -65,13 +66,23 @@ export class ConversationController {
     writeMethodNotAllowed(response, "GET, OPTIONS");
   }
 
-  @All(":id/attachments/:attachmentId")
+  @Head(attachmentPath)
+  rejectAttachmentHead(@Res() response: ServerResponse) {
+    writeMethodNotAllowed(response, "GET, OPTIONS");
+  }
+
+  @Get(attachmentPath)
   attachment(
     @RawParam("id") id: string,
     @Param("attachmentId") attachmentId: string,
     @Res() response: ServerResponse,
   ) {
     this.attachments.handle(response, id, attachmentId);
+  }
+
+  @All(attachmentPath)
+  rejectAttachmentMethod(@Res() response: ServerResponse) {
+    writeMethodNotAllowed(response, "GET, OPTIONS");
   }
 
   @Post(archivePath)

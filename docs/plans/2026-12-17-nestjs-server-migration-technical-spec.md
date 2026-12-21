@@ -100,7 +100,7 @@ Westie 已经有共享的路由、校验和响应函数。维护 29 个 HTTP 操
 ### 路由和权限如何兼容
 
 - **路径和方法**。普通方法用 `@Get`、`@Post`、`@Patch`、`@Delete`、`@Put`。先注册动作路径再注册通用 ID，装饰器路径里转义字面冒号，例如在前缀为 `v1/agent` 的 Controller 中写 `@Post("conversations/:id\\:archive")`。保留路径参数当前的解码次数。归档等需要解码一次的参数用 `@Param`。详情、Run 和交互等按原文查找的 ID 用 [@RawParam](../../src/http/raw-param.ts) 保留路径中的百分号编码。
-- **方法兼容**。保留现有方法检查和 `Allow` 响应头。受方法限制的路径在具体方法后注册 `@All` 处理不支持的方法，其中 GET 路径用 `@Head` 保留已有拒绝逻辑。[附件](../../src/http/conversation-attachment-route.ts)、[启动 Run](../../src/http/conversation-run-sse-route.ts) 和 [steering](../../src/http/conversation-run-steer-route.ts) 当前按路径分发，迁移时用 `@All` 保持原有行为。
+- **方法检查**。受方法限制的路径在具体方法后注册 `@All`，统一对不支持的方法返回 405 和 `Allow` 响应头。GET 路径用 `@Head` 显式拒绝 HEAD。[会话附件](../../src/http/conversation.controller.ts)原先只匹配路径，任意方法都能触发读取。迁移后仅 GET 读取附件，OPTIONS 由全局预检处理，其他方法返回 405 和 `Allow: GET, OPTIONS`。[启动 Run](../../src/http/conversation-run-sse-route.ts) 和 [steering](../../src/http/conversation-run-steer-route.ts) 仍用 `@All` 按路径分发。
 - **来源与权限**。可信来源沿用 [isTrustedHostActionOrigin](../../src/http/origin-policy.ts)，允许缺省 Origin、配置明确允许的来源以及本机回环同源。将现有 `defineRoute` 中的可信来源判断迁入对应方法的 Nest Guard，拒绝时抛出携带原文案的 `ForbiddenException`，过滤器将其映射为 403 和 `UNTRUSTED_ORIGIN`，避免被兜底为 500。先判断方法，再判断来源，再按该接口顺序读取请求体。Full Access 依赖执行模式，仍在取得配置或会话后执行 [evaluateFullAccessRequest](../../src/http/origin-policy.ts)。全局 CORS 只设置响应头。
 - **中间件和未匹配请求**。在 `app.init()` 前注册。复用 `applyCors`、`isAgentApiPath` 和预检响应。业务路径进入 Controller。其他 GET 在路由未命中时沿用 [静态文件校验](../../src/http/static-files.ts)，只有非 `/v1/` 且接受 HTML 的未命中请求可返回首页。由过滤器单独处理 Nest 路由未命中的 `NotFoundException`，按原顺序尝试静态资源与页面回退，均未命中时调用 `writeNotFound`。业务 404 沿用各接口错误码。保留 JSON 错误格式和已发头保护。
 
@@ -302,7 +302,8 @@ Nest 在现有 Node 服务进程内运行。桌面主进程通过 IPC 等待 `re
 
 ### 迁移验证记录
 
-- 对照基线和新版的生产启动入口。两版使用独立临时库，按 25 个路径、7 种 HTTP 方法和 2 种来源发送 350 组请求。状态码、选定响应头及响应体一致。写接口使用空请求体验证路由和拒绝行为，成功写入由集成测试和浏览器流程覆盖。
+- 附件接口限定为 GET 前，对照基线和新版的生产启动入口。两版使用独立临时库，按 25 个路径、7 种 HTTP 方法和 2 种来源发送 350 组请求。状态码、选定响应头及响应体一致。写接口使用空请求体验证路由和拒绝行为，成功写入由集成测试和浏览器流程覆盖。
+- [附件方法测试](../../test/server.test.ts)验证仅 GET 读取附件，OPTIONS 返回 204，HEAD、POST、PUT、PATCH 和 DELETE 返回 405 且不读取存储。
 - 使用同一个临时 SQLite 库依次启动旧版、新版、旧版，每次确认前一个服务已关闭。用 51 条会话验证双向游标翻页，回退后可读取新版创建的会话。另用包含历史对话、归档记录、子会话、飞书绑定和 PNG 附件的测试库验证读取、附件字节和响应头，回退后保留新版改动的标题。
 - [生命周期测试](../../test/server-lifecycle.test.ts)覆盖动态端口、重复关闭、监听失败、Nest 初始化失败、关闭失败和活动 Run 取消落库。
 - TypeScript 检查通过。服务端 1,004 项、Web 366 项、桌面 14 项、Playwright 28 项测试通过。
