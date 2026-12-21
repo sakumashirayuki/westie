@@ -153,3 +153,10 @@ export function collectDiff({ event, execGit, limits = DIFF_LIMITS }) {
     totalBytes: parsed.totalBytes,
   };
 }
+
+export function collectReviewInput({ event, execGit }) {
+  const diffBundle = collectDiff({ event, execGit });
+  // PR 对 REVIEW.md 的修改只作为待审内容，合入目标分支后才生效。
+  const reviewRules = execGit(["show", `${diffBundle.baseSha}:REVIEW.md`]);
+  return { diffBundle, reviewRules };
+}

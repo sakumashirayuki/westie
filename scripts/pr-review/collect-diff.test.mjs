@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { collectDiff, parseDiff, DIFF_CONTEXT_LINES } from "./collect-diff.mjs";
+import { collectDiff, collectReviewInput, createExecGit, parseDiff, DIFF_CONTEXT_LINES } from "./collect-diff.mjs";
 
 const SAMPLE_DIFF = `diff --git a/src/http/sse.ts b/src/http/sse.ts
 index 1111111..2222222 100644
@@ -153,4 +156,32 @@ test("collectDiff 在事件缺字段时失败", () => {
 test("collectDiff 在 diff 为空时失败", () => {
   const execGit = (args) => (args[0] === "merge-base" ? "sha\n" : "");
   assert.throws(() => collectDiff({ event: EVENT, execGit }), /没有可审查内容/);
+});
+
+test("collectReviewInput 只从 PR 目标提交读取规则，PR 修改的规则保留在 diff 中", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "westie-review-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const execGit = createExecGit(dir);
+  execGit(["init", "-q"]);
+  execGit(["config", "user.name", "Review Test"]);
+  execGit(["config", "user.email", "review@example.test"]);
+
+  function commitRules(rules) {
+    writeFileSync(join(dir, "REVIEW.md"), rules);
+    execGit(["add", "REVIEW.md"]);
+    execGit(["commit", "--no-gpg-sign", "-qm", "Update rules"]);
+    return execGit(["rev-parse", "HEAD"]).trim();
+  }
+
+  const ancestor = commitRules("原始规则");
+  const base = { sha: commitRules("目标分支规则") };
+  execGit(["checkout", "--detach", ancestor]);
+  const head = { sha: commitRules("PR 提议的规则") };
+  writeFileSync(join(dir, "REVIEW.md"), "工作区规则");
+
+  const event = { pull_request: { number: 1, base, head } };
+  const { diffBundle, reviewRules } = collectReviewInput({ event, execGit });
+  assert.equal(reviewRules, "目标分支规则");
+  assert.equal(diffBundle.mergeBase, ancestor);
+  assert.match(diffBundle.files[0].diffText, /\+PR 提议的规则/);
 });
