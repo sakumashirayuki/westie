@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 
 import { parseSseStream } from "../sse";
+import { useAbortableEffect } from "./useAbortableEffect";
 
 export type RunActivityState = "running" | "awaiting_interaction" | "waiting_sub_agents" | "ended";
 
@@ -68,55 +69,37 @@ export function useRunActivity(options: RunActivityOptions = {}) {
   const [activities, setActivities] = useState<
     Map<string, { runId: string; state: RunActivityState }>
   >(new Map());
-  const controllerRef = useRef<AbortController | null>(null);
-  const stoppingRef = useRef(false);
 
-  useEffect(() => {
-    stoppingRef.current = false;
-    void connect(0);
-
-    function handleSnapshot(runs: RunActivitySnapshot[]): void {
-      setActivities((current) => applySnapshot(current, runs));
-    }
-
-    function handleRunState(event: RunStateEvent): void {
-      setActivities((current) => applyRunState(current, event));
-    }
+  useAbortableEffect((signal) => {
+    let retryTimer: number | undefined;
 
     async function connect(attempt: number): Promise<void> {
-      if (stoppingRef.current) return;
-      const controller = new AbortController();
-      controllerRef.current = controller;
       try {
-        const response = await fetcher("/v1/agent/runs:watch", {
-          signal: controller.signal,
-        });
+        const response = await fetcher("/v1/agent/runs:watch", { signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         if (!response.body) throw new Error("no body");
 
         for await (const message of parseSseStream(response.body)) {
+          if (signal.aborted) return;
           if (message.event === "snapshot") {
-            handleSnapshot(parseSnapshot(message.data));
+            const runs = parseSnapshot(message.data);
+            setActivities((current) => applySnapshot(current, runs));
           } else if (message.event === "run.state") {
-            handleRunState(parseRunState(message.data));
+            const event = parseRunState(message.data);
+            setActivities((current) => applyRunState(current, event));
           }
         }
       } catch {
-        if (stoppingRef.current || controller.signal.aborted) return;
-        // 重连：snapshot 由重新连接后的第一段事件流补上。
-        if (attempt < MAX_RECONNECT_ATTEMPTS) {
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, RECONNECT_BACKOFF_MS[attempt])
-          );
-          void connect(attempt + 1);
-        }
+        if (signal.aborted || attempt >= MAX_RECONNECT_ATTEMPTS) return;
+        retryTimer = window.setTimeout(
+          () => void connect(attempt + 1),
+          RECONNECT_BACKOFF_MS[attempt],
+        );
       }
     }
 
-    return () => {
-      stoppingRef.current = true;
-      controllerRef.current?.abort();
-    };
+    void connect(0);
+    return () => window.clearTimeout(retryTimer);
   }, [fetcher]);
 
   return { activities };

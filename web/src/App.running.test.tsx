@@ -190,6 +190,21 @@ describe("App while a run is active", () => {
     expect(screen.getByLabelText("运行中")).toBeTruthy();
   });
 
+  it("cancels an in-flight focus refresh when switching conversations", async () => {
+    await openRunningAlpha();
+    const load = vi.mocked(getConversation);
+    load.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.focus(window);
+    const refresh = load.mock.lastCall!;
+    expect(refresh[0]).toBe("alpha");
+    expect(refresh[1]?.signal?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /^beta.*beta/ }));
+    await waitFor(() => expect(refresh[1]?.signal?.aborted).toBe(true));
+    expect(load.mock.lastCall![0]).toBe("beta");
+    expect(load.mock.lastCall![1]?.signal?.aborted).toBe(false);
+  });
+
   it("deletes an idle conversation while another one is running", async () => {
     await openRunningAlpha();
 

@@ -1,7 +1,8 @@
 import { ChevronLeft } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
+import { useAbortableEffect } from "../hooks/useAbortableEffect";
 import type { ConversationDetail } from "../run-client";
 import { getConversation, HttpRunError } from "../run-client";
 import {
@@ -36,20 +37,20 @@ export function ArchivedConversationDetail() {
   const [conversation, setConversation] = useState<ConversationDetail | null>(null);
   const [error, setError] = useState<string>();
 
-  useEffect(() => {
+  useAbortableEffect((signal) => {
     if (conversationId === undefined) return;
-    const controller = new AbortController();
     setError(undefined);
     setConversation(null);
-    void getConversation(conversationId, { signal: controller.signal })
-      .then((detail) => setConversation(detail))
+    void getConversation(conversationId, { signal })
+      .then((detail) => {
+        if (!signal.aborted) setConversation(detail);
+      })
       .catch((loadError: unknown) => {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         const notFound = loadError instanceof HttpRunError &&
           loadError.status === 404;
         setError(notFound ? "该已归档会话不存在或已被删除。" : "加载会话失败，请重试。");
       });
-    return () => controller.abort();
   }, [conversationId]);
 
   const archivedState = conversation === null

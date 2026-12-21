@@ -250,6 +250,28 @@ describe("useConversationFork", () => {
     expect(result.current.finishDialog).toBeNull();
   });
 
+  it("keeps the new draft when a cancelled summary arrives late", async () => {
+    const { result } = renderFork(idleChildDetail());
+    let resolveOld!: (value: { summary: string }) => void;
+    generateMock.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))
+      .mockResolvedValueOnce({ summary: "新摘要" });
+
+    act(() => result.current.openFinishDialog());
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.generateSummary(); });
+    act(() => result.current.cancelGenerateSummary());
+    expect(generateMock.mock.calls[0]![2]?.signal?.aborted).toBe(true);
+    await act(() => result.current.generateSummary());
+    await act(async () => {
+      resolveOld({ summary: "旧摘要" });
+      await pending;
+    });
+
+    expect(result.current.finishDialog).toMatchObject({
+      summary: "新摘要", generating: false, status: "editing",
+    });
+  });
+
   it("blocks return but allows discard while the summary is generating", async () => {
     const detail = idleChildDetail();
     const { result } = renderFork(detail);

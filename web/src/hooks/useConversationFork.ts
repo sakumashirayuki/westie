@@ -16,6 +16,7 @@ import {
   type ConversationDetail,
   type FinishForkResult,
 } from "../run-client";
+import { useLatestRequest } from "./useLatestRequest";
 
 /** 分叉确认框的状态；`error` 时保留原文，可重试或取消。 */
 export interface ForkDialogState {
@@ -84,18 +85,15 @@ export function useConversationFork({
   const [finishDialog, setFinishDialog] = useState<FinishForkDialogState | null>(
     null,
   );
-  const summaryController = useRef<AbortController | null>(null);
+  const summaryRequest = useLatestRequest();
   const latestDetail = useRef(detail);
   latestDetail.current = detail;
 
   useEffect(() => {
     setForkDialog(null);
     setFinishDialog(null);
-    return () => {
-      summaryController.current?.abort();
-      summaryController.current = null;
-    };
-  }, [detail?.id]);
+    return summaryRequest.cancel;
+  }, [detail?.id, summaryRequest.cancel]);
 
   function isCurrent(dialog: ForkDialogState | FinishForkDialogState): boolean {
     return dialog.conversationId === latestDetail.current?.id;
@@ -203,8 +201,7 @@ export function useConversationFork({
   }
 
   function closeFinishDialog(): void {
-    summaryController.current?.abort();
-    summaryController.current = null;
+    summaryRequest.cancel();
     setFinishDialog((current) =>
       current?.status === "submitting" ? current : null
     );
@@ -220,8 +217,7 @@ export function useConversationFork({
 
   /** 取消正在进行的摘要生成；已生成的草稿与手填内容保持不变。 */
   function cancelGenerateSummary(): void {
-    summaryController.current?.abort();
-    summaryController.current = null;
+    summaryRequest.cancel();
     setFinishDialog((current) =>
       current === null ? current : { ...current, generating: false }
     );
@@ -239,44 +235,31 @@ export function useConversationFork({
     ) {
       return;
     }
-    const controller = new AbortController();
-    summaryController.current = controller;
     setFinishDialog({ ...dialog, generating: true, error: undefined });
-    try {
-      const result = await generateForkSummary(
-        dialog.conversationId,
-        dialog.revision,
-        { signal: controller.signal },
-      );
-      if (summaryController.current !== controller) return;
-      summaryController.current = null;
-      setFinishDialog((latest) =>
-        latest === null
-          ? latest
-          : {
-              ...latest,
-              summary: result.summary,
-              partial: result.partial === true,
-              generating: false,
-              status: "editing",
-              error: undefined,
-            }
-      );
-    } catch (error) {
-      if (summaryController.current !== controller) return;
-      summaryController.current = null;
-      // 生成失败保留原稿，用户可以重试或直接编辑。
-      setFinishDialog((latest) =>
-        latest === null
-          ? latest
-          : {
-              ...latest,
-              generating: false,
-              status: "error",
-              error: summaryErrorMessage(error),
-            }
-      );
-    }
+    await summaryRequest.run(
+      (signal) => generateForkSummary(dialog.conversationId, dialog.revision, { signal }),
+      {
+        onSuccess({ summary, partial }) {
+          setFinishDialog((latest) => latest && {
+            ...latest,
+            summary,
+            partial: partial === true,
+            generating: false,
+            status: "editing",
+            error: undefined,
+          });
+        },
+        onError(error) {
+          // 生成失败保留原稿，用户可以重试或直接编辑。
+          setFinishDialog((latest) => latest && {
+            ...latest,
+            generating: false,
+            status: "error",
+            error: summaryErrorMessage(error),
+          });
+        },
+      },
+    );
   }
 
   function completeFinish(
@@ -328,8 +311,7 @@ export function useConversationFork({
     // 生成中暂停编辑与回传；丢弃不依赖模型结果，先中止请求再提交。
     if (dialog.generating) {
       if (action === "return") return;
-      summaryController.current?.abort();
-      summaryController.current = null;
+      summaryRequest.cancel();
     }
     const summary = dialog.summary.trim();
     if (action === "return" && summary === "") return;

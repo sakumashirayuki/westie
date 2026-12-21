@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { isRootConversation } from "../conversation-tree";
@@ -7,6 +7,7 @@ import {
   HttpRunError,
   type ConversationDetail,
 } from "../run-client";
+import { useAbortableEffect } from "./useAbortableEffect";
 import { redirectPath } from "./useConversationFork";
 import type { useConversationList } from "./useConversationList";
 import type { useConversationRun } from "./useConversationRun";
@@ -35,12 +36,13 @@ export function useConversationLoader(options: ConversationLoaderOptions) {
   // 请求返回时读取当前路由和最新的 run、catalog，避免它们的变化触发重新加载。
   const latest = useRef(options);
   latest.current = options;
-  const revisionRef = useRef<number | undefined>(undefined);
+  // 同一路由下的请求可以并发，切换会话时一起取消并重置版本。
+  const routeRef = useRef<{ signal: AbortSignal; revision?: number } | null>(null);
   const pendingNoticeRef = useRef<string | undefined>(undefined);
 
-  useEffect(() => {
+  useAbortableEffect((signal) => {
     latest.current.run.reset();
-    revisionRef.current = undefined;
+    routeRef.current = { signal };
     setConversation(null);
     setLoading(conversationId !== undefined);
     if (conversationId === undefined) {
@@ -51,32 +53,29 @@ export function useConversationLoader(options: ConversationLoaderOptions) {
     setError(undefined);
     setNotice(pendingNoticeRef.current);
     pendingNoticeRef.current = undefined;
-    const controller = new AbortController();
-    void loadDetail("route", controller.signal).finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
+    void loadDetail("route").finally(() => {
+      if (!signal.aborted) setLoading(false);
     });
-    return () => controller.abort();
   }, [conversationId]);
 
-  async function loadDetail(
-    source: LoadSource,
-    signal?: AbortSignal,
-  ): Promise<ConversationDetail | undefined> {
-    if (conversationId === undefined) return;
+  async function loadDetail(source: LoadSource): Promise<ConversationDetail | undefined> {
+    const route = routeRef.current;
+    if (!route || route.signal.aborted || conversationId === undefined) return;
+    const { signal } = route;
     try {
       const detail = await getConversation(conversationId, { signal });
-      if (signal?.aborted || detail.id !== latest.current.conversationId) return;
+      if (signal.aborted || detail.id !== latest.current.conversationId) return;
 
       // 首次加载和刷新可能乱序返回。只用第一份有效详情初始化页面。
-      const previousRevision = revisionRef.current;
+      const previousRevision = route.revision;
       if (previousRevision !== undefined && detail.revision < previousRevision) return;
-      revisionRef.current = detail.revision;
+      route.revision = detail.revision;
       setConversation(detail);
       if (isRootConversation(detail)) latest.current.catalog.upsert(detail);
       syncRun(detail, source, previousRevision === undefined);
       return detail;
     } catch (error) {
-      if (signal?.aborted || conversationId !== latest.current.conversationId) return;
+      if (signal.aborted || conversationId !== latest.current.conversationId) return;
       if (error instanceof HttpRunError && error.closed) {
         setRedirectNotice(CLOSED_CHILD_NOTICE);
         navigate(redirectPath(error.closed), { replace: true });

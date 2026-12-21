@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import {
   HttpRunError,
@@ -6,6 +6,7 @@ import {
   type ConversationDetail,
   type ConversationSummary,
 } from "../run-client";
+import { useAbortableEffect } from "./useAbortableEffect";
 
 export type ConversationListStatus =
   | "loading"
@@ -27,11 +28,11 @@ export function useConversationList(archived = false) {
     nextCursor: null,
   });
 
-  const loadPage = useCallback(async (
-    cursor: string | undefined,
-    signal: AbortSignal,
-    replace: boolean,
-  ) => {
+  // 首屏、刷新和分页属于同一个列表，离开列表时一起取消。
+  const listSignal = useRef<AbortSignal | null>(null);
+  const loadPage = useCallback(async (cursor?: string) => {
+    const signal = listSignal.current;
+    if (!signal || signal.aborted) return;
     setState((current) => ({
       ...current,
       status: cursor === undefined ? "loading" : "loading-more",
@@ -39,11 +40,12 @@ export function useConversationList(archived = false) {
     }));
     try {
       const page = await listConversations({ cursor, archived, signal });
+      if (signal.aborted) return;
       const visibleItems = page.items.filter(
         (conversation) => !removedIdsRef.current.has(conversation.id),
       );
       setConversations((current) =>
-        replace
+        cursor === undefined
           ? visibleItems
           : mergeConversationSummaries(current, visibleItems)
       );
@@ -59,23 +61,20 @@ export function useConversationList(archived = false) {
             : "加载会话列表失败，请重试。",
       }));
     }
-  }, []);
+  }, [archived]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void loadPage(undefined, controller.signal, true);
-    return () => controller.abort();
+  useAbortableEffect((signal) => {
+    listSignal.current = signal;
+    void loadPage();
   }, [loadPage]);
 
   const refresh = useCallback(() => {
-    const controller = new AbortController();
-    void loadPage(undefined, controller.signal, true);
+    void loadPage();
   }, [loadPage]);
 
   const loadMore = useCallback(() => {
     if (state.nextCursor === null || state.status === "loading-more") return;
-    const controller = new AbortController();
-    void loadPage(state.nextCursor, controller.signal, false);
+    void loadPage(state.nextCursor);
   }, [loadPage, state.nextCursor, state.status]);
 
   const upsert = useCallback((conversation: ConversationDetail) => {
