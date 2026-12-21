@@ -13,6 +13,10 @@ import {
   SteeringQueueFullError,
 } from "../domain/conversation.js";
 import {
+  ConversationArchivingError,
+  ConversationNotRootError,
+} from "../domain/conversation-fork.js";
+import {
   MAX_PENDING_STEERING_MESSAGES,
   MAX_STEERING_MESSAGE_BYTES,
   ProtocolError,
@@ -141,12 +145,21 @@ export class LarkMessageRouter {
         createdAt: this.#options.now?.() ?? new Date().toISOString(),
       });
     } catch (error) {
-      // 落库失败一律还码，用户可用原码重试；会话已删除时给出明确提示。
+      // 绑定失败时恢复原码。
       this.#options.tokenStore.restore(consumedEntry);
       if (error instanceof ConversationNotFoundError) {
         await this.#reply(
           context.chatId,
           "原会话已不存在，请在 Westie 重新选择会话生成绑定码。",
+          context.messageId,
+          "conversation-gone",
+        );
+        return;
+      }
+      if (error instanceof ConversationNotRootError) {
+        await this.#reply(
+          context.chatId,
+          "飞书单聊仅支持绑定根会话，请在 Westie 侧栏重新生成绑定码。",
           context.messageId,
           "conversation-gone",
         );
@@ -260,6 +273,16 @@ export class LarkMessageRouter {
             "原会话已不存在，绑定已失效，请在 Westie 重新绑定。",
             context.messageId,
             "conversation-gone",
+          );
+          return;
+        }
+        if (error instanceof ConversationArchivingError) {
+          // 该根正在归档：目录可能已被清理，让用户稍后重试而不是排队。
+          await this.#reply(
+            context.chatId,
+            "该会话正在归档，暂时不能发起任务，请稍后重试。",
+            context.messageId,
+            "conversation-archiving",
           );
           return;
         }

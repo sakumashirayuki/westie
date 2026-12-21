@@ -10,6 +10,7 @@ import {
 } from "./conversation-state";
 import { emptyRunUsageTotals, type AgentEvent } from "./events";
 import type { ConversationDetail } from "./run-client";
+import { buildThreadItems } from "./conversation-tree";
 import { selectPendingInteractions } from "./pending-interactions";
 
 type ReducerEvent = AgentEvent;
@@ -33,6 +34,12 @@ describe("conversationReducer", () => {
       workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
       archived: false,
       usage: emptyRunUsageTotals(),
+      fork: null,
+      chain: [{ id: "conversation-1", title: "project", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [
         persistedTurn("completed", "run-1", timestamp, "Answer", undefined, [
           { seq: 4, content: "先跑测试" },
@@ -64,6 +71,12 @@ describe("conversationReducer", () => {
       workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
       archived: false,
       usage: emptyRunUsageTotals(),
+      fork: null,
+      chain: [{ id: "conversation-1", title: "project", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [
         persistedTurn("completed", "run-completed", timestamp, "Answer"),
         persistedTurn("failed", "run-failed", timestamp, undefined, {
@@ -210,12 +223,14 @@ function persistedTurn(
     userMessage: `Question ${runId}`,
     ...(assistantMessage === undefined ? {} : { assistantMessage }),
     status,
+    openingSeq: 1,
     createdAt: timestamp,
     updatedAt: timestamp,
     runs: [{
       id: runId,
       attempt: 1,
       status,
+      firstSeq: 1,
       createdAt: timestamp,
       updatedAt: timestamp,
       ...(error === undefined ? {} : { error }),
@@ -259,6 +274,12 @@ describe("conversation usage", () => {
         outputTokens: 40,
         reasoningTokens: 0,
       },
+      fork: null,
+      chain: [{ id: "conversation-1", title: "project", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [],
     };
 
@@ -527,6 +548,12 @@ describe("conversationReducer with sub agent events", () => {
       workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
       archived: false,
       usage: emptyRunUsageTotals(),
+      fork: null,
+      chain: [{ id: "conversation-1", title: "project", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [
         persistedTurn("completed", "run-1", timestamp, "Answer", undefined, [], [
           {
@@ -591,6 +618,12 @@ describe("conversationReducer with sub agent events", () => {
       workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
       archived: false,
       usage: usageCalls(12),
+      fork: null,
+      chain: [{ id: "conversation-1", title: "project", forkSeq: null }],
+      inherited: [],
+      returns: [],
+      anchors: [],
+      defaultForkSeq: null,
       turns: [persistedTurn("completed", "run-usage", "2026-01-01T00:00:00.000Z")],
     };
     conversation.turns[0]!.runs[0]!.status = "running";
@@ -621,5 +654,42 @@ describe("conversationReducer with sub agent events", () => {
       runId: "run-usage", type: "run.cancelled", data: { usage: usageCalls(9) },
     }) });
     expect(state.usage.calls).toBe(16);
+  });
+});
+
+describe("hydrateConversation run positions", () => {
+  it("keeps a retried turn at its original opening and displays the latest run", () => {
+    const timestamp = "2026-07-28T00:00:00.000Z";
+    const failed = persistedTurn("failed", "run-1", timestamp);
+    const retried = persistedTurn("failed", "run-2", timestamp);
+    retried.runs[0]!.attempt = 2;
+    retried.runs[0]!.firstSeq = 7;
+    const conversation: ConversationDetail = {
+      id: "conversation-1",
+      revision: 4,
+      executionMode: "workspace_sandbox",
+      title: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      workspace: { name: "project", canonicalPath: "/workspace/project" },
+      project: null,
+      workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
+      archived: false,
+      usage: emptyRunUsageTotals(),
+      fork: null,
+      chain: [{ id: "conversation-1", title: "project", forkSeq: null }],
+      inherited: [],
+      returns: [{ seq: 4, summary: "between attempts" }],
+      anchors: [],
+      defaultForkSeq: null,
+      turns: [{ ...failed, runs: [failed.runs[0]!, retried.runs[0]!] }],
+    };
+
+    const state = hydrateConversation(conversation);
+
+    expect(buildThreadItems(state.turns, conversation.returns)).toMatchObject([
+      { kind: "turn", seq: 1, turn: { run: { runId: "run-2" } } },
+      { kind: "return", seq: 4 },
+    ]);
   });
 });

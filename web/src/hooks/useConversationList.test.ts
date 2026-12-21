@@ -407,6 +407,28 @@ describe("useConversationRename missing conversation", () => {
   });
 });
 
+it("cancels both pagination and refresh when leaving the conversation list", async () => {
+  const list = vi.mocked(listConversations);
+  list.mockResolvedValueOnce({ items: [], nextCursor: "page-2" });
+  const { result, unmount } = renderHook(() => useConversationList());
+  await waitFor(() => expect(result.current.state.status).toBe("ready"));
+
+  list.mockImplementationOnce(() => new Promise(() => {}))
+    .mockImplementationOnce(() => new Promise(() => {}));
+  act(() => result.current.loadMore());
+  const paging = list.mock.lastCall?.[0];
+  expect(paging?.cursor).toBe("page-2");
+  act(() => result.current.refresh());
+  const refresh = list.mock.lastCall?.[0];
+  expect(refresh?.cursor).toBeUndefined();
+  expect(paging?.signal?.aborted).toBe(false);
+  expect(refresh?.signal?.aborted).toBe(false);
+
+  unmount();
+  expect(paging?.signal?.aborted).toBe(true);
+  expect(refresh?.signal?.aborted).toBe(true);
+});
+
 describe("useConversationList.setLarkBound", () => {
   it("updates only the target badge and preserves the list order", async () => {
     const a = {

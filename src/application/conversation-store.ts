@@ -9,6 +9,12 @@ import type {
   SubAgentRunStatus,
   SubAgentRunView,
 } from "../domain/conversation.js";
+import type {
+  ConversationChainEntry,
+  ConversationFinishAction,
+  ConversationFinishResult,
+  ConversationForkView,
+} from "../domain/conversation-fork.js";
 
 export const MAX_RUN_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 /** 压缩器和存储层共用的摘要 UTF-8 字节上限。 */
@@ -122,6 +128,37 @@ export interface ConversationListQuery {
   readonly archived?: boolean;
 }
 
+/** 创建子会话的参数；父级、目录、执行模式与压缩继承都由存储层从父会话读取。 */
+export interface CreateConversationForkCommand {
+  readonly parentId: string;
+  /** 父会话可见历史中包含在快照内的最后一个序号。 */
+  readonly forkSeq: number;
+  /** 子会话初始标题；省略时由锚点预览文本推导。 */
+  readonly title?: string;
+}
+
+/** 结束子会话：回传需带最终文本，丢弃禁止携带文本。 */
+export interface FinishConversationForkCommand {
+  readonly conversationId: string;
+  /** 子会话详情版本；不一致说明期间有新消息或新子节点。 */
+  readonly revision: number;
+  readonly action: ConversationFinishAction;
+  readonly summary?: string;
+}
+
+/** 一层自己的可见条目；`seq` 与转录、回传共用同一序号空间。 */
+export interface LocalTranscriptEntry {
+  readonly seq: number;
+  readonly message: TranscriptMessage;
+}
+
+export interface LocalTranscript {
+  /** 完整模型历史中本层之前的条目数，包含继承的已排定回传。 */
+  readonly inheritedCount: number;
+  /** 本层的原始转录和已排定回传，按序号升序。 */
+  readonly entries: readonly LocalTranscriptEntry[];
+}
+
 export interface ConversationStore {
   createConversation(
     canonicalWorkspaceRoot: string,
@@ -132,6 +169,28 @@ export interface ConversationStore {
   /** 创建会话、写入项目归属并把 worktree 操作标记为 `completed`，三者同一事务。 */
   createWorktreeConversation(commit: WorktreeConversationCommit): ConversationView;
   getConversation(conversationId: string): ConversationView;
+  /**
+   * 从父会话的可见历史创建子会话：插入普通会话、`conversation_forks` 行，并复制
+   * 覆盖范围不超过分叉点的压缩记录。同一事务内校验父会话可访问、未归档、没有
+   * 开放子节点、锚点可选。返回新会话 ID。
+   */
+  createFork(command: CreateConversationForkCommand): string;
+  /**
+   * 结束子会话：回传或丢弃、回收子会话数据、递增父会话版本。父侧空闲时立即给回传
+   * 分配序号，运行中留空等待收尾结算。重复结束返回已保存的结果。
+   */
+  finishFork(command: FinishConversationForkCommand): ConversationFinishResult;
+  /** 会话作为子节点的关系；根会话返回 null。 */
+  findFork(conversationId: string): ConversationForkView | null;
+  /**
+   * 已结束子会话的最近可访问上级；沿父链跳过同样已结束的祖先。根已被删除或
+   * 会话不存在时返回 undefined，调用方按 404 处理。
+   */
+  readForkRedirect(
+    conversationId: string,
+  ): { readonly id: string; readonly archived: boolean } | undefined;
+  /** 根到最深开放叶的路径；会话不存在时抛 `ConversationNotFoundError`。 */
+  readConversationChain(conversationId: string): readonly ConversationChainEntry[];
   /**
    * 回填项目归属。只在该会话两列仍为 NULL 时写入，不改变 `revision`、
    * `updated_at`、标题或运行状态；已被其它请求回填时返回 false。
@@ -211,6 +270,7 @@ export interface ConversationStore {
   loadConversationTranscript(
     conversationId: string,
   ): readonly TranscriptMessage[];
+  readLocalTranscript(conversationId: string): LocalTranscript;
   loadConversationCompactions(
     conversationId: string,
   ): readonly RunContextCompaction[];

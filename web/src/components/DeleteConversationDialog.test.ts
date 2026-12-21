@@ -39,6 +39,17 @@ describe("DeleteConversationDialog", () => {
     expect(html).toContain("确认删除");
   });
 
+  it("lists the deletion scope of a root conversation", () => {
+    const html = render({ conversation, status: "confirming" });
+
+    // 删除以根会话为单位：消息、附件、回传与已结束子会话都要在确认框里出现。
+    expect(html).toContain("根会话");
+    expect(html).toContain("全部消息、插话与 Run 记录");
+    expect(html).toContain("图片附件");
+    expect(html).toContain("子会话回传摘要");
+    expect(html).toContain("已结束的子会话记录");
+  });
+
   it("locks actions while submitting and retains retryable errors", () => {
     const submitting = render({ conversation, status: "submitting" });
     expect(submitting).toContain("正在删除…");

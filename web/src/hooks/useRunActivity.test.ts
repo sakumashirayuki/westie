@@ -74,6 +74,25 @@ describe("useRunActivity SSE integration", () => {
     unmount();
   });
 
+  it("shares a signal across retries and cancels the pending retry on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new Error("offline"));
+      const { unmount } = renderHook(() => useRunActivity({ fetch: fetcher }));
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      const signal = fetcher.mock.calls[0]![1]?.signal;
+      expect(signal?.aborted).toBe(false);
+      expect(fetcher.mock.calls[1]![1]?.signal).toBe(signal);
+      unmount();
+      expect(signal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows waiting_sub_agents in the sidebar activity", async () => {
     const fetcher = vi.fn(async () => new Response(streamOf([
       `event: snapshot\ndata: ${JSON.stringify({ runs: [{ conversationId: "c1", runId: "r1", state: "waiting_sub_agents", startedAt: "now" }] })}\n\n`,

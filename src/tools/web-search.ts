@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { createTimeoutSignal } from "../timeout-signal.js";
 import { defineTool, type Tool } from "../tools.js";
 
 const TAVILY_SEARCH_URL = "https://api.tavily.com/search";
@@ -43,52 +44,43 @@ export function createWebSearchTool(
       return { query };
     },
     async execute({ query }, context) {
-      const timeoutController = new AbortController();
-      const timeout = setTimeout(
-        () => timeoutController.abort(
-          new DOMException("Tavily search timed out.", "TimeoutError"),
-        ),
+      using timeout = createTimeoutSignal(
+        context.signal,
         timeoutMs,
+        new DOMException("Tavily search timed out.", "TimeoutError"),
       );
-      const signal = context.signal === undefined
-        ? timeoutController.signal
-        : AbortSignal.any([context.signal, timeoutController.signal]);
-      try {
-        const response = await fetchRequest(TAVILY_SEARCH_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            query,
-            search_depth: "basic",
-            max_results: MAX_RESULTS,
-            include_answer: false,
-          }),
-          signal,
-        });
+      const response = await fetchRequest(TAVILY_SEARCH_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          query,
+          search_depth: "basic",
+          max_results: MAX_RESULTS,
+          include_answer: false,
+        }),
+        signal: timeout.signal,
+      });
 
-        if (!response.ok) {
-          throw new Error(`Tavily search failed with HTTP ${response.status}.`);
-        }
-
-        const parsed = tavilyResponseSchema.safeParse(await response.json());
-        if (!parsed.success) {
-          throw new Error("Tavily returned an invalid search response.");
-        }
-
-        return {
-          results: parsed.data.results.slice(0, MAX_RESULTS).map((result) => ({
-            title: result.title,
-            url: result.url,
-            content: result.content,
-            score: result.score,
-          })),
-        };
-      } finally {
-        clearTimeout(timeout);
+      if (!response.ok) {
+        throw new Error(`Tavily search failed with HTTP ${response.status}.`);
       }
+
+      const parsed = tavilyResponseSchema.safeParse(await response.json());
+      if (!parsed.success) {
+        throw new Error("Tavily returned an invalid search response.");
+      }
+
+      return {
+        results: parsed.data.results.slice(0, MAX_RESULTS).map((result) => ({
+          title: result.title,
+          url: result.url,
+          content: result.content,
+          score: result.score,
+        })),
+      };
     },
   });
 }

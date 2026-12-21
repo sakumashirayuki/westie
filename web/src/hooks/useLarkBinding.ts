@@ -8,6 +8,7 @@ import {
   type ConversationSummary,
   type IssuedLarkBindingCode,
 } from "../run-client";
+import { useAbortableEffect } from "./useAbortableEffect";
 
 export type LarkBindingState =
   | { status: "loading" }
@@ -76,18 +77,13 @@ export function useLarkBinding(
   optionsRef.current = options;
 
   // 进入页面时读取一次飞书能力，决定行菜单是否显示「绑定飞书单聊」入口。
-  // 放在 useEffect 中，避免重渲染重复请求；卸载后不再落地状态。
-  useEffect(() => {
-    let cancelled = false;
-    getLarkCapability().then(
+  useAbortableEffect((signal) => {
+    void getLarkCapability({ signal }).then(
       (capability) => {
-        if (!cancelled) setCapabilityEnabled(capability.enabled);
+        if (!signal.aborted) setCapabilityEnabled(capability.enabled);
       },
       () => {},
     );
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   // 打开弹窗时查询目标会话的绑定状态。

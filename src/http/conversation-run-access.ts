@@ -1,12 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { ConversationService } from "../application/conversation-service.js";
+import type { ConversationView } from "../domain/conversation.js";
+import { writeConversationAccessError } from "./conversation-fork-errors.js";
 import {
-  ConversationNotFoundError,
-  type ConversationView,
-} from "../domain/conversation.js";
-import {
-  writeConversationNotFound,
   writeFullAccessRequiresLoopback,
   writeUntrustedFullAccessOrigin,
 } from "./http-response.js";
@@ -31,10 +28,7 @@ export async function getAccessibleRunConversation(
       conversationId,
     );
   } catch (error) {
-    if (error instanceof ConversationNotFoundError) {
-      writeConversationNotFound(response);
-      return;
-    }
+    if (writeConversationAccessError(response, error)) return;
     throw error;
   }
 

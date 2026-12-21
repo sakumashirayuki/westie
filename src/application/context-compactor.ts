@@ -1,16 +1,14 @@
-import { omitAttachmentImages } from "./attachment-collector.js";
 import type { LlmProvider } from "../provider-protocol.js";
 import type { RecordSummaryUsage } from "../run-usage.js";
 import {
   isCompleteToolBatch,
-  serializeTranscriptMessage,
   type TranscriptMessage,
 } from "../transcript.js";
 import {
   MAX_CONTEXT_SUMMARY_BYTES,
   type RunContextCompaction,
 } from "./conversation-store.js";
-import { generateProviderSummary } from "./summary-request.js";
+import { buildSummarySource, generateProviderSummary } from "./summary-request.js";
 
 export { MAX_CONTEXT_SUMMARY_BYTES } from "./conversation-store.js";
 
@@ -232,16 +230,11 @@ export class ContextCompactor {
     newSourceMessages: readonly TranscriptMessage[],
     signal?: AbortSignal,
   ): Promise<string> {
-    const source = [
-      ...(this.#adopted === undefined
-        ? []
-        : [`<previous_summary>\n${this.#adopted.summary}\n</previous_summary>`]),
-      "<history>",
-      "本次新增历史（JSON Lines）：",
-      ...newSourceMessages.map(serializeHistoryLine),
-      "</history>",
-      SUMMARY_TASK_REMINDER,
-    ].join("\n\n");
+    const source = buildSummarySource({
+      previousSummary: this.#adopted?.summary,
+      history: newSourceMessages,
+      reminder: SUMMARY_TASK_REMINDER,
+    });
     const { summary, usage } = await generateProviderSummary({
       provider: this.#provider,
       systemPrompt: summarySystemPrompt(this.#summaryMaxOutputTokens),
@@ -259,14 +252,6 @@ export class ContextCompactor {
     assertSummaryHeadings(summary);
     return summary;
   }
-}
-
-// JSON 里 "/" 可以写成 "\/"，转义后消息正文里的 </history> 不会提前闭合边界。
-function serializeHistoryLine(message: TranscriptMessage): string {
-  return serializeTranscriptMessage(omitAttachmentImages(message)).replaceAll(
-    "</history>",
-    "<\\/history>",
-  );
 }
 
 function assertSummaryHeadings(summary: string): void {

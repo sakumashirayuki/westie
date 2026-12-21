@@ -19,6 +19,11 @@ export interface ConversationTurnState {
   id: string;
   /** 归属会话 ID，用于拼接附件原图地址。 */
   conversationId: string;
+  /**
+   * 该轮开场消息在会话可见历史中的序号，用于把回传卡片与轮次按序归并。
+   * 本地刚提交、还没落库的轮次没有序号，界面把它排在已落库内容之后。
+   */
+  openingSeq?: number;
   userMessage: string;
   /** 用户消息的图片附件，按上传顺序；本地发送的消息使用预览地址。 */
   attachments: ConversationAttachment[];
@@ -48,6 +53,8 @@ export type ConversationAction =
   | { type: "reset" }
   /** 根据接口返回的会话详情，恢复各轮对话、父子 Run 和累计用量。 */
   | { type: "hydrate"; conversation: ConversationDetail }
+  /** 将同一会话的服务端元数据合并到实时状态，不清空草稿或流式内容。 */
+  | { type: "mergeDetail"; conversation: ConversationDetail }
   | {
       type: "restoreTurn";
       turnId: string;
@@ -129,6 +136,9 @@ export function conversationReducer(
   if (action.type === "reset") return initialConversationState;
   if (action.type === "hydrate") {
     return hydrateConversation(action.conversation);
+  }
+  if (action.type === "mergeDetail") {
+    return mergeConversationDetail(state, action.conversation);
   }
   if (action.type === "restoreTurn") {
     const restored = hydrateTurn(action.turn, action.conversationId);
@@ -221,6 +231,25 @@ export function conversationReducer(
       ? { activeTurnId: state.activeTurnId }
       : {}),
   };
+}
+
+function mergeConversationDetail(
+  state: ConversationState,
+  conversation: ConversationDetail,
+): ConversationState {
+  const saved = hydrateConversation(conversation);
+  const byRun = new Map(state.turns.map((turn) => [turn.run.runId, turn]));
+  const turns = saved.turns.map((turn) => {
+    const local = turn.run.runId === undefined ? undefined : byRun.get(turn.run.runId);
+    if (local === undefined || local.run.status !== turn.run.status) return turn;
+    // 实时轮次使用临时 ID，按 Run 匹配以保留本窗口的过程记录和展开状态。
+    return { ...local, openingSeq: turn.openingSeq };
+  });
+  // 未受理的提交只存在于本窗口，保留错误提示与重试对应的临时轮次。
+  for (const turn of state.turns) {
+    if (turn.run.runId === undefined && turn.run.status === "error") turns.push(turn);
+  }
+  return { ...saved, turns };
 }
 
 function applySnapshotInteractions(
@@ -382,6 +411,7 @@ function hydrateTurn(
   conversationId: string,
 ): ConversationTurnState {
   const attachments = turn.attachments ?? [];
+  const openingSeq = turn.openingSeq;
   const run = turn.runs.at(-1);
   const answer = turn.assistantMessage ?? "";
   const answerStatus = answer === "" ? "idle" : "completed";
@@ -389,6 +419,7 @@ function hydrateTurn(
     return {
       id: turn.id,
       conversationId,
+      openingSeq,
       userMessage: turn.userMessage,
       attachments,
       run: { ...initialRunState },
@@ -400,6 +431,7 @@ function hydrateTurn(
     return {
       id: turn.id,
       conversationId,
+      openingSeq,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
@@ -420,6 +452,7 @@ function hydrateTurn(
     return {
       id: turn.id,
       conversationId,
+      openingSeq,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: cancelRunningSubAgents(hydrateSubAgentRuns(run.subAgentRuns)),
@@ -442,6 +475,7 @@ function hydrateTurn(
     return {
       id: turn.id,
       conversationId,
+      openingSeq,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
@@ -461,6 +495,7 @@ function hydrateTurn(
   return {
     id: turn.id,
     conversationId,
+    openingSeq,
     userMessage: turn.userMessage,
     attachments,
     subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),

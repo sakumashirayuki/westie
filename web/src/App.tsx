@@ -9,20 +9,20 @@ import {
 
 import { ProjectOpenDialog } from "./components/ProjectOpenDialog";
 import { ConversationComposer } from "./components/ConversationComposer";
+import { ConversationHistoryPanel } from "./components/ConversationHistoryPanel";
 import { ConversationSidebarPanel } from "./components/ConversationSidebarPanel";
-import { ConversationTurn } from "./components/ConversationTurn";
 import { FeishuBindingDialog } from "./components/FeishuBindingDialog";
-import { ScrollToBottomArea } from "./components/ScrollToBottomArea";
 import { McpSettingsDialog } from "./components/McpSettingsDialog";
 import { PendingInteractionDock } from "./components/PendingInteractionDock";
-import { SubAgentDrawer } from "./components/SubAgentDrawer";
-import { UsageSummary } from "./components/UsageSummary";
 import { WorkspacePanel } from "./components/WorkspacePanel";
-import { surfaceClasses } from "./components/view-styles";
-import { subAgentDescription } from "./conversation-state";
+import { conversationRootId, isRootConversation } from "./conversation-tree";
 import { useConversationList } from "./hooks/useConversationList";
 import { useConversationLoader } from "./hooks/useConversationLoader";
 import { useConversationRun } from "./hooks/useConversationRun";
+import {
+  broadcastConversationChanged,
+  useConversationSync,
+} from "./hooks/useConversationSync";
 import { useRunActivity } from "./hooks/useRunActivity";
 import { useMcpSettings } from "./hooks/useMcpSettings";
 import { useProjectOpen } from "./hooks/useProjectOpen";
@@ -54,8 +54,18 @@ function ConversationPage() {
   const { conversationId } = useParams();
   const navigate = useNavigate();
   const catalog = useConversationList();
-  const run = useConversationRun(catalog.refresh);
+  const run = useConversationRun(
+    () => {
+      catalog.refresh();
+      void loader.refreshDetail();
+    },
+    () => void loader.refreshDetail(),
+  );
   const loader = useConversationLoader({ conversationId, run, catalog });
+  const { conversation } = loader;
+  const rootId = conversationRootId(conversation, conversationId);
+  useConversationSync({ rootId, onRefresh: loader.reload });
+
   const runActivity = useRunActivity();
   const mcp = useMcpSettings();
   // 删除确认弹窗开合由侧栏容器持有，这里同步一份用于禁用项目打开等操作。
@@ -70,15 +80,6 @@ function ConversationPage() {
     isBlocked: () => deletionOpen,
     onOpened: (conversation) => switchTo(conversation),
   });
-  /** 打开的子 Run 抽屉；同一时间只开一个。 */
-  const [openSubAgent, setOpenSubAgent] =
-    useState<{ turnId: string; toolCallId: string } | null>(null);
-  const openSubAgentTurn = openSubAgent === null
-    ? undefined
-    : run.state.turns.find((turn) => turn.id === openSubAgent.turnId);
-  const openSubAgentRun = openSubAgent === null
-    ? undefined
-    : openSubAgentTurn?.subAgentRuns[openSubAgent.toolCallId];
 
   /** 打开新项目或删掉当前会话后，把页面切到给定会话（null 即首页）。 */
   function switchTo(detail: ConversationDetail | null): void {
@@ -89,7 +90,8 @@ function ConversationPage() {
       navigate("/", { replace: true });
       return;
     }
-    catalog.upsert(detail);
+    // 只有根会话属于侧栏条目；切到子会话时由根条目保持选中。
+    if (isRootConversation(detail)) catalog.upsert(detail);
     run.hydrate(detail);
     navigate(`/conversations/${encodeURIComponent(detail.id)}`);
   }
@@ -102,7 +104,6 @@ function ConversationPage() {
     navigate(`/conversations/${encodeURIComponent(id)}`);
   }
 
-  const { conversation } = loader;
   // 切换、新建会话都不受当前 Run 限制；打开项目与删除彼此独占。
   const projectDialogOpen = projectOpen.state.status !== "closed";
   const busy = projectDialogOpen || deletionOpen;
@@ -113,7 +114,7 @@ function ConversationPage() {
         <div className="grid min-h-0 w-full flex-1 grid-cols-[270px_minmax(0,1fr)] items-stretch gap-[18px] min-[1120px]:grid-cols-[300px_minmax(0,1fr)] max-[760px]:grid-cols-1">
           <ConversationSidebarPanel
             catalog={catalog}
-            selectedId={conversationId}
+            selectedId={rootId}
             onSelect={selectConversation}
             isOperationBlocked={() => projectDialogOpen}
             onDeletionDialogChange={setDeletionOpen}
@@ -147,59 +148,22 @@ function ConversationPage() {
             }}
           />
           <div className="flex min-h-0 min-w-0 flex-col">
-            <ScrollToBottomArea>
-              {loader.error !== undefined && (
-                <div
-                  className={`${surfaceClasses} mb-[18px] rounded-[18px] border-[#e1b9b4] p-[18px] text-sm text-[#a33d35] max-[600px]:rounded-[14px]`}
-                  role="alert"
-                >
-                  {loader.error}
-                </div>
-              )}
-              {loader.loading && (
-                <div
-                  className={`${surfaceClasses} mb-[18px] rounded-[18px] p-[18px] text-sm text-[#69736d] max-[600px]:rounded-[14px]`}
-                >
-                  正在恢复会话…
-                </div>
-              )}
-
+            <ConversationHistoryPanel
+              loader={loader}
+              run={run}
+              onNavigate={selectConversation}
+              onConversationChanged={(changedRootId) => {
+                broadcastConversationChanged(changedRootId);
+                catalog.refresh();
+              }}
+            >
               <WorkspacePanel
                 conversation={conversation}
                 openingDisabled={busy}
                 opening={projectOpen.state.status === "submitting"}
                 onOpenProject={() => void projectOpen.inspectDirectory()}
               />
-
-              {run.state.usage.calls > 0 && (
-                <UsageSummary
-                  usage={run.state.usage}
-                  scope="conversation"
-                  className={`${surfaceClasses} mb-[18px] rounded-[18px] px-[18px] py-3 max-[600px]:rounded-[14px]`}
-                />
-              )}
-
-              {run.state.turns.length > 0 && (
-                <section
-                  className="mb-[18px] space-y-[18px]"
-                  aria-label="对话记录"
-                >
-                  {run.state.turns.map((turn, index) => (
-                    <ConversationTurn
-                      key={turn.id}
-                      turn={turn}
-                      number={index + 1}
-                      interactionRequests={run.interactionRequests}
-                      onRespond={run.respond}
-                      onSelectFile={run.selectFile}
-                        onOpenSubAgent={(toolCallId) =>
-                        setOpenSubAgent({ turnId: turn.id, toolCallId })}
-                        onStopSubAgent={(toolCallId) => run.stopSubAgent(toolCallId)}
-                    />
-                  ))}
-                </section>
-              )}
-            </ScrollToBottomArea>
+            </ConversationHistoryPanel>
 
             <ProjectOpenDialog
               state={projectOpen.state}
@@ -228,23 +192,6 @@ function ConversationPage() {
               onSave={() => void mcp.save()}
             />
 
-            {openSubAgent !== null &&
-              openSubAgentTurn !== undefined &&
-              openSubAgentRun !== undefined && (
-                <SubAgentDrawer
-                  description={subAgentDescription(
-                    openSubAgentTurn,
-                    openSubAgent.toolCallId,
-                  )}
-                  run={openSubAgentRun}
-                  canRespond={openSubAgentTurn.run.status === "running"}
-                  interactionRequests={run.interactionRequests}
-                  onRespond={run.respond}
-                  onSelectFile={run.selectFile}
-                  onClose={() => setOpenSubAgent(null)}
-                  onStop={() => run.stopSubAgent(openSubAgent.toolCallId)}
-                />
-              )}
             {run.subAgentStopError !== undefined && (
               <p className="mb-2.5 rounded-[9px] border border-[#e1b9b4] bg-[#fff5f3] px-3 py-2 text-xs text-[#a33d35]" role="alert">
                 {run.subAgentStopError}

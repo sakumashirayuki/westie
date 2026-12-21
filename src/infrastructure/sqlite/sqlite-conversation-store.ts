@@ -17,6 +17,9 @@ import {
   type BegunConversationRun,
   type ConversationListQuery,
   type ConversationStore,
+  type LocalTranscript,
+  type CreateConversationForkCommand,
+  type FinishConversationForkCommand,
   type RunContextCompaction,
   type StoredRunUsage,
   type StoredWorkspaceKind,
@@ -40,6 +43,34 @@ import {
   type SubAgentRunView,
 } from "../../domain/conversation.js";
 import {
+  ConversationHasOpenChildError,
+  ConversationNotRootError,
+  type ConversationFinishResult,
+  type ConversationForkView,
+  type ConversationChainEntry,
+} from "../../domain/conversation-fork.js";
+import {
+  insertForkConversation,
+  closeForkConversation,
+} from "./conversation-fork-writes.js";
+import {
+  assertForkOpen,
+  isSeqVisible,
+  readConversationAnchors,
+  readForkRedirect,
+  readLocalTranscript,
+  readConversationChain,
+  readForkRow,
+  readInheritedMessages,
+  readOpenChildId,
+  readVisibleReturns,
+  readVisibleTranscript,
+} from "./conversation-forks.js";
+import {
+  nextConversationSeq,
+  settlePendingReturns,
+} from "./conversation-seq.js";
+import {
   insertContextCompactions,
   readConversationCompactions,
   validateRunContextCompactions,
@@ -52,7 +83,6 @@ import {
   readConversationSummaryRow,
   mapRunRow,
   mapSteeringMessageRow,
-  mapTranscriptMessageRow,
   mapTurnRow,
   readConversationRow,
   readRunRow,
@@ -276,6 +306,9 @@ export class SQLiteConversationStore implements ConversationStore {
     );
     const subAgentRuns = this.#subAgentRuns.listByConversation(conversationId);
     const attachmentsByTurn = this.listTurnAttachments(conversationId);
+    const firstSeqsByRun = this.#readRunFirstSeqs(conversationId);
+    const anchors = readConversationAnchors(this.database, conversationId);
+    const forkRow = readForkRow(this.database, conversationId);
 
     return {
       id: conversation.id,
@@ -298,6 +331,22 @@ export class SQLiteConversationStore implements ConversationStore {
       createdAt: conversation.createdAt,
       updatedAt: conversation.updatedAt,
       usage: sumRunUsageTotals(usageByRun.values()),
+      fork: forkRow === null
+        ? null
+        : {
+            parentId: forkRow.parentId,
+            forkSeq: forkRow.forkSeq,
+            state: forkRow.state,
+          },
+      chain: readConversationChain(this.database, conversationId),
+      inherited: readInheritedMessages(this.database, conversationId),
+      returns: readVisibleReturns(this.database, conversationId),
+      anchors,
+      defaultForkSeq: this.#readDefaultForkSeq(
+        conversation.activeRunId,
+        conversationId,
+        anchors,
+      ),
       turns: turns.map((turn) => {
         const runs = runsByTurn.get(turn.id) ?? [];
         const completedRun = findLatestCompletedRun(runs);
@@ -305,6 +354,7 @@ export class SQLiteConversationStore implements ConversationStore {
         return {
           id: turn.id,
           userMessage: turn.userMessage,
+          openingSeq: turn.openingSeq,
           ...(attachments === undefined
             ? {}
             : { attachments }),
@@ -319,6 +369,7 @@ export class SQLiteConversationStore implements ConversationStore {
             id: run.id,
             attempt: run.attempt,
             status: run.status,
+            firstSeq: firstSeqsByRun.get(run.id) ?? null,
             ...(run.errorCode === null || run.errorMessage === null
               ? {}
               : {
@@ -338,8 +389,101 @@ export class SQLiteConversationStore implements ConversationStore {
     };
   }
 
+  /**
+   * 查询每个 Run 写入的第一条消息的序号（seq）。
+   * 首次运行取用户提问的序号，重试取本次新增的第一条消息的序号。
+   * 没有新增消息的重试不出现在结果中。
+   */
+  #readRunFirstSeqs(conversationId: string): Map<string, number> {
+    const rows = this.database.prepare(`
+      SELECT transcript_messages.run_id AS run_id, MIN(transcript_messages.seq) AS first_seq
+      FROM transcript_messages
+      INNER JOIN runs ON runs.id = transcript_messages.run_id
+      INNER JOIN turns ON turns.id = runs.turn_id
+      WHERE turns.conversation_id = $conversationId
+      GROUP BY transcript_messages.run_id
+    `).all({ "$conversationId": conversationId });
+    const result = new Map<string, number>();
+    for (const row of rows) {
+      result.set(
+        expectString(row.run_id, "run_id"),
+        expectInteger(row.first_seq, "first_seq"),
+      );
+    }
+    return result;
+  }
+
+  /**
+   * 顶部「分叉」的默认位置：运行中取本轮已提交的开场消息，空闲取最近的历史入口。
+   * 没有可用锚点时返回 null，界面据此禁用入口。
+   */
+  #readDefaultForkSeq(
+    activeRunId: string | null,
+    conversationId: string,
+    anchors: readonly { readonly seq: number }[],
+  ): number | null {
+    if (activeRunId !== null) {
+      const running = this.database.prepare(`
+        SELECT opening_seq
+        FROM turns
+        WHERE conversation_id = $conversationId
+          AND status = 'running'
+        ORDER BY position DESC
+        LIMIT 1
+      `).get({ "$conversationId": conversationId });
+      if (running !== undefined) {
+        return expectInteger(running.opening_seq, "opening_seq");
+      }
+    }
+    return anchors.at(-1)?.seq ?? null;
+  }
+
+  findFork(conversationId: string): ConversationForkView | null {
+    this.getConversationRow(conversationId);
+    const fork = readForkRow(this.database, conversationId);
+    return fork === null
+      ? null
+      : {
+          parentId: fork.parentId,
+          forkSeq: fork.forkSeq,
+          state: fork.state,
+        };
+  }
+
+  readConversationChain(
+    conversationId: string,
+  ): readonly ConversationChainEntry[] {
+    this.getConversationRow(conversationId);
+    return readConversationChain(this.database, conversationId);
+  }
+
+  readForkRedirect(
+    conversationId: string,
+  ): { readonly id: string; readonly archived: boolean } | undefined {
+    return readForkRedirect(this.database, conversationId);
+  }
+
+  readLocalTranscript(conversationId: string): LocalTranscript {
+    this.getConversationRow(conversationId);
+    return readLocalTranscript(this.database, conversationId);
+  }
+
+  createFork(command: CreateConversationForkCommand): string {
+    return immediateTransaction(this.database, () =>
+      insertForkConversation(this.database, command)
+    );
+  }
+
+  finishFork(command: FinishConversationForkCommand): ConversationFinishResult {
+    return immediateTransaction(this.database, () =>
+      closeForkConversation(this.database, command)
+    );
+  }
+
   getActiveRunId(conversationId: string): string | undefined {
     const conversation = this.getConversationRow(conversationId);
+    // 已结束的子会话不再对外提供运行状态，避免向已回收的轮次追加消息。
+    assertForkOpen(this.database, conversationId);
     return conversation.activeRunId ?? undefined;
   }
 
@@ -381,8 +525,15 @@ export class SQLiteConversationStore implements ConversationStore {
   deleteConversation(conversationId: string): void {
     immediateTransaction(this.database, () => {
       const conversation = this.getConversationRow(conversationId);
+      this.#assertRootWithoutOpenChild(conversationId);
       if (conversation.activeRunId !== null) {
         throw new ConversationBusyError(conversationId);
+      }
+      // 关系表的 parent_id 是 RESTRICT，必须先按叶到根删掉全部后代。
+      for (const descendantId of this.#readDescendantIds(conversationId)) {
+        this.database.prepare(`
+          DELETE FROM conversations WHERE id = $conversationId
+        `).run({ "$conversationId": descendantId });
       }
       const deleted = this.database.prepare(`
         DELETE FROM conversations
@@ -394,6 +545,35 @@ export class SQLiteConversationStore implements ConversationStore {
         );
       }
     });
+  }
+
+  /** 归档与永久删除只接受根会话，且必须没有未结束的后代。 */
+  #assertRootWithoutOpenChild(conversationId: string): void {
+    if (readForkRow(this.database, conversationId) !== null) {
+      throw new ConversationNotRootError(conversationId);
+    }
+    const openChildId = readOpenChildId(this.database, conversationId);
+    if (openChildId !== undefined) {
+      throw new ConversationHasOpenChildError(conversationId, openChildId);
+    }
+  }
+
+  /** 全部后代，叶在前；`parent_id` 的外键是 RESTRICT，删除顺序必须从叶到根。 */
+  #readDescendantIds(conversationId: string): readonly string[] {
+    const rows = this.database.prepare(`
+      WITH RECURSIVE descendants(id, depth) AS (
+        SELECT child_id, 1
+        FROM conversation_forks
+        WHERE parent_id = $conversationId
+        UNION ALL
+        SELECT conversation_forks.child_id, descendants.depth + 1
+        FROM conversation_forks
+        INNER JOIN descendants
+          ON conversation_forks.parent_id = descendants.id
+      )
+      SELECT id FROM descendants ORDER BY depth DESC
+    `).all({ "$conversationId": conversationId });
+    return rows.map((row) => expectString(row.id, "id"));
   }
 
   findConversationProject(projectKey: string): ConversationProjectAssignment | undefined {
@@ -430,9 +610,15 @@ export class SQLiteConversationStore implements ConversationStore {
         created_at,
         updated_at
         FROM conversations`;
-    const archivedWhere = query.archived === undefined
-      ? ""
-      : "archived = $archived";
+    // 侧栏只列根会话：子会话在分页和计数之前排除，分叉链通过详情导航。
+    const filters = [
+      `NOT EXISTS (
+        SELECT 1 FROM conversation_forks
+        WHERE conversation_forks.child_id = conversations.id
+      )`,
+      ...(query.archived === undefined ? [] : ["archived = $archived"]),
+    ];
+    const whereClause = `WHERE ${filters.join(" AND ")}`;
     const commonParams = {
       ...(query.archived === undefined
         ? {}
@@ -442,16 +628,14 @@ export class SQLiteConversationStore implements ConversationStore {
       query.after === undefined
         ? this.database.prepare(`
             ${select}
-            ${archivedWhere === "" ? "" : `WHERE ${archivedWhere}`}
+            ${whereClause}
             ORDER BY updated_at DESC, id DESC
             LIMIT $limit
           `).all({ ...commonParams, "$limit": query.limit })
         : this.database.prepare(`
             ${select}
-            ${archivedWhere === ""
-              ? "WHERE"
-              : `WHERE ${archivedWhere} AND`}
-            (updated_at < $updatedAt OR (updated_at = $updatedAt AND id < $id))
+            ${whereClause}
+            AND (updated_at < $updatedAt OR (updated_at = $updatedAt AND id < $id))
             ORDER BY updated_at DESC, id DESC
             LIMIT $limit
           `).all({
@@ -469,12 +653,19 @@ export class SQLiteConversationStore implements ConversationStore {
     exceptConversationId: string,
     workspaceRoot: string,
   ): boolean {
+    // 已结束的子会话不再占用工作目录：它们的轮次已回收，只剩用于跳转的基础行。
     const row = this.database.prepare(`
       SELECT id
       FROM conversations
       WHERE workspace_root = $workspaceRoot
         AND archived = 0
         AND id <> $conversationId
+        AND NOT EXISTS (
+          SELECT 1
+          FROM conversation_forks
+          WHERE conversation_forks.child_id = conversations.id
+            AND conversation_forks.state <> 'open'
+        )
       LIMIT 1
     `).get({
       "$workspaceRoot": workspaceRoot,
@@ -486,6 +677,8 @@ export class SQLiteConversationStore implements ConversationStore {
   archiveConversation(conversationId: string): void {
     immediateTransaction(this.database, () => {
       const conversation = this.getConversationRow(conversationId);
+      // 目录操作已在事务外完成；这里复查根与后代状态，避免跨异步等待持有写锁。
+      this.#assertRootWithoutOpenChild(conversationId);
       if (conversation.activeRunId !== null) {
         throw new ConversationBusyError(conversationId);
       }
@@ -528,6 +721,8 @@ export class SQLiteConversationStore implements ConversationStore {
     }
     return immediateTransaction(this.database, () => {
       const conversation = this.getConversationRow(conversationId);
+      // 已结束的子会话已回收本地轮次，不能再开轮；Lark 等非 HTTP 入口也走这里。
+      assertForkOpen(this.database, conversationId);
       if (attempt === 1) this.#assertFreshIdempotencyKey(conversationId, idempotencyKey);
       if (conversation.archived) {
         throw new ConversationArchivedError(conversationId);
@@ -721,17 +916,27 @@ export class SQLiteConversationStore implements ConversationStore {
     attachmentId: string,
   ): { readonly mediaType: string; readonly data: Buffer } | undefined {
     this.getConversationRow(conversationId);
+    // 已结束的子会话没有可访问入口：本地轮次已回收，继承图片也不再对外提供。
+    assertForkOpen(this.database, conversationId);
+    // 附件先按可见段校验：轮次开场落在继承范围内才算可见，越界按不存在处理。
     const row = this.database.prepare(`
-      SELECT turn_attachments.media_type, turn_attachments.data
+      SELECT
+        turn_attachments.media_type AS media_type,
+        turn_attachments.data AS data,
+        turns.conversation_id AS owner_conversation_id,
+        turns.opening_seq AS opening_seq
       FROM turn_attachments
       INNER JOIN turns ON turns.id = turn_attachments.turn_id
-      WHERE turns.conversation_id = $conversationId
-        AND turn_attachments.id = $attachmentId
-    `).get({
-      "$conversationId": conversationId,
-      "$attachmentId": attachmentId,
-    });
+      WHERE turn_attachments.id = $attachmentId
+    `).get({ "$attachmentId": attachmentId });
     if (row === undefined) return undefined;
+    const visible = isSeqVisible(
+      this.database,
+      conversationId,
+      expectString(row.owner_conversation_id, "conversation_id"),
+      expectInteger(row.opening_seq, "opening_seq"),
+    );
+    if (!visible) return undefined;
     const mediaType = expectString(row.media_type, "media_type");
     const data = row.data;
     if (!(data instanceof Uint8Array)) {
@@ -824,12 +1029,8 @@ export class SQLiteConversationStore implements ConversationStore {
     conversationId: string,
   ): readonly TranscriptMessage[] {
     this.getConversationRow(conversationId);
-    return this.database.prepare(`
-      SELECT role, message_json
-      FROM transcript_messages
-      WHERE conversation_id = $conversationId
-      ORDER BY seq ASC
-    `).all({ "$conversationId": conversationId }).map(mapTranscriptMessageRow);
+    // 模型输入与详情读取共用同一套分段边界：继承前缀加本层，回传映射成 user 消息。
+    return readVisibleTranscript(this.database, conversationId);
   }
 
   loadConversationCompactions(
@@ -910,12 +1111,8 @@ export class SQLiteConversationStore implements ConversationStore {
       this.assertActiveRun(conversationId, turnId, runId);
       const now = new Date().toISOString();
 
-      const nextSeqRow = this.database.prepare(`
-        SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq
-        FROM transcript_messages
-        WHERE conversation_id = $conversationId
-      `).get({ "$conversationId": conversationId });
-      let nextSeq = expectInteger(nextSeqRow?.next_seq, "next_seq");
+      // 收尾和开轮共用同一套序号：本层转录、分叉点与已排定回传三者取最大值加一。
+      let nextSeq = nextConversationSeq(this.database, conversationId);
 
       const insertMessage = this.database.prepare(`
         INSERT INTO transcript_messages (
@@ -943,11 +1140,10 @@ export class SQLiteConversationStore implements ConversationStore {
         nextSeq += 1;
       }
 
-      insertContextCompactions(
-        this.database,
-        conversationId,
-        validatedCompactions,
-      );
+      // 压缩切点是可见数组下标；此时待定回传还没结算，正与本轮请求使用的视图一致。
+      insertContextCompactions(this.database, conversationId, validatedCompactions);
+      // 先追加本轮实际后缀，再给待定回传连续编号：回传因此始终排在本轮之后。
+      settlePendingReturns(this.database, conversationId, nextSeq);
       insertRunModelCallSuffix(this.database, runId, validatedModelCalls);
 
       const updatedRun = this.database.prepare(`
@@ -1031,7 +1227,22 @@ export class SQLiteConversationStore implements ConversationStore {
               AND runs.status = 'running'
           )
       `).all().map((row) => expectString(row.id, "id"));
-      if (conversationIds.length === 0) return 0;
+      // 父会话没有活动 Run、但有回传等在运行中写入，也要结算一次。
+      const pendingParentIds = this.database.prepare(`
+        SELECT DISTINCT parent_id AS id
+        FROM conversation_forks
+        WHERE state = 'returned'
+          AND return_seq IS NULL
+          AND NOT EXISTS (
+            SELECT 1
+            FROM conversations
+            WHERE conversations.id = conversation_forks.parent_id
+              AND conversations.active_run_id IS NOT NULL
+          )
+      `).all().map((row) => expectString(row.id, "id"));
+      if (conversationIds.length === 0 && pendingParentIds.length === 0) {
+        return 0;
+      }
 
       const now = new Date().toISOString();
       const failRuns = this.database.prepare(`
@@ -1072,6 +1283,19 @@ export class SQLiteConversationStore implements ConversationStore {
         failRuns.run(parameters);
         failTurns.run(parameters);
         recoverConversation.run(parameters);
+        // 恢复后父侧已空闲，待定回传可以按关系 id 排在已写入的历史之后。
+        settlePendingReturns(
+          this.database,
+          conversationId,
+          nextConversationSeq(this.database, conversationId),
+        );
+      }
+      for (const parentId of pendingParentIds) {
+        settlePendingReturns(
+          this.database,
+          parentId,
+          nextConversationSeq(this.database, parentId),
+        );
       }
       return conversationIds.length;
     });

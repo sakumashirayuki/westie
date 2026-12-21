@@ -367,3 +367,195 @@ test("rejects client-generated run IDs on submission", async ({ testSession }) =
     expect(await response.json()).toMatchObject({ error: { code: "INVALID_REQUEST" } });
   }
 });
+
+test("forks a child conversation and returns its summary to the parent", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    responses: [
+      { type: "text", chunks: ["父会话", "回答"] },
+      { type: "text", chunks: ["子会话", "结论"] },
+      { type: "text", chunks: ["模型整理的", "摘要"] },
+    ],
+  });
+  await page.goto(`${url}/conversations/${conversationId}`);
+  await page.locator("#task").fill("父会话的问题");
+  await page.getByRole("button", { name: "发送" }).click();
+  const parentTurn = page.getByRole("article");
+  await expect(parentTurn).toContainText("已完成");
+  await expect(parentTurn.locator(".agent-markdown")).toHaveText("父会话回答");
+
+  // 首轮收尾后详情会刷新，顶部「分叉」按最新锚点启用；确认框展示该锚点原文。
+  const forkButton = page.getByRole("button", { name: "分叉", exact: true });
+  await expect(forkButton).toBeEnabled();
+  await forkButton.click();
+  const forkDialog = page.getByRole("dialog", { name: "分叉子会话" });
+  await expect(forkDialog).toContainText("父会话回答");
+  const [forked] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.url().endsWith(":fork") && response.request().method() === "POST"
+    ),
+    forkDialog.getByRole("button", { name: "创建子会话" }).click(),
+  ]);
+  expect(forked.status()).toBe(201);
+  const childId = (await forked.json() as { conversationId: string }).conversationId;
+  await expect(page).toHaveURL(`${url}/conversations/${childId}`);
+
+  // 子会话先渲染继承的历史与分叉点，再渲染本地轮次。
+  await expect(page.getByText("继承的历史 · 2 条消息")).toBeVisible();
+  await expect(page.getByText("分叉点", { exact: true })).toBeVisible();
+  await page.locator("#task").fill("子会话的问题");
+  await page.getByRole("button", { name: "发送" }).click();
+  const childTurn = page.getByRole("article");
+  await expect(childTurn).toContainText("已完成");
+  await expect(childTurn.locator(".agent-markdown")).toHaveText("子会话结论");
+
+  // 结束窗口预填最近一次完成的本地回答，生成摘要后覆盖草稿。
+  const finishButton = page.getByRole("button", { name: "结束子会话", exact: true });
+  await expect(finishButton).toBeEnabled();
+  await finishButton.click();
+  const finishDialog = page.getByRole("dialog", { name: "结束子会话" });
+  const summary = finishDialog.locator("#fork-return-summary");
+  await expect(summary).toHaveValue("子会话结论");
+  await finishDialog.getByRole("button", { name: "生成摘要" }).click();
+  await expect(summary).toHaveValue("模型整理的摘要");
+  await finishDialog.getByRole("button", { name: "回传并结束" }).click();
+
+  // 回到直接父会话，父侧出现回传卡片；子会话不再出现在会话树上。
+  await expect(page).toHaveURL(`${url}/conversations/${conversationId}`);
+  const returnCard = page.getByRole("article", { name: "子会话回传" });
+  await expect(returnCard).toContainText("模型整理的摘要");
+  const parent = await fetch(`${url}/v1/agent/conversations/${conversationId}`);
+  expect(parent.ok).toBe(true);
+  expect(await parent.json()).toMatchObject({
+    chain: [{ id: conversationId }],
+    returns: [{ seq: 2, summary: "模型整理的摘要" }],
+  });
+
+  // 再打开已结束的子会话：410 带上跳转目标，界面回到父会话并提示。
+  const closed = await fetch(`${url}/v1/agent/conversations/${childId}`);
+  expect(closed.status).toBe(410);
+  expect(await closed.json()).toMatchObject({
+    error: {
+      code: "CONVERSATION_CLOSED",
+      state: "returned",
+      redirectId: conversationId,
+      archived: false,
+    },
+  });
+  await page.goto(`${url}/conversations/${childId}`);
+  await expect(page).toHaveURL(`${url}/conversations/${conversationId}`);
+  await expect(page.getByText("子会话已结束，已回到上级会话。")).toBeVisible();
+  await expect(page.getByRole("article", { name: "子会话回传" })).toContainText("模型整理的摘要");
+});
+
+test("previews the running opening message with its image in the fork dialog", async ({ page, testSession }) => {
+  const { url, conversationId, resumeResponse } = await testSession.prepare({
+    responses: [{ type: "text", chunks: ["收到图片"], pauseAfterFirst: true }],
+  });
+  await page.goto(`${url}/conversations/${conversationId}`);
+  const picker = page.locator("#attachment-picker");
+  await expect(picker).toBeEnabled();
+  await picker.setInputFiles(pixel);
+  // 图片读完之前「发送」保持禁用，先等草稿缩略图可用。
+  await expect(
+    page.locator("form").getByRole("img", { name: pixel.name }),
+  ).toHaveJSProperty("naturalWidth", 1);
+  await page.getByRole("button", { name: "发送" }).click();
+  const turn = page.getByRole("article");
+  await expect(turn).toContainText("运行中");
+
+  // 开场消息随开轮落库：运行中顶部「分叉」已可用，确认框预览本轮开场消息与附件。
+  const forkButton = page.getByRole("button", { name: "分叉", exact: true });
+  await expect(forkButton).toBeEnabled();
+  await forkButton.click();
+  const forkDialog = page.getByRole("dialog", { name: "分叉子会话" });
+  await expect(forkDialog).toContainText("本轮开场消息 · 包含本条");
+  await expect(forkDialog).toContainText("（本条消息只有图片）");
+  await expect(forkDialog.getByRole("img", { name: pixel.name })).toHaveJSProperty("naturalWidth", 1);
+
+  await forkDialog.getByRole("button", { name: "取消" }).click();
+  resumeResponse();
+  await expect(turn).toContainText("已完成");
+});
+
+test("discards a child conversation while its summary draft is generating", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    responses: [
+      { type: "text", chunks: ["父会话", "回答"] },
+      { type: "text", chunks: ["子会话", "结论"] },
+      { type: "text", chunks: ["迟到的"], pauseAfterFirst: true },
+    ],
+  });
+  await page.goto(`${url}/conversations/${conversationId}`);
+  await page.locator("#task").fill("父会话的问题");
+  await page.getByRole("button", { name: "发送" }).click();
+  await expect(page.getByRole("article")).toContainText("已完成");
+
+  await page.getByRole("button", { name: "分叉", exact: true }).click();
+  const forkDialog = page.getByRole("dialog", { name: "分叉子会话" });
+  const [forked] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.url().endsWith(":fork") && response.request().method() === "POST"
+    ),
+    forkDialog.getByRole("button", { name: "创建子会话" }).click(),
+  ]);
+  const childId = (await forked.json() as { conversationId: string }).conversationId;
+  await expect(page).toHaveURL(`${url}/conversations/${childId}`);
+  await page.locator("#task").fill("子会话的问题");
+  await page.getByRole("button", { name: "发送" }).click();
+  const childTurn = page.getByRole("article");
+  await expect(childTurn).toContainText("已完成");
+  await expect(childTurn.locator(".agent-markdown")).toHaveText("子会话结论");
+
+  // 生成摘要期间回传锁定，丢弃仍可提交；提交前中止生成请求。
+  await page.getByRole("button", { name: "结束子会话", exact: true }).click();
+  const finishDialog = page.getByRole("dialog", { name: "结束子会话" });
+  await finishDialog.getByRole("button", { name: "生成摘要" }).click();
+  await expect(finishDialog).toContainText("正在生成摘要…可直接丢弃子会话。");
+  await expect(finishDialog.getByRole("button", { name: "回传并结束" })).toBeDisabled();
+  await finishDialog.getByRole("button", { name: "丢弃子会话" }).click();
+
+  // 回到直接父会话，父侧没有回传卡片；子会话旧地址 410 指向父会话。
+  await expect(page).toHaveURL(`${url}/conversations/${conversationId}`);
+  await expect(page.getByRole("article", { name: "子会话回传" })).toHaveCount(0);
+  const parent = await fetch(`${url}/v1/agent/conversations/${conversationId}`);
+  expect(await parent.json()).toMatchObject({ returns: [] });
+  const closed = await fetch(`${url}/v1/agent/conversations/${childId}`);
+  expect(closed.status).toBe(410);
+  expect(await closed.json()).toMatchObject({
+    error: { code: "CONVERSATION_CLOSED", state: "discarded", redirectId: conversationId },
+  });
+});
+
+test("opens inherited images and inspects tool arguments and results", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    workspace: "isolated",
+    responses: [
+      { type: "tool_call", name: "write", arguments: { path: "demo.md", content: "# preview" } },
+      { type: "text", chunks: ["写入完成"] },
+    ],
+  });
+  const parentUrl = `${url}/conversations/${conversationId}`;
+  await page.goto(parentUrl);
+  await expect(page.locator("#attachment-picker")).toBeEnabled();
+  await page.locator("#attachment-picker").setInputFiles(pixel);
+  await expect(page.locator("form").getByRole("img")).toHaveJSProperty("naturalWidth", 1);
+  await page.locator("#task").fill("根据图片写文件");
+  await page.getByRole("button", { name: "发送" }).click();
+  await page.getByRole("button", { name: "从此处分叉" }).click();
+  await page.getByRole("button", { name: "创建子会话" }).click();
+  const history = page.locator(".conversation-inheritance");
+  await history.locator("summary").first().click();
+  const image = history.getByRole("button", { name: "查看 继承图片 1" });
+  await expect(image).toBeVisible();
+  await image.click();
+  await expect(page.getByRole("dialog").getByRole("img")).toHaveJSProperty("naturalWidth", 1);
+  await page.keyboard.press("Escape");
+  await history.getByText("查看工具调用").click();
+  await expect(history.locator("pre")).toContainText("# preview");
+  await history.getByText("查看工具结果").click();
+  await expect(history.locator("pre").last()).toContainText("bytesWritten");
+  await expect(history.getByRole("button", { name: "从此处分叉" })).toHaveCount(1);
+  await page.getByRole("button", { name: "结束子会话", exact: true }).click();
+  await page.getByRole("button", { name: "丢弃子会话" }).click();
+  await expect(page).toHaveURL(parentUrl);
+});

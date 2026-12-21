@@ -11,7 +11,9 @@ import {
   loadAgentServerConfig,
 } from "./server-config.js";
 import { ConversationRunService } from "./application/conversation-run-service.js";
+import { ConversationArchiveGate } from "./application/conversation-archive-gate.js";
 import { ConversationService } from "./application/conversation-service.js";
+import { ContextBudget } from "./application/context-budget.js";
 import { InMemoryInteractionBroker } from "./application/interaction-broker.js";
 import { CachedWorkspaceRuntimeProvider } from "./application/workspace-runtime.js";
 import { InMemoryWorkspaceGrantStore } from "./application/workspace-grant-store.js";
@@ -162,11 +164,26 @@ export async function startAgentServer(
         ? {}
         : { worktreeRoot: options.worktreeRoot }),
     });
+    // 归档门闩由会话服务与 Run 服务共享：归档进行中的根不接受分叉、开轮与删除。
+    const archiveGate = new ConversationArchiveGate();
     const conversationService = new ConversationService(conversationStore, {
+      archiveGate,
       toolGrantStore,
       worktreeOperations,
       gitRunner: projectServices.gitRunner,
       statusSource: projectServices.statusDependencies,
+      // 回传草稿使用与 Run 相同的模型和预算口径：草稿只是另一次请求，不改窗口。
+      provider,
+      budget: new ContextBudget({
+        contextWindowTokens: config.modelContextTokens,
+        maxOutputTokens: config.modelMaxOutputTokens,
+        ...(config.bytesPerToken === undefined
+          ? {}
+          : { bytesPerToken: config.bytesPerToken }),
+        ...(config.summaryBudgetRatio === undefined
+          ? {}
+          : { summaryBudgetRatio: config.summaryBudgetRatio }),
+      }),
     });
     const conversationOpenService =
       projectServices.createOpenService(conversationService);
@@ -178,6 +195,7 @@ export async function startAgentServer(
       }),
     });
     const conversationRunService = new ConversationRunService({
+      archiveGate,
       provider,
       conversationStore,
       authorizedToolExecutor,

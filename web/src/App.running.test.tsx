@@ -67,17 +67,25 @@ function detail(id: string, name: string, running: boolean): ConversationDetail 
     workspace: { name, canonicalPath: `/work/${name}` },
     workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
     usage,
+    fork: null,
+    chain: [{ id, title: name, forkSeq: null }],
+    inherited: [],
+    returns: [],
+    anchors: [],
+    defaultForkSeq: null,
     turns: running
       ? [{
           id: `turn-${id}`,
           userMessage: "long task",
           status: "running",
+          openingSeq: 1,
           createdAt: at,
           updatedAt: at,
           runs: [{
             id: `run-${id}`,
             attempt: 1,
             status: "running",
+            firstSeq: 1,
             createdAt: at,
             updatedAt: at,
             usage,
@@ -180,6 +188,41 @@ describe("App while a run is active", () => {
     expect(cancelConversationRun).not.toHaveBeenCalled();
     // 侧栏仍显示 alpha 在运行。
     expect(screen.getByLabelText("运行中")).toBeTruthy();
+  });
+
+  it("refreshes the selected conversation when its resumed run finishes", async () => {
+    render(
+      <MemoryRouter initialEntries={["/conversations/beta"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await screen.findByRole("heading", { level: 2, name: "beta" });
+
+    vi.mocked(getConversation)
+      .mockResolvedValueOnce(alpha)
+      .mockResolvedValueOnce(detail("alpha", "alpha", false));
+    vi.mocked(subscribeConversationRun).mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole("button", { name: /alpha.*· alpha/ }));
+
+    await waitFor(() => {
+      const ids = vi.mocked(getConversation).mock.calls.map(([id]) => id);
+      expect(ids).toEqual(["beta", "alpha", "alpha"]);
+    });
+  });
+
+  it("cancels an in-flight focus refresh when switching conversations", async () => {
+    await openRunningAlpha();
+    const load = vi.mocked(getConversation);
+    load.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.focus(window);
+    const refresh = load.mock.lastCall!;
+    expect(refresh[0]).toBe("alpha");
+    expect(refresh[1]?.signal?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /^beta.*beta/ }));
+    await waitFor(() => expect(refresh[1]?.signal?.aborted).toBe(true));
+    expect(load.mock.lastCall![0]).toBe("beta");
+    expect(load.mock.lastCall![1]?.signal?.aborted).toBe(false);
   });
 
   it("deletes an idle conversation while another one is running", async () => {

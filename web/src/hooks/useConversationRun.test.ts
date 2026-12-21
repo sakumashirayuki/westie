@@ -54,16 +54,24 @@ function conversationWithRun(status: "running" | "completed") {
     workspaceStatus: UNKNOWN_WORKSPACE_STATUS,
     archived: false,
     usage: emptyUsage,
+    fork: null,
+    chain: [{ id: "c1", title: "p", forkSeq: null }],
+    inherited: [],
+    returns: [],
+    anchors: [],
+    defaultForkSeq: null,
     turns: [{
       id: "turn-1",
       userMessage: "hi",
       status,
+      openingSeq: 1,
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
       runs: [{
         id: "run-1",
         attempt: 1,
         status,
+        firstSeq: 1,
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
         usage: emptyUsage,
@@ -164,6 +172,34 @@ describe("useConversationRun hydrate/resume", () => {
     const { result } = renderHook(() => useConversationRun(settled));
     act(() => result.current.hydrate(conversationWithRun("completed")));
     expect(result.current.state.turns[0]?.run.status).toBe("completed");
+  });
+});
+
+describe("useConversationRun accept", () => {
+  it("notifies once when the run is accepted and the opening message is persisted", async () => {
+    let capturedOnRunId: ((runId: string) => void) | undefined;
+    let capturedOnEvent: ((event: AgentEvent) => void) | undefined;
+    streamMock.mockImplementation(async (_id, _request, options) => {
+      capturedOnRunId = options.onRunId;
+      capturedOnEvent = options.onEvent as (event: AgentEvent) => void;
+    });
+    const accepted = vi.fn();
+    const { result } = renderHook(() =>
+      useConversationRun(vi.fn(), accepted)
+    );
+
+    act(() => result.current.setInput("hi"));
+    act(() => result.current.start("c1", false));
+    await flush();
+    expect(accepted).not.toHaveBeenCalled();
+
+    // 响应头先给出 runId：开场消息已在 beginRun 事务里落库，可以刷新详情了。
+    act(() => capturedOnRunId!("run-1"));
+    expect(accepted).toHaveBeenCalledTimes(1);
+
+    // 随后到达的 run.started 只是同一次受理的重复通知，不再刷新。
+    act(() => capturedOnEvent!(event("run-1", 1, "run.started")));
+    expect(accepted).toHaveBeenCalledTimes(1);
   });
 });
 

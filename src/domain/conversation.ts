@@ -3,6 +3,13 @@ import type {
   SubAgentStopReason,
 } from "../application/conversation-store.js";
 import type { RunUsageTotals } from "../run-usage.js";
+import type {
+  ConversationAnchorView,
+  ConversationChainEntry,
+  ConversationForkView,
+  ConversationReturnView,
+  InheritedMessageView,
+} from "./conversation-fork.js";
 
 export type ConversationRunStatus =
   | "running"
@@ -16,6 +23,8 @@ export interface ConversationRunView {
   readonly id: string;
   readonly attempt: number;
   readonly status: ConversationRunStatus;
+  /** 本次尝试写入的第一条消息的序号。首次运行取开场序号，没有新增消息的重试为 null。 */
+  readonly firstSeq: number | null;
   readonly error?: { readonly code: string; readonly message: string };
   readonly usage: RunUsageTotals;
   readonly createdAt: string;
@@ -54,6 +63,8 @@ export interface ConversationTurnView {
   readonly assistantMessage?: string;
   /** 该轮用户消息携带的图片附件展示元数据；无附件时省略。 */
   readonly attachments?: readonly ConversationAttachmentView[];
+  /** 该轮开场消息在会话可见历史中的序号；已落库轮次必有。 */
+  readonly openingSeq: number;
   readonly status: ConversationRunStatus;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -130,6 +141,18 @@ export interface ConversationView extends ConversationSummaryView {
   /** 该 Conversation 全部 Run（含失败重试）的用量合计。 */
   readonly usage: RunUsageTotals;
   readonly turns: readonly ConversationTurnView[];
+  /** 当前会话作为子节点的关系；根会话为 null。 */
+  readonly fork: ConversationForkView | null;
+  /** 当前根至开放叶的有序路径，至少根一项。 */
+  readonly chain: readonly ConversationChainEntry[];
+  /** 子会话继承的只读前缀；根会话为空数组。 */
+  readonly inherited: readonly InheritedMessageView[];
+  /** 可见范围内的回传卡片，末尾追加本层待定回传。 */
+  readonly returns: readonly ConversationReturnView[];
+  /** 可选的历史分叉点。 */
+  readonly anchors: readonly ConversationAnchorView[];
+  /** 顶部「分叉」的默认位置；没有可用锚点时为 null。 */
+  readonly defaultForkSeq: number | null;
 }
 
 export class ConversationNotFoundError extends Error {

@@ -3,6 +3,43 @@ import type {
   ProviderTurn,
   ProviderUsage,
 } from "../provider-protocol.js";
+import { serializeTranscriptMessage, type TranscriptMessage } from "../transcript.js";
+import { omitAttachmentImages } from "./attachment-collector.js";
+
+/** 历史资料中的同名标签不能改变摘要请求的分段。转义后每条记录仍是合法 JSON。 */
+function escapeSummaryTags(text: string): string {
+  return text
+    .replace(/<\/(fork_task|previous_summary|history)>/g, "<\\/$1>")
+    .replace(/<(fork_task|previous_summary|history)>/g, "\\u003c$1>");
+}
+
+/** 上下文压缩和回传草稿共用一条 user 消息，历史之后再次说明本次任务。 */
+export function buildSummarySource({
+  forkTask,
+  previousSummary,
+  history,
+  reminder,
+}: {
+  readonly forkTask?: string;
+  readonly previousSummary?: string;
+  readonly history: readonly TranscriptMessage[];
+  readonly reminder: string;
+}): string {
+  const sections: string[] = [];
+  if (forkTask !== undefined) {
+    sections.push("<fork_task>\n" + escapeSummaryTags(forkTask) + "\n</fork_task>");
+  }
+  if (previousSummary !== undefined) {
+    sections.push("<previous_summary>\n" + escapeSummaryTags(previousSummary) + "\n</previous_summary>");
+  }
+  sections.push("<history>", "本次新增历史（JSON Lines）：");
+  for (const message of history) {
+    sections.push(escapeSummaryTags(serializeTranscriptMessage(omitAttachmentImages(message))));
+  }
+  sections.push("</history>", reminder);
+  return sections.join("\n\n");
+}
+
 export interface GenerateSummaryRequest {
   readonly provider: LlmProvider;
   readonly systemPrompt: string;

@@ -39,6 +39,31 @@
 
 为 `conversations(project_key, updated_at DESC, id DESC)` 新增索引，加速按项目查找最近的会话归属。迁移只创建索引，不修改会话数据或表字段。
 
+## 版本 10：会话分叉关系
+
+会话树需要记录「哪个会话从哪个会话的哪个位置分叉」以及子会话回传给父会话的摘要。版本 10 新增 `conversation_forks`，`LATEST_SCHEMA_VERSION` 从 9 改为 10。表从 13 张变为 14 张，`conversations`、`turns`、`runs`、`transcript_messages`、`conversation_context_compactions`、`turn_attachments`、`sub_agent_runs`、`sub_agent_transcript_messages`、`run_model_calls`、`worktree_operations`、`lark_chat_bindings`、`lark_inbound_messages`、`persistent_services` 的列、约束与索引均不变。
+
+`conversation_forks` 共 7 个物理列，全部为新增：
+
+| 列 | 类型与约束 | 含义 |
+| --- | --- | --- |
+| `id` | `INTEGER PRIMARY KEY` | 行号，固定创建顺序；待定回传按它升序结算 |
+| `child_id` | `TEXT NOT NULL UNIQUE REFERENCES conversations(id) ON DELETE CASCADE` | 子会话 ID；每个会话最多一行关系 |
+| `parent_id` | `TEXT NOT NULL REFERENCES conversations(id) ON DELETE RESTRICT` | 直接父会话 ID；父会话删除前必须先删除后代 |
+| `fork_seq` | `INTEGER NOT NULL CHECK (fork_seq >= 0)` | 父会话可见历史中包含在快照内的最后一个序号 |
+| `state` | `TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'returned', 'discarded'))` | 开放、已回传、已丢弃 |
+| `return_summary` | `TEXT NULL` | 用户确认的回传文本；`returned` 时必填 |
+| `return_seq` | `INTEGER NULL CHECK (return_seq IS NULL OR return_seq >= 0)` | 回传在父会话中的序号；`returned` 且为空表示等待父轮收尾 |
+
+- 表级约束：`CHECK (child_id <> parent_id)` 禁止自指；`CHECK ((state = 'returned' AND return_summary IS NOT NULL AND length(trim(return_summary)) > 0) OR (state IN ('open', 'discarded') AND return_summary IS NULL AND return_seq IS NULL))` 保证回传有文本、开放与丢弃不带回传值。
+- 索引：`conversation_forks_open_idx` 是 `ON conversation_forks(parent_id) WHERE state = 'open'` 的局部唯一索引，限制同一父会话只有一个开放子节点；`conversation_forks_return_idx` 是 `ON conversation_forks(parent_id, return_seq) WHERE return_seq IS NOT NULL` 的局部唯一索引，保证同一父会话的回传序号不重复；`conversation_forks_parent_idx` 是普通索引 `ON conversation_forks(parent_id, id)`，用于按父节点按创建顺序读取后代。
+- 文本类型：`return_summary` 保存用户确认的普通文本，数据库不校验 JSON，只按 CHECK 约束校验非空白。序号分为两种用途：`fork_seq` 记录父会话可见历史中已有的消息序号，作为子会话可见段的下界；`return_seq` 与父会话自己的 `transcript_messages.seq` 同处一个序号空间，由写事务内的 `nextConversationSeq` 统一分配，数据库不校验两者的互斥。
+- 新库：`schema.ts` 的建表脚本直接包含该表与 3 个索引，并写入 `user_version = 10`。
+- 9 → 10：迁移只执行上述 `CREATE TABLE IF NOT EXISTS` 与 `CREATE ... INDEX IF NOT EXISTS`，不读写既有行。存量会话没有对应的子行，因此全部是根会话，历史消息、附件和压缩记录原样保留。
+- 旧代码遇到 v10 库：`LATEST_SCHEMA_VERSION = 9` 的版本在 `initializeSqliteSchema` 读取 `PRAGMA user_version` 后抛 `SchemaVersionError` 拒绝启动。降级路径不存在，升级前的备份由使用者自行负责。
+
 ## 验证
 
 `test/sqlite-migrations.test.ts` 覆盖：空库按当前 `schema.ts` 建表、完整旧版库升级后行数与列名及约束一致、二次初始化幂等、`title` 的 CHECK 边界、迁移失败回滚、未知非空结构拒绝启动，以及库版本高于 `LATEST_SCHEMA_VERSION` 时拒绝降级。
+
+`test/conversation-fork.test.ts` 覆盖版本 10：带转录、图片与压缩记录的 v9 库升级后 `conversation_forks` 为 7 列且 3 个索引齐全，转录、图片字节与压缩摘要保持不变，升级后可直接创建子会话；v10 DDL 失败时版本仍为 9、没有 `conversation_forks`，既有会话行不受影响；新库与迁移库的 `conversation_forks` 表定义和 3 个索引定义完全一致。
