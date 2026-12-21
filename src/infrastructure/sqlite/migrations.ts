@@ -8,7 +8,7 @@ import { immediateTransaction } from "./transaction.js";
  * 存量库从当前版本逐级升级到 `LATEST_SCHEMA_VERSION`。结构变更与版本号
  * 在同一事务中提交。
  */
-export const LATEST_SCHEMA_VERSION = 10;
+export const LATEST_SCHEMA_VERSION = 11;
 
 export class SchemaVersionError extends Error {
   constructor(message: string) {
@@ -327,6 +327,21 @@ const MIGRATIONS: readonly Migration[] = [
           WHERE return_seq IS NOT NULL;
         CREATE INDEX IF NOT EXISTS conversation_forks_parent_idx
           ON conversation_forks(parent_id, id);
+      `);
+    },
+  },
+  /** 10 → 11：多工具批次进行中按调用暂存结果，存量转录保持原样。 */
+  {
+    version: 11,
+    apply(database) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS pending_tool_results (
+          run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+          position INTEGER NOT NULL CHECK (position >= 0),
+          call_json TEXT NOT NULL CHECK (json_valid(call_json) AND json_type(call_json) = 'object'),
+          result_json TEXT NOT NULL CHECK (json_valid(result_json) AND json_type(result_json) = 'object'),
+          PRIMARY KEY (run_id, position)
+        ) STRICT;
       `);
     },
   },

@@ -241,6 +241,35 @@ test("migrates a version 0 database to the latest schema without losing rows", a
   });
 });
 
+test("upgrades v10 without rewriting transcripts or compactions", async () => {
+  await withTemporaryDatabase((database) => {
+    initializeSqliteSchema(database);
+    database.exec("DROP TABLE pending_tool_results; PRAGMA user_version = 10;");
+    const store = new SQLiteConversationStore(database);
+    const { id } = store.createConversation("/workspace", "workspace_sandbox");
+    const run = store.beginRun(id, "保留这条消息", "existing");
+    database.prepare(`
+      INSERT INTO conversation_context_compactions
+        (conversation_id, position, covered_through_seq, summary_text, created_at)
+      VALUES (?, 0, 0, '保留摘要', 'now')
+    `).run(id);
+    const history = database.prepare("SELECT * FROM transcript_messages").all();
+    const summaries = store.loadConversationCompactions(id);
+
+    initializeSqliteSchema(database);
+    assert.equal(readSchemaVersion(database), LATEST_SCHEMA_VERSION);
+    assert.deepEqual(columnNames(database, "pending_tool_results"), [
+      "run_id", "position", "call_json", "result_json",
+    ]);
+    assert.equal(database.prepare("SELECT COUNT(*) AS n FROM pending_tool_results").get()?.n, 0);
+    assert.deepEqual(database.prepare("SELECT * FROM transcript_messages").all(), history);
+    assert.deepEqual(store.loadConversationCompactions(id), summaries);
+    assert.equal(store.getActiveRunId(id), run.runId);
+    assert.equal(store.recoverStaleRuns(), 1);
+    assert.equal(store.getActiveRunId(id), undefined);
+  });
+});
+
 test("migrating twice is a no-op and reports the current version", async () => {
   await withTemporaryDatabase((database) => {
     database.exec(VERSION_ZERO_SCHEMA);

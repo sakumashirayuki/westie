@@ -170,6 +170,10 @@ export function runReducer(state: RunState, action: RunAction): RunState {
       return {
         ...state,
         runId: event.runId,
+        // 详情里的插话用会话序号。完整回放从头按 Run 内序号重建，保留本地排队项。
+        steeringMessages: state.steeringMessages.filter(
+          (message) => message.status === "queued",
+        ),
         ...(event.data.memory === undefined
           ? { memory: undefined }
           : { memory: event.data.memory }),

@@ -207,7 +207,7 @@ export class ContextCompactor {
     };
   }
 
-  adopt(candidate: ContextCompactionCandidate): void {
+  adopt(candidate: ContextCompactionCandidate): RunContextCompaction {
     if (
       candidate.coveredThroughSeq <=
         (this.#adopted?.coveredThroughSeq ?? 0)
@@ -218,12 +218,14 @@ export class ContextCompactor {
       coveredThroughSeq: candidate.coveredThroughSeq,
       summary: candidate.summary,
     };
-    this.#compactions.push({
+    const record = {
       position: this.#compactions.length,
       coveredThroughSeq: candidate.coveredThroughSeq,
       summary: candidate.summary,
       createdAt: new Date().toISOString(),
-    });
+    };
+    this.#compactions.push(record);
+    return record;
   }
 
   async #generateSummary(

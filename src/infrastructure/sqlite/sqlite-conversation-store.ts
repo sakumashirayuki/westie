@@ -102,7 +102,14 @@ import {
   validateRunModelCalls,
 } from "./run-model-calls.js";
 import { SQLiteSubAgentRunStore } from "./sub-agent-runs.js";
-import { recoverRunTranscript, runTranscriptStats, writeRunMessages } from "./run-transcript.js";
+import {
+  finishToolBatch,
+  readPendingToolBatch,
+  recoverRunTranscript,
+  runTranscriptStats,
+  savePendingToolResult,
+  writeRunMessages,
+} from "./run-transcript.js";
 import { immediateTransaction } from "./transaction.js";
 
 export const MAX_SQLITE_RUN_TRANSCRIPT_BYTES = MAX_RUN_TRANSCRIPT_BYTES;
@@ -1028,9 +1035,10 @@ export class SQLiteConversationStore implements ConversationStore {
   loadConversationTranscript(
     conversationId: string,
   ): readonly TranscriptMessage[] {
-    this.getConversationRow(conversationId);
-    // 模型输入与详情读取共用同一套分段边界：继承前缀加本层，回传映射成 user 消息。
-    return readVisibleTranscript(this.database, conversationId);
+    const { activeRunId } = this.getConversationRow(conversationId);
+    const messages = readVisibleTranscript(this.database, conversationId);
+    if (activeRunId === null) return messages;
+    return [...messages, ...readPendingToolBatch(this.database, activeRunId)];
   }
 
   loadConversationCompactions(
@@ -1105,19 +1113,21 @@ export class SQLiteConversationStore implements ConversationStore {
       this.assertActiveRun(conversationId, turnId, runId);
       const now = new Date().toISOString();
 
-      const nextSeq = writeRunMessages(
-        this.database, conversationId, runId, messages, outcome.replacePartialBatch,
-      );
+      const pending = outcome.pendingToolResult;
+      const finishesBatch = status !== "running" || messages.some((message) => message.role === "tool");
+      const suffix = finishesBatch ? finishToolBatch(this.database, runId, messages) : messages;
+      const nextSeq = writeRunMessages(this.database, conversationId, runId, suffix);
+      const pendingBytes = pending === undefined ? 0 : savePendingToolResult(this.database, runId, pending);
       const stats = runTranscriptStats(this.database, conversationId, turnId, runId);
-      if (stats.bytes > MAX_SQLITE_RUN_TRANSCRIPT_BYTES) {
+      if (stats.bytes + pendingBytes > MAX_SQLITE_RUN_TRANSCRIPT_BYTES) {
         throw new Error(
           `Run transcript exceeds ${MAX_SQLITE_RUN_TRANSCRIPT_BYTES} bytes.`,
         );
       }
-      if (status === "running") return;
-
       // 压缩切点是可见数组下标；此时待定回传还没结算，正与本轮请求使用的视图一致。
       insertContextCompactions(this.database, conversationId, validatedCompactions);
+      if (status === "running") return;
+
       // 先追加本轮实际后缀，再给待定回传连续编号：回传因此始终排在本轮之后。
       settlePendingReturns(this.database, conversationId, nextSeq);
       insertRunModelCallSuffix(this.database, runId, validatedModelCalls);

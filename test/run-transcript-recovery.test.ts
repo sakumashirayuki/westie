@@ -9,7 +9,8 @@ import { openSqliteDatabase, SQLiteConversationStore } from "../src/infrastructu
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import { defineTool } from "../src/tools.js";
 import { transcriptBytes, validateTranscriptBatches, type TranscriptMessage } from "../src/transcript.js";
-import { finalTurn, providerFromTurnFactory } from "./support/provider.js";
+import { validSummary } from "./support/summary.js";
+import { finalTurn, providerFromTurnFactory, toolCallTurn } from "./support/provider.js";
 import { createSQLiteTestStore } from "./support/sqlite-test-store.js";
 
 const capacity = { contextWindowTokens: 64_000, maxOutputTokens: 4_000 };
@@ -80,6 +81,7 @@ test("restart preserves completed tools and delivers a child report once before 
     assert.equal(before.length, path === duringBatch ? 3 : 4);
     assert.equal(recovered.recoverStaleRuns(), 1);
     assert.equal(recovered.recoverStaleRuns(), 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM pending_tool_results").get()?.n, 0);
     const history = recovered.loadConversationTranscript(id);
     validateTranscriptBatches(history);
     assert.deepEqual(history.map((message) => message.role), ["user", "assistant", "tool", "user"]);
@@ -161,15 +163,114 @@ test("out-of-order completions stay paired and a failed replacement rolls back t
   assert.equal(row?.transcript_bytes, transcriptBytes(full.slice(1)));
 
   const next = store.beginRun(id, "again", "next");
-  store.appendRunMessages(id, next.turnId, next.runId, partial.slice(1), { status: "running" });
+  const assistant = partial[1];
+  assert.ok(assistant?.role === "assistant" && assistant.content === null);
+  store.appendRunMessages(id, next.turnId, next.runId, [], {
+    status: "running",
+    pendingToolResult: { position: 1, call: assistant.toolCalls[0]!, result: first.results[0]!.result },
+  });
   const saved = store.loadConversationTranscript(id);
   database.exec(`
     CREATE TRIGGER reject_result BEFORE INSERT ON transcript_messages
     WHEN NEW.role = 'tool' BEGIN SELECT RAISE(ABORT, 'result rejected'); END
   `);
   assert.throws(() => store.appendRunMessages(id, next.turnId, next.runId, full.slice(1, 3), {
-    status: "running", replacePartialBatch: true,
+    status: "running",
   }), /result rejected/);
   assert.equal(store.getActiveRunId(id), next.runId);
   assert.deepEqual(store.loadConversationTranscript(id), saved);
+  database.exec("DROP TRIGGER reject_result");
+  const calls = full[1];
+  assert.ok(calls?.role === "assistant" && calls.content === null);
+  store.appendRunMessages(id, next.turnId, next.runId, [], {
+    status: "running",
+    pendingToolResult: { position: 0, call: calls.toolCalls[0]!, result: batch.results[0]!.result },
+  });
+  assert.equal(store.recoverStaleRuns(), 1);
+  assert.deepEqual(store.loadConversationTranscript(id).slice(-2), full.slice(1, 3));
+  assert.equal(database.prepare("SELECT COUNT(*) AS n FROM pending_tool_results").get()?.n, 0);
+});
+
+test("a restart reuses every adopted compaction before the parent finishes", async (t) => {
+  const { database, store } = createSQLiteTestStore(t);
+  const { id } = store.createConversation("/workspace", "workspace_sandbox");
+  const dir = await mkdtemp(join(tmpdir(), "compaction-restart-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "during.sqlite");
+  const read = defineTool({
+    name: "read",
+    description: "Read a document.",
+    inputSchema: z.strictObject({}),
+    execute: () => "x".repeat(60_000),
+  });
+  let reads = 0;
+  let summaries = 0;
+  const options = {
+    loadWorkspaceInstructions: async () => undefined,
+    workspaceRuntimeProvider: {
+      async get(workspaceRoot: string, executionMode: "workspace_sandbox" | "full_access") {
+        return { workspaceRoot, executionMode, sandboxRunner: new HostSandboxRunner(), tools: [read] };
+      },
+    },
+    bytesPerToken: 1,
+    provider: providerFromTurnFactory(({ tools, transcript }) => {
+      if (tools.length === 0) {
+        if (transcriptBytes(transcript) > capacity.contextWindowTokens) throw new Error("Input too large");
+        return finalTurn(validSummary(`summary ${++summaries}`));
+      }
+      if (reads < 3) return toolCallTurn("read", {}, `read-${++reads}`);
+      if (transcript.at(-1)?.role !== "user") throw new Error("Missing user input");
+      if (transcript.some((m) => m.role === "user" && m.content === "继续")) return finalTurn("resumed");
+      database.prepare("VACUUM INTO ?").run(path);
+      return finalTurn("done");
+    }, capacity),
+  };
+  const service = new ConversationRunService({ ...options, conversationStore: store });
+  for await (const _ of service.startRun({ conversationId: id, input: "开始" }).events) { /* drain */ }
+  assert.equal(summaries, 3);
+  const expected = store.loadConversationCompactions(id);
+  assert.deepEqual(expected.map((entry) => entry.coveredThroughSeq), [2, 4, 6]);
+  const recovered = new SQLiteConversationStore(openSqliteDatabase(path));
+  t.after(() => recovered.close());
+  assert.equal(recovered.recoverStaleRuns(), 1);
+  const next = new ConversationRunService({ ...options, conversationStore: recovered });
+  for await (const _ of next.startRun({ conversationId: id, input: "继续" }).events) { /* drain */ }
+  assert.equal(recovered.getConversation(id).turns.at(-1)?.assistantMessage, "resumed");
+  assert.deepEqual(recovered.loadConversationCompactions(id), expected);
+  assert.equal(summaries, 3);
+});
+
+test("one batch of parallel tools writes its finished transcript only once", async (t) => {
+  const { database, store } = createSQLiteTestStore(t);
+  const { id } = store.createConversation("/workspace", "workspace_sandbox");
+  database.exec(`
+    CREATE TEMP TABLE writes (role TEXT);
+    CREATE TEMP TRIGGER count_writes AFTER INSERT ON transcript_messages
+    BEGIN INSERT INTO writes VALUES (NEW.role); END;
+  `);
+  const read = defineTool({
+    name: "read", description: "Read a document.", inputSchema: z.strictObject({}),
+    execute: () => "sample",
+  });
+  const call = (i: number) => ({ callId: `read-${i}`, name: "read", arguments: "{}" });
+  const service = new ConversationRunService({
+    conversationStore: store,
+    loadWorkspaceInstructions: async () => undefined,
+    workspaceRuntimeProvider: {
+      async get(workspaceRoot, executionMode) {
+        return { workspaceRoot, executionMode, sandboxRunner: new HostSandboxRunner(), tools: [read] };
+      },
+    },
+    provider: providerFromTurnFactory(({ transcript }) => transcript.length === 1
+      ? { type: "tool_calls", calls: [call(0), ...Array.from({ length: 63 }, (_, i) => call(i + 1))] }
+      : finalTurn("done"), capacity),
+  });
+  for await (const _ of service.startRun({ conversationId: id, input: "开始" }).events) { /* drain */ }
+  const full = store.loadConversationTranscript(id);
+  validateTranscriptBatches(full);
+  const batch = full[2];
+  assert.ok(batch?.role === "tool");
+  assert.equal(batch.results.length, 64);
+  assert.equal(database.prepare("SELECT COUNT(*) AS n FROM writes").get()?.n, 4);
+  assert.equal(database.prepare("SELECT COUNT(*) AS n FROM pending_tool_results").get()?.n, 0);
 });

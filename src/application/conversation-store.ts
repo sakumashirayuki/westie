@@ -1,4 +1,4 @@
-import type { TranscriptMessage } from "../transcript.js";
+import type { PendingToolResult, TranscriptMessage } from "../transcript.js";
 import type { ValidatedAttachment } from "../attachments.js";
 import type { RunModelCall, RunUsageTotals } from "../run-usage.js";
 import type {
@@ -65,8 +65,7 @@ export interface RunOutcome extends StoredRunUsage {}
 
 export interface AppendRunMessagesOutcome extends RunOutcome {
   readonly status: "running" | "completed" | "failed" | "cancelled";
-  /** 用同一批次的新结果替换末尾的 assistant / tool 消息。 */
-  readonly replacePartialBatch?: boolean;
+  readonly pendingToolResult?: PendingToolResult;
   readonly finalAnswer?: string;
   readonly errorCode?: string;
   readonly errorMessage?: string;

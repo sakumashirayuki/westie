@@ -1017,6 +1017,51 @@ test("SQLite store rejects sub agent runs that break the record contract", async
   });
 });
 
+test("SQLite recovery re-delivers failed and cancelled child reports once", async () => {
+  await withStore(({ store }) => {
+    const conversation = store.createConversation("/workspace", "workspace_sandbox");
+    const parent = store.beginRun(conversation.id, "delegate", "run-parent");
+    const child = (id: string, status: "failed" | "cancelled") => ({
+      id,
+      parentRunId: parent.runId,
+      toolCallId: `${id}-call`,
+      description: id,
+      status,
+      errorCode: status === "failed" ? "AGENT_RUN_FAILED" : "SUB_AGENT_CANCELLED",
+      errorMessage: status === "failed" ? "child failed" : "child stopped",
+      systemPrompt: "child prompt",
+      transcript: [{ role: "user" as const, content: id }],
+      createdAt: "2026-09-18T00:00:00.000Z",
+    });
+    store.appendSubAgentRun(child("failed-child", "failed"));
+    store.appendSubAgentRun(child("cancelled-child", "cancelled"));
+
+    assert.equal(store.recoverStaleRuns(), 1);
+    const reports = store.loadConversationTranscript(conversation.id)
+      .filter((message) => message.role === "user" && "source" in message)
+      .map((message) => JSON.parse(message.content) as Record<string, unknown>);
+    assert.deepEqual(reports, [
+      {
+        runId: "cancelled-child",
+        toolCallId: "cancelled-child-call",
+        description: "cancelled-child",
+        status: "cancelled",
+        error: { code: "SUB_AGENT_CANCELLED", message: "child stopped" },
+      },
+      {
+        runId: "failed-child",
+        toolCallId: "failed-child-call",
+        description: "failed-child",
+        status: "failed",
+        error: { code: "AGENT_RUN_FAILED", message: "child failed" },
+      },
+    ]);
+    assert.equal(store.recoverStaleRuns(), 0);
+    assert.equal(store.loadConversationTranscript(conversation.id)
+      .filter((message) => message.role === "user" && "source" in message).length, 2);
+  });
+});
+
 test("SQLite child persistence writes usage prefixes once and rejects divergence", async () => {
   await withStore(({ database, store }) => {
     const conversation = store.createConversation("/workspace", "workspace_sandbox");

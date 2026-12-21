@@ -470,8 +470,7 @@ function hydrateTurn(
     };
   }
   if (run.status === "running") {
-    // 运行中的 Run 水合为 running，由 resume() 回放事件流接管；已落库的内容
-    // （running 的 Run 在数据库里还没有 transcript，基本只有用户消息）先渲染。
+    // 运行中的 Run 先展示已落库的插话，resume() 从头回放时再按事件恢复。
     return {
       id: turn.id,
       conversationId,

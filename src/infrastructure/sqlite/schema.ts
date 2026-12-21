@@ -124,6 +124,14 @@ export function initializeSqliteSchema(database: DatabaseSync): void {
         PRIMARY KEY (conversation_id, seq)
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS pending_tool_results (
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL CHECK (position >= 0),
+        call_json TEXT NOT NULL CHECK (json_valid(call_json) AND json_type(call_json) = 'object'),
+        result_json TEXT NOT NULL CHECK (json_valid(result_json) AND json_type(result_json) = 'object'),
+        PRIMARY KEY (run_id, position)
+      ) STRICT;
+
       CREATE TABLE IF NOT EXISTS conversation_context_compactions (
         conversation_id TEXT NOT NULL
           REFERENCES conversations(id) ON DELETE CASCADE,

@@ -268,6 +268,13 @@ export class ConversationRunService {
         usageLog,
         this.options.conversationStore
           .loadConversationCompactions(begunRun.conversationId),
+        (record) => {
+          // 摘要覆盖的工具对已经落库，每次只提交新采用的这一条。
+          this.options.conversationStore.appendRunMessages(
+            begunRun.conversationId, begunRun.turnId, begunRun.runId, [],
+            { status: "running", contextCompactions: [{ ...record, position: 0 }] },
+          );
+        },
       );
       const baseTools = [...runtime.tools];
       if (workspaceSkills !== undefined && workspaceSkills.skills.length > 0) {
@@ -349,7 +356,6 @@ export class ConversationRunService {
         }),
       ];
       let savedLength = initialTranscript.length;
-      let replacePartialBatch = false;
       const events = streamAgentRun({
         transcript: initialTranscript,
         systemPrompt,
@@ -368,17 +374,16 @@ export class ConversationRunService {
         subAgents: coordinator,
         contextBuilder,
         lifecycle: {
-          onProgress: (transcript, partialBatch = false) => {
-            if (transcript.length === savedLength) return;
+          onProgress: (transcript, pendingToolResult) => {
+            if (transcript.length === savedLength && pendingToolResult === undefined) return;
             this.options.conversationStore.appendRunMessages(
               begunRun.conversationId,
               begunRun.turnId,
               begunRun.runId,
               transcript.slice(savedLength),
-              { status: "running", replacePartialBatch },
+              { status: "running", pendingToolResult },
             );
-            savedLength = partialBatch ? transcript.length - 2 : transcript.length;
-            replacePartialBatch = partialBatch;
+            savedLength = transcript.length;
           },
           beforeCompleted: ({ answer, transcript }) => {
             this.options.conversationStore.appendRunMessages(
@@ -387,10 +392,8 @@ export class ConversationRunService {
               begunRun.runId,
               transcript.slice(savedLength),
               {
-                replacePartialBatch,
                 status: "completed",
                 finalAnswer: answer,
-                contextCompactions: contextBuilder.compactions,
                 modelCalls: usageLog.calls,
               },
             );
@@ -403,7 +406,6 @@ export class ConversationRunService {
               begunRun.runId,
               transcript.slice(savedLength),
               {
-                replacePartialBatch,
                 status: cancelled ? "cancelled" : "failed",
                 ...(error === undefined
                   ? {}
@@ -412,7 +414,6 @@ export class ConversationRunService {
                       errorMessage: error.message,
                     }),
                 internalError,
-                contextCompactions: contextBuilder.compactions,
                 modelCalls: usageLog.calls,
               },
             );
@@ -574,12 +575,14 @@ export class ConversationRunService {
     runId: string,
     usageLog: RunUsageLog,
     initialCompactions: readonly RunContextCompaction[],
+    onCompaction?: (record: RunContextCompaction) => void,
   ): ContextBuilder {
     return new ContextBuilder({
       provider: this.options.provider,
       runId,
       usageLog,
       initialCompactions,
+      onCompaction,
       onRequestEstimate: (report) => {
         process.stderr.write(`${JSON.stringify({
           event: "context.request_estimate",

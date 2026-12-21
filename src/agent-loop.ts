@@ -26,7 +26,7 @@ import {
   ToolRegistry,
   type Tool,
 } from "./tools.js";
-import type { TranscriptMessage } from "./transcript.js";
+import type { PendingToolResult, TranscriptMessage } from "./transcript.js";
 import type { StopHook } from "./stop-hook.js";
 import { runStopHookCheck } from "./application/stop-hook-session.js";
 import {
@@ -111,8 +111,8 @@ export interface AgentToolEnvironment {
 }
 
 export interface AgentRunLifecycle {
-  /** 未结束的工具批次只包含已完成的调用对，后续进度会替换这一对消息。 */
-  onProgress?(transcript: readonly TranscriptMessage[], partialBatch?: boolean): void;
+  /** 完整消息与批次中刚返回的单条结果分开保存。 */
+  onProgress?(transcript: readonly TranscriptMessage[], pending?: PendingToolResult): void;
   beforeCompleted?(result: CompletedAgentRun): void | Promise<void>;
   beforeFailed?(result: FailedAgentRun): void | Promise<void>;
 }
@@ -517,33 +517,22 @@ async function* runToolStep(
     yield eventFactory.answerDelta(stepNumber, stagedText);
     signal?.throwIfAborted();
   }
-  transcript.push({
-    role: "assistant",
-    content: null,
-    toolCalls: [...calls],
-  });
+  const assistant = { role: "assistant", content: null, toolCalls: calls } as const;
   let results: readonly AgentToolBatchResult[];
   try {
     yield eventFactory.stepCompleted(stepNumber, "tool", usage);
     signal?.throwIfAborted();
     results = yield* executeAgentToolBatch({
       calls,
-      onResults: (completed) => {
+      onResult: (position, result) => {
         if (options.onProgress === undefined) return;
-        // 并行工具按完成顺序返回，入库时仍按模型调用顺序配对。
-        const toolCalls: NativeToolCall[] = [];
-        const results: AgentToolBatchResult[] = [];
-        completed.forEach((result, index) => {
-          if (result === undefined) return;
-          const call = calls[index]!;
-          toolCalls.push(call);
-          results.push({ toolCallId: call.callId, result });
-        });
-        options.onProgress([
-          ...transcript.slice(0, -1),
-          { role: "assistant", content: null, toolCalls },
-          { role: "tool", results },
-        ], results.length < calls.length);
+        if (calls.length === 1) {
+          options.onProgress([...transcript, assistant, {
+            role: "tool", results: [{ toolCallId: calls[0]!.callId, result }],
+          }]);
+        } else {
+          options.onProgress(transcript, { position, call: calls[position]!, result });
+        }
       },
       stepNumber,
       registry: options.registry,
@@ -553,7 +542,7 @@ async function* runToolStep(
       toolPermissionContext: options.toolPermissionContext,
     });
   } catch (error) {
-    transcript.push({
+    transcript.push(assistant, {
       role: "tool",
       results: error instanceof ToolBatchInterruptedError
         ? [...error.results]
@@ -568,8 +557,9 @@ async function* runToolStep(
     });
     throw error instanceof ToolBatchInterruptedError ? error.cause : error;
   }
-  transcript.push({
+  transcript.push(assistant, {
     role: "tool",
-    results: [...results],
+    results,
   });
+  if (calls.length > 1) options.onProgress?.(transcript);
 }
