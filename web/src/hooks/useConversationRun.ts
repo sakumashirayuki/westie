@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 
 import {
   conversationReducer,
@@ -486,33 +486,25 @@ export function useConversationRun(
   }
 
   /** 接回运行中的 Run：从 0 回放，衔接实时。 */
-  const resume = useCallback(
-    (
-      conversationId: string,
-      turnId: string,
-      runId: string,
-    ): void => {
-      if (activeRef.current !== null) return;
-      const active: ActiveRun = {
-        controller: new AbortController(),
-        turnId,
-        conversationId,
-        runId,
-        accepted: true,
-        lastSeq: 0,
-        terminated: false,
-        undeliveredSteering: [],
-        appliedSteering: new Set(),
-        submittedInput: "",
-        submittedAttachments: [],
-      };
-      activeRef.current = active;
-      setCanSteer(true);
-      void followRun(active, runId, "resume");
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  );
+  function resume(conversationId: string, turnId: string, runId: string): void {
+    if (activeRef.current !== null) return;
+    const active: ActiveRun = {
+      controller: new AbortController(),
+      turnId,
+      conversationId,
+      runId,
+      accepted: true,
+      lastSeq: 0,
+      terminated: false,
+      undeliveredSteering: [],
+      appliedSteering: new Set(),
+      submittedInput: "",
+      submittedAttachments: [],
+    };
+    activeRef.current = active;
+    setCanSteer(true);
+    void followRun(active, runId, "resume");
+  }
 
   return {
     input,

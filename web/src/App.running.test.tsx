@@ -190,6 +190,26 @@ describe("App while a run is active", () => {
     expect(screen.getByLabelText("运行中")).toBeTruthy();
   });
 
+  it("refreshes the selected conversation when its resumed run finishes", async () => {
+    render(
+      <MemoryRouter initialEntries={["/conversations/beta"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    await screen.findByRole("heading", { level: 2, name: "beta" });
+
+    vi.mocked(getConversation)
+      .mockResolvedValueOnce(alpha)
+      .mockResolvedValueOnce(detail("alpha", "alpha", false));
+    vi.mocked(subscribeConversationRun).mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole("button", { name: /alpha.*· alpha/ }));
+
+    await waitFor(() => {
+      const ids = vi.mocked(getConversation).mock.calls.map(([id]) => id);
+      expect(ids).toEqual(["beta", "alpha", "alpha"]);
+    });
+  });
+
   it("cancels an in-flight focus refresh when switching conversations", async () => {
     await openRunningAlpha();
     const load = vi.mocked(getConversation);

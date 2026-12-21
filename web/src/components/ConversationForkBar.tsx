@@ -36,7 +36,7 @@ export function ConversationForkBar({
   onNavigate: (conversationId: string) => void;
   onOpenTree: () => void;
   /** 使用 `defaultForkSeq` 打开分叉确认框。 */
-  onFork: () => void;
+  onFork: (forkSeq: number) => void;
   onFinish: () => void;
   /** 跳到直接父会话并定位 `forkSeq`。 */
   onLocateForkPoint: () => void;
@@ -117,7 +117,9 @@ export function ConversationForkBar({
                   ? "有已完成的轮次后可以分叉"
                   : "从当前分叉点创建子会话"
               }
-              onClick={onFork}
+              onClick={() => {
+                if (forkSeq !== null) onFork(forkSeq);
+              }}
             >
               分叉
             </button>

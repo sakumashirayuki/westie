@@ -50,6 +50,39 @@ test("forks from an earlier streamed answer without reloading", async ({ page, t
   await discardChild(page, parentUrl);
 });
 
+test("navigates the conversation tree and locates an inherited fork point", async ({ page, testSession }) => {
+  const { url, conversationId } = await testSession.prepare({
+    responses: [{ type: "text", chunks: ["主会话回答"] }],
+  });
+  const rootUrl = `${url}/conversations/${conversationId}`;
+  await page.goto(rootUrl);
+  await sendTurn(page, "主会话问题");
+  await forkAt(page, "主会话回答");
+  const parentUrl = page.url();
+  await forkAt(page, "主会话回答");
+  const childUrl = page.url();
+
+  const tree = page.getByRole("dialog", { name: "会话树" });
+  await page.getByRole("button", { name: "会话树" }).click();
+  const rows = tree.getByRole("navigation").getByRole("button");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.last()).toHaveAttribute("aria-current", "page");
+  await rows.first().click();
+  await expect(tree).toBeHidden();
+  await expect(page).toHaveURL(rootUrl);
+  await page.getByRole("button", { name: "继续子会话" }).click();
+  await expect(page).toHaveURL(childUrl);
+
+  await page.getByRole("button", { name: "定位分叉点" }).click();
+  await expect(page).toHaveURL(parentUrl);
+  const history = page.locator(".conversation-inheritance");
+  await expect(history).toHaveJSProperty("open", true);
+  await expect(history.getByText("主会话回答", { exact: true })).toBeInViewport();
+  await page.getByRole("button", { name: "继续子会话" }).click();
+  await discardChild(page, parentUrl);
+  await discardChild(page, rootUrl);
+});
+
 test("closes the finish dialog when another window discards the same child", async ({ page, context, testSession }) => {
   const { url, conversationId } = await testSession.prepare({
     responses: [
