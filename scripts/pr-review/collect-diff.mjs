@@ -3,8 +3,9 @@ import { Buffer } from "node:buffer";
 
 export const DIFF_LIMITS = {
   totalBytes: 60_000,
-  perFileBytes: 20_000,
+  perFileBytes: 60_000,
   maxFiles: 50,
+  maxBatches: 16,
 };
 
 // git diff 保留 3 行上下文，hunk 内的上下文行同样属于 GitHub 行内评论可落点的右侧行。
@@ -15,7 +16,12 @@ const DIFF_GIT_HEADER = /^diff --git a\/(.+) b\/(.+)$/;
 
 export function createExecGit(cwd = process.cwd()) {
   return function execGit(args) {
-    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    const result = spawnSync("git", ["-c", "core.quotePath=false", ...args], {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (result.error) throw result.error;
     if (result.status !== 0) {
       throw new Error(`git ${args.join(" ")} failed: ${result.stderr.trim()}`);
     }
@@ -39,9 +45,14 @@ export function parseDiff(diffText, limits = DIFF_LIMITS) {
   };
 
   for (const line of diffText.split("\n")) {
-    const gitMatch = line.match(DIFF_GIT_HEADER);
-    if (gitMatch) {
+    if (line.startsWith("diff --git ")) {
       flush();
+      const gitMatch = line.match(DIFF_GIT_HEADER);
+      if (!gitMatch) {
+        gaps.push(`无法解析文件路径，未送审 ${line}`);
+        current = null;
+        continue;
+      }
       current = { path: gitMatch[2], hunks: [], diffLines: [], binary: false, truncated: false };
       currentHunk = null;
       continue;
@@ -51,6 +62,8 @@ export function parseDiff(diffText, limits = DIFF_LIMITS) {
       current.binary = true;
       continue;
     }
+    // 删除行保留在审查材料中，不占用新文件的行号。
+    if (line) current.diffLines.push(line);
     const hunkMatch = line.match(HUNK_HEADER);
     if (hunkMatch) {
       currentHunk = {
@@ -61,7 +74,6 @@ export function parseDiff(diffText, limits = DIFF_LIMITS) {
         cursor: Number(hunkMatch[3]),
       };
       current.hunks.push(currentHunk);
-      current.diffLines.push(line);
       continue;
     }
     if (currentHunk && (line.startsWith("+") || line.startsWith(" "))) {
@@ -71,44 +83,54 @@ export function parseDiff(diffText, limits = DIFF_LIMITS) {
         currentHunk.contextLines.push(currentHunk.cursor);
       }
       currentHunk.cursor += 1;
-      current.diffLines.push(line);
-    } else if (line.startsWith("index ") || line.startsWith("--- ") || line.startsWith("+++ ")) {
-      current.diffLines.push(line);
     }
   }
   flush();
 
-  return applyLimits(files, gaps, limits);
+  return groupFiles(files, gaps, limits);
 }
 
-function applyLimits(files, gaps, limits) {
-  const kept = [];
-  let usedBytes = 0;
+function priority(path) {
+  if (path.startsWith("docs/") || path.endsWith(".md")) return 2;
+  if (/^(test|e2e)\/|\.(test|spec)\./.test(path)) return 1;
+  return 0;
+}
 
-  if (files.length > limits.maxFiles) {
-    const skipped = files.splice(limits.maxFiles);
-    gaps.push(`审查文件数超过 ${limits.maxFiles} 个，跳过 ${skipped.length} 个文件：${skipped.map((f) => f.path).join(", ")}`);
+function groupFiles(files, gaps, limits) {
+  const totalFiles = files.length + gaps.length;
+  const batches = [];
+  let batch;
+  let batchBytes = 0;
+  let totalBytes = 0;
+  const fileLimit = Math.min(limits.perFileBytes, limits.totalBytes);
+
+  // 优先送审实现，同类文件保留 Git 路径顺序。文件整体移入下一批，避免拆散 hunk。
+  files.sort((a, b) => priority(a.path) - priority(b.path));
+  for (const [index, file] of files.entries()) {
+    const text = file.diffLines.join("\n");
+    file.truncated = Buffer.byteLength(text) > fileLimit;
+    file.diffText = file.truncated ? truncateLines(file.diffLines, fileLimit) : text;
+    const bytes = Buffer.byteLength(file.diffText);
+    if (!batch || batch.length >= limits.maxFiles || batchBytes + bytes > limits.totalBytes) {
+      if (batches.length >= limits.maxBatches) {
+        const skipped = files.slice(index);
+        const paths = skipped.slice(0, limits.maxFiles).map((f) => f.path).join(", ");
+        gaps.push(`超过 ${limits.maxBatches} 批，${skipped.length} 个文件未送审：${paths}${skipped.length > limits.maxFiles ? " 等" : ""}`);
+        break;
+      }
+      batch = [];
+      batchBytes = 0;
+      batches.push(batch);
+    }
+    if (file.truncated) {
+      gaps.push(`${file.path}: 单文件 diff 超过 ${fileLimit} 字节，已按行截断，该文件不发行内评论`);
+    }
+    batch.push(file);
+    batchBytes += bytes;
+    totalBytes += bytes;
   }
 
-  for (const file of files) {
-    let text = file.diffLines.join("\n");
-    const fileBytes = Buffer.byteLength(text);
-    if (fileBytes > limits.perFileBytes) {
-      text = truncateLines(file.diffLines, limits.perFileBytes);
-      file.truncated = true;
-      gaps.push(`${file.path}: 单文件 diff 超过 ${limits.perFileBytes} 字节，已按行截断，该文件不发行内评论`);
-    }
-    const chunkBytes = Buffer.byteLength(text);
-    if (usedBytes + chunkBytes > limits.totalBytes) {
-      gaps.push(`${file.path} 及之后的文件：diff 总量超过 ${limits.totalBytes} 字节，未送审`);
-      break;
-    }
-    file.diffText = text;
-    usedBytes += chunkBytes;
-    kept.push(file);
-  }
-
-  return { files: kept, coverageGaps: gaps, totalBytes: usedBytes };
+  return { files: batches.flat(), batches, coverageGaps: gaps, totalBytes, totalFiles };
 }
 
 function truncateLines(lines, maxBytes) {
@@ -142,15 +164,12 @@ export function collectDiff({ event, execGit, limits = DIFF_LIMITS }) {
     throw new Error("merge-base 到 head 的 diff 为空，没有可审查内容");
   }
 
-  const parsed = parseDiff(diffText, limits);
   return {
     prNumber: pullRequest.number,
     baseSha,
     headSha,
     mergeBase,
-    files: parsed.files,
-    coverageGaps: parsed.coverageGaps,
-    totalBytes: parsed.totalBytes,
+    ...parseDiff(diffText, limits),
   };
 }
 

@@ -73,15 +73,50 @@ test("parseDiff 记录 hunk 内上下文行号，删除行不占右侧行号", (
 
   assert.deepEqual(sse.hunks[0].addedLines, [12]);
   assert.deepEqual(sse.hunks[0].contextLines, [10, 11, 13, 14]);
+  assert.match(index.diffText, /-import old from "old";\n\+import fresh/);
   assert.deepEqual(index.hunks[0].addedLines, [5]);
   assert.deepEqual(index.hunks[0].contextLines, [4, 6]);
 });
 
-test("parseDiff 在文件数超限时把多余文件写入缺口", () => {
-  const result = parseDiff(SAMPLE_DIFF, { totalBytes: 1_000_000, perFileBytes: 1_000_000, maxFiles: 1 });
+test("parseDiff 在文件数和批次均超限时把多余文件写入缺口", () => {
+  const result = parseDiff(SAMPLE_DIFF, { totalBytes: 1_000_000, perFileBytes: 1_000_000, maxFiles: 1, maxBatches: 1 });
   assert.equal(result.files.length, 1);
   assert.equal(result.files[0].path, "src/http/sse.ts");
   assert.ok(result.coverageGaps.some((gap) => gap.includes("src/index.ts")));
+});
+
+test("parseDiff 保留纯删除的内容，删除行没有右侧评论位置", () => {
+  const { files } = parseDiff(`diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -4 +3,0 @@
+-controller.abort();
+`);
+  assert.match(files[0].diffText, /-controller\.abort\(\);/);
+  assert.deepEqual(files[0].hunks[0].addedLines, []);
+  assert.deepEqual(files[0].hunks[0].contextLines, []);
+});
+
+test("parseDiff 按文件换批，文档不挤占实现代码的预算", () => {
+  const diff = [
+    ["docs/spec.md", 400],
+    ["test/a.test.ts", 180],
+    ["src/a.ts", 220],
+    ["web/src/a.ts", 230],
+  ].map(([path, size]) => `diff --git a/${path} b/${path}\n@@ -0,0 +1 @@\n+${"x".repeat(size)}`).join("\n");
+  const limits = { totalBytes: 500, perFileBytes: 500, maxFiles: 50, maxBatches: 3 };
+  const { batches, totalFiles, coverageGaps } = parseDiff(diff, limits);
+  assert.equal(totalFiles, 4);
+  assert.deepEqual(coverageGaps, []);
+  assert.deepEqual(batches.map((batch) => batch.map((file) => file.path)), [
+    ["src/a.ts", "web/src/a.ts"], ["test/a.test.ts"], ["docs/spec.md"],
+  ]);
+  for (const batch of batches) {
+    assert.ok(batch.reduce((sum, file) => sum + Buffer.byteLength(file.diffText), 0) <= limits.totalBytes);
+  }
+  const limited = parseDiff(diff, { ...limits, maxBatches: 1 });
+  assert.deepEqual(limited.files.map((file) => file.path), ["src/a.ts", "web/src/a.ts"]);
+  assert.match(limited.coverageGaps[0], /test\/a.test.ts.*docs\/spec.md/);
 });
 
 test("parseDiff 在单文件超限时按行截断并标记", () => {

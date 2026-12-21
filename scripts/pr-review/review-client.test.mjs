@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { parseDiff } from "./collect-diff.mjs";
 import { callChatCompletions, runReview, validateReviewOutput } from "./review-client.mjs";
 
 const DIFF_BUNDLE = {
@@ -116,6 +117,85 @@ test("runReview 缺少规则或规则为空时不请求模型", async () => {
     );
   }
   assert.equal(harness.calls.length, 0);
+});
+
+test("runReview 超过 50 个文件时分批送审，在全局上限内优先保留后续批次的严重缺陷", async () => {
+  const diff = Array.from({ length: 51 }, (_, i) =>
+    `diff --git a/src/${i}.ts b/src/${i}.ts\n@@ -1 +0,0 @@\n-remove(${i});`
+  ).join("\n");
+  const finding = (path, severity) => ({
+    path, severity, category: "functional", title: "问题", evidence: "证据", suggestion: "修复",
+  });
+  const harness = fakeFetch([
+    modelResponse({ summary: "第一批", findings: [finding("src/0.ts", "P2"), finding("src/50.ts", "P0")] }),
+    modelResponse({ summary: "第二批", findings: [finding("src/50.ts", "P1")] }),
+  ]);
+  const result = await runReview({
+    event: EVENT,
+    diffBundle: { ...DIFF_BUNDLE, ...parseDiff(diff) },
+    reviewRules: "目标提交规则",
+    baseUrl: "https://api.deepseek.com",
+    fetchImpl: harness.fetch,
+    maxFindings: 1,
+  });
+
+  assert.equal(harness.calls.length, 2);
+  const inputs = harness.calls.map(({ options }) => {
+    const { messages } = JSON.parse(options.body);
+    assert.ok(messages[0].content.includes("目标提交规则"));
+    return messages[1].content;
+  });
+  assert.ok(!inputs[0].includes("src/50.ts"));
+  assert.ok(inputs[1].includes("src/50.ts"));
+  assert.equal(inputs.join("\n").match(/-remove\(\d+\);/g).length, 51);
+  assert.deepEqual(result.findings, [finding("src/50.ts", "P1")]);
+  assert.match(result.summary, /51\/51/);
+  assert.ok(result.coverageGaps.some((gap) => gap.includes("已丢弃")));
+  assert.ok(result.coverageGaps.some((gap) => gap.includes("超过上限")));
+});
+
+test("runReview 任一批返回非法数据时拒绝发布部分结果", async () => {
+  const harness = fakeFetch([
+    modelResponse({ summary: "第一批无问题", findings: [] }),
+    { status: 200, body: JSON.stringify({ choices: [{ message: { content: "invalid" } }] }) },
+  ]);
+  const files = [...DIFF_BUNDLE.files, { path: "src/b.ts", diffText: "+b" }];
+  await assert.rejects(runReview({
+    event: EVENT,
+    diffBundle: { ...DIFF_BUNDLE, files, batches: files.map((file) => [file]) },
+    reviewRules: "目标提交规则",
+    baseUrl: "https://api.deepseek.com",
+    fetchImpl: harness.fetch,
+  }), /不是合法 JSON/);
+  assert.equal(harness.calls.length, 2);
+});
+
+test("runReview 不把存在截断的审查报告为通过", async () => {
+  const harness = fakeFetch([modelResponse({ summary: "审查通过", findings: [] })]);
+  const result = await runReview({
+    event: EVENT,
+    diffBundle: { ...DIFF_BUNDLE, files: [{ ...DIFF_BUNDLE.files[0], truncated: true }], coverageGaps: ["已截断"] },
+    reviewRules: "目标提交规则",
+    baseUrl: "https://api.deepseek.com",
+    fetchImpl: harness.fetch,
+  });
+  assert.doesNotMatch(result.summary, /审查通过/);
+  assert.match(result.summary, /完整送审 0\/1/);
+  assert.deepEqual(result.coverageGaps, ["已截断"]);
+});
+
+test("runReview 只有二进制变更时保留覆盖缺口，不发送空请求", async () => {
+  const harness = fakeFetch([]);
+  const diff = parseDiff("diff --git a/icon.png b/icon.png\nBinary files a/icon.png and b/icon.png differ\n");
+  const result = await runReview({
+    event: EVENT,
+    diffBundle: { ...DIFF_BUNDLE, ...diff },
+    reviewRules: "目标提交规则",
+    fetchImpl: harness.fetch,
+  });
+  assert.equal(harness.calls.length, 0);
+  assert.match(result.summary, /完整送审 0\/1/);
+  assert.match(result.coverageGaps[0], /icon.png/);
 });
 
 test("callChatCompletions 对 5xx 重试后成功", async () => {
