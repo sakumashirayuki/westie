@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { isRootConversation } from "../conversation-tree";
@@ -7,6 +7,7 @@ import {
   HttpRunError,
   type ConversationDetail,
 } from "../run-client";
+import { redirectPath } from "./useConversationFork";
 import type { useConversationList } from "./useConversationList";
 import type { useConversationRun } from "./useConversationRun";
 
@@ -20,140 +21,99 @@ export interface ConversationLoaderOptions {
 /** 已结束子会话跳转后给用户的提示。 */
 export const CLOSED_CHILD_NOTICE = "子会话已结束，已回到上级会话。";
 
-/**
- * 当前会话跟着路由走：id 变了就加载并灌进运行状态。打开已结束的子会话时按
- * 410 响应里的 redirectId 跳转，并提示已回到上级会话。404 回首页。
- *
- * 只有根详情写入侧栏：子会话不是侧栏条目，选中子会话时由调用方高亮其根。
- */
-export function useConversationLoader({
-  conversationId,
-  run,
-  catalog,
-}: ConversationLoaderOptions) {
+type LoadSource = "route" | "sync" | "local-run";
+
+/** 切换路由时重置会话，同一会话内的刷新保留草稿和正在显示的事件流。 */
+export function useConversationLoader(options: ConversationLoaderOptions) {
+  const { conversationId } = options;
   const navigate = useNavigate();
-  const [conversation, setConversation] =
-    useState<ConversationDetail | null>(null);
+  const [conversation, setConversation] = useState<ConversationDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
-  const runRef = useRef(run);
-  runRef.current = run;
-  const catalogRef = useRef(catalog);
-  catalogRef.current = catalog;
-  /** 当前路由的会话 ID；reload 的响应回来时据此丢弃已切走的旧结果。 */
-  const currentIdRef = useRef(conversationId);
-  currentIdRef.current = conversationId;
-  /** 跳转后保留到目标会话加载完成的提示。 */
-  const pendingNoticeRef = useRef<string | undefined>(undefined);
+
+  // 请求返回时读取当前路由和最新的 run、catalog，避免它们的变化触发重新加载。
+  const latest = useRef(options);
+  latest.current = options;
   const revisionRef = useRef<number | undefined>(undefined);
-
-  /**
-   * 打开已结束子会话时按 410 响应跳转到最近可访问上级；是这类错误返回 true。
-   * 提示要跨过这次跳转：目标会话的加载 effect 会先清空旧提示，这里先存起来。
-   */
-  function redirectClosedConversation(error: unknown): boolean {
-    if (!(error instanceof HttpRunError) || error.closed === undefined) {
-      return false;
-    }
-    const closed = error.closed;
-    setRedirectNotice(CLOSED_CHILD_NOTICE);
-    navigate(
-      closed.archived
-        ? `/archived/${encodeURIComponent(closed.redirectId)}`
-        : `/conversations/${encodeURIComponent(closed.redirectId)}`,
-      { replace: true },
-    );
-    return true;
-  }
-
-  // 初次加载、跨窗口刷新和 Run 收尾请求可能乱序返回。
-  const applyDetail = useCallback((detail: ConversationDetail, resume: boolean) => {
-    if (detail.id !== currentIdRef.current) return false;
-    if (revisionRef.current !== undefined && detail.revision < revisionRef.current) {
-      return false;
-    }
-    const initial = revisionRef.current === undefined;
-    revisionRef.current = detail.revision;
-    setConversation(detail);
-    if (isRootConversation(detail)) catalogRef.current.upsert(detail);
-    const currentRun = runRef.current;
-    const lastTurn = detail.turns.at(-1);
-    const lastRun = lastTurn?.runs.at(-1);
-    if (initial) {
-      currentRun.hydrate(detail);
-    } else if (!currentRun.isActive() && (resume || lastRun?.status !== "running")) {
-      currentRun.mergeDetail(detail);
-    }
-    if (resume && lastTurn !== undefined && lastRun?.status === "running") {
-      currentRun.resume(detail.id, lastTurn.id, lastRun.id);
-    }
-    return true;
-  }, []);
+  const pendingNoticeRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
+    latest.current.run.reset();
+    revisionRef.current = undefined;
+    setConversation(null);
+    setLoading(conversationId !== undefined);
     if (conversationId === undefined) {
-      setConversation(null);
       setNotice(undefined);
-      run.setInput("");
-      run.reset();
-      setLoading(false);
       return;
     }
 
-    const controller = new AbortController();
     setError(undefined);
-    // 已结束子会话的跳转提示要跟着跳到目标会话继续显示，普通切换则清空旧提示。
     setNotice(pendingNoticeRef.current);
     pendingNoticeRef.current = undefined;
-    setLoading(true);
-    setConversation(null);
-    revisionRef.current = undefined;
-    run.reset();
-    void getConversation(conversationId, { signal: controller.signal })
-      .then((detail) => {
-        if (!controller.signal.aborted) applyDetail(detail, true);
-      })
-      .catch((loadError: unknown) => {
-        if (controller.signal.aborted) return;
-        if (redirectClosedConversation(loadError)) return;
-        const notFound = loadError instanceof HttpRunError &&
-          loadError.status === 404;
-        setError(notFound ? "会话不存在或已被删除。" : "加载会话失败，请重试。");
-        if (notFound) navigate("/", { replace: true });
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
+    const controller = new AbortController();
+    void loadDetail("route", controller.signal).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
     return () => controller.abort();
-    // 只跟路由 id 走；run、catalog、conversation 都是读当下的值，不应触发重载。
   }, [conversationId]);
 
-  /** 同会话只合并已保存的轮次。聚焦或跨窗口同步时也接回其他窗口发起的 Run。 */
-  const fetchDetail = useCallback(async (
-    resume: boolean,
-  ): Promise<ConversationDetail | undefined> => {
-    if (conversationId === undefined) return undefined;
+  async function loadDetail(
+    source: LoadSource,
+    signal?: AbortSignal,
+  ): Promise<ConversationDetail | undefined> {
+    if (conversationId === undefined) return;
     try {
-      const detail = await getConversation(conversationId);
-      return applyDetail(detail, resume) ? detail : undefined;
-    } catch (reloadError: unknown) {
-      if (currentIdRef.current !== conversationId) return undefined;
-      if (redirectClosedConversation(reloadError)) return undefined;
-      if (reloadError instanceof HttpRunError && reloadError.status === 404) {
+      const detail = await getConversation(conversationId, { signal });
+      if (signal?.aborted || detail.id !== latest.current.conversationId) return;
+
+      // 首次加载和刷新可能乱序返回。只用第一份有效详情初始化页面。
+      const previousRevision = revisionRef.current;
+      if (previousRevision !== undefined && detail.revision < previousRevision) return;
+      revisionRef.current = detail.revision;
+      setConversation(detail);
+      if (isRootConversation(detail)) latest.current.catalog.upsert(detail);
+      syncRun(detail, source, previousRevision === undefined);
+      return detail;
+    } catch (error) {
+      if (signal?.aborted || conversationId !== latest.current.conversationId) return;
+      if (error instanceof HttpRunError && error.closed) {
+        setRedirectNotice(CLOSED_CHILD_NOTICE);
+        navigate(redirectPath(error.closed), { replace: true });
+      } else if (error instanceof HttpRunError && error.status === 404) {
         setError("会话不存在或已被删除。");
         navigate("/", { replace: true });
+      } else if (source === "route") {
+        setError("加载会话失败，请重试。");
       }
-      return undefined;
     }
-  }, [conversationId, navigate, applyDetail]);
+  }
 
-  /** 同步类刷新：同时按最新详情恢复运行状态。 */
-  const reload = useCallback(() => fetchDetail(true), [fetchDetail]);
+  function syncRun(
+    detail: ConversationDetail,
+    source: LoadSource,
+    initial: boolean,
+  ): void {
+    const { run } = latest.current;
+    const lastTurn = detail.turns.at(-1);
+    const lastRun = lastTurn?.runs.at(-1);
+    const running = lastRun?.status === "running";
 
-  /** Run 收尾后的刷新：只更新详情里的锚点、回传与版本，保留本轮已渲染的内容。 */
-  const refreshDetail = useCallback(() => fetchDetail(false), [fetchDetail]);
+    if (initial) {
+      run.hydrate(detail);
+    } else {
+      // 实时内容由事件流更新。本窗口受理时发出的请求也可能在 Run 结束后才返回。
+      if (run.isActive()) return;
+      if (source === "local-run" && running) return;
+      run.mergeDetail(detail);
+    }
+    // 打开会话或跨窗口同步时，接回服务端仍在运行的 Run。
+    if (source !== "local-run" && lastTurn && running) {
+      run.resume(detail.id, lastTurn.id, lastRun.id);
+    }
+  }
 
+  /** 跳转提示保留到下一个会话，普通切换时清空。 */
   function setRedirectNotice(text: string): void {
     pendingNoticeRef.current = text;
     setNotice(text);
@@ -173,8 +133,8 @@ export function useConversationLoader({
     error,
     notice,
     show,
-    reload,
-    refreshDetail,
+    reload: () => loadDetail("sync"),
+    refreshDetail: () => loadDetail("local-run"),
     setRedirectNotice,
   };
 }
