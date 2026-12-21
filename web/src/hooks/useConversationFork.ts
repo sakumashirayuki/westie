@@ -239,7 +239,6 @@ export function useConversationFork({
     ) {
       return;
     }
-    summaryController.current?.abort();
     const controller = new AbortController();
     summaryController.current = controller;
     setFinishDialog({ ...dialog, generating: true, error: undefined });
