@@ -22,6 +22,14 @@ export interface ConversationLoaderOptions {
 /** 已结束子会话跳转后给用户的提示。 */
 export const CLOSED_CHILD_NOTICE = "子会话已结束，已回到上级会话。";
 
+/**
+ * 会话详情请求的触发原因。
+ * - route：打开或切换会话时加载详情。
+ * - sync：窗口重新聚焦、收到跨窗口通知、打开会话树或遇到操作冲突时同步详情。
+ * - local-run：本窗口的 Run 被受理或结束时刷新详情，无需重新订阅事件流。
+ *
+ * 请求可能乱序返回，只有当前会话收到的第一份有效详情会让 syncRun 的 initial 为 true。
+ */
 type LoadSource = "route" | "sync" | "local-run";
 
 /** 切换路由时重置会话，同一会话内的刷新保留草稿和正在显示的事件流。 */
