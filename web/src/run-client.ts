@@ -784,9 +784,7 @@ function parseConversationTurn(value: unknown): ConversationTurn {
     typeof value.createdAt !== "string" ||
     typeof value.updatedAt !== "string" ||
     !Array.isArray(value.runs) ||
-    !(
-      value.openingSeq === undefined || isNonNegativeInteger(value.openingSeq)
-    ) ||
+    !isNonNegativeInteger(value.openingSeq) ||
     !(
       value.assistantMessage === undefined ||
       typeof value.assistantMessage === "string"
@@ -808,8 +806,7 @@ function parseConversationTurn(value: unknown): ConversationTurn {
     status: value.status,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
-    // 兼容旧夹具：缺少开场序号时按 0 处理，界面只用于排序，不推断真实位置。
-    openingSeq: value.openingSeq === undefined ? 0 : value.openingSeq,
+    openingSeq: value.openingSeq,
     runs: value.runs.map(parseConversationRun),
     ...(value.attachments === undefined
       ? {}
@@ -853,7 +850,7 @@ function parseConversationRun(value: unknown): ConversationRun {
     !isConversationRunStatus(value.status) ||
     typeof value.createdAt !== "string" ||
     typeof value.updatedAt !== "string" ||
-    !(value.firstSeq === undefined || value.firstSeq === null || isNonNegativeInteger(value.firstSeq)) ||
+    !(value.firstSeq === null || isNonNegativeInteger(value.firstSeq)) ||
     !(value.error === undefined || isConversationRunError(value.error)) ||
     !isRunUsageTotals(value.usage) ||
     !Array.isArray(value.steeringMessages) ||
@@ -866,8 +863,7 @@ function parseConversationRun(value: unknown): ConversationRun {
     id: value.id,
     attempt: value.attempt,
     status: value.status,
-    // 兼容旧夹具：缺少该字段时按「没有已保存转录」处理。
-    firstSeq: value.firstSeq === undefined ? null : value.firstSeq,
+    firstSeq: value.firstSeq,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     ...(value.error === undefined

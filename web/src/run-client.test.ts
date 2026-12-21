@@ -215,7 +215,7 @@ describe("conversation client", () => {
     });
   });
 
-  it("lists conversations with an encoded cursor and loads full detail", async () => {
+  function conversationFixture() {
     const summary = {
       id: "conversation/1",
       revision: 2,
@@ -280,6 +280,11 @@ describe("conversation client", () => {
         }],
       }],
     };
+    return { summary, detail };
+  }
+
+  it("lists conversations with an encoded cursor and loads full detail", async () => {
+    const { summary, detail } = conversationFixture();
     const fetcher = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({
         items: [{
@@ -327,7 +332,7 @@ describe("conversation client", () => {
     );
   });
 
-  it("rejects malformed conversation pages and detail runs", async () => {
+  it("rejects malformed conversation pages", async () => {
     await expect(listConversations({
       fetch: vi.fn(async () => new Response(JSON.stringify({
         items: [],
@@ -336,67 +341,35 @@ describe("conversation client", () => {
     })).rejects.toEqual(
       new RunProtocolError("服务端返回了无效的会话列表。"),
     );
-
-    await expect(getConversation("conversation-1", {
-      fetch: vi.fn(async () => new Response(JSON.stringify({
-        id: "conversation-1",
-        revision: 0,
-        executionMode: "workspace_sandbox",
-        title: null,
-        createdAt: "2026-07-23T00:00:00.000Z",
-        updatedAt: "2026-07-23T00:00:00.000Z",
-        workspace: {
-          name: "project",
-          canonicalPath: "/Users/example/project",
-        },
-        usage: emptyRunUsageTotals(),
-        turns: [{
-          id: "turn-1",
-          userMessage: "Question",
-          status: "completed",
-          createdAt: "2026-07-23T00:00:00.000Z",
-          updatedAt: "2026-07-23T00:00:00.000Z",
-          runs: [{ id: "run-1", attempt: 0, status: "completed" }],
-        }],
-      }), { status: 200 })),
-    })).rejects.toEqual(
-      new RunProtocolError("服务端返回了无效的会话数据。"),
-    );
   });
 
-  it("rejects malformed persisted run errors", async () => {
-    await expect(getConversation("conversation-1", {
-      fetch: vi.fn(async () => new Response(JSON.stringify({
-        id: "conversation-1",
-        revision: 0,
-        executionMode: "workspace_sandbox",
-        title: null,
-        createdAt: "2026-07-23T00:00:00.000Z",
-        updatedAt: "2026-07-23T00:00:00.000Z",
-        workspace: {
-          name: "project",
-          canonicalPath: "/Users/example/project",
-        },
-        usage: emptyRunUsageTotals(),
-        turns: [{
-          id: "turn-1",
-          userMessage: "Question",
-          status: "failed",
-          createdAt: "2026-07-23T00:00:00.000Z",
-          updatedAt: "2026-07-23T00:00:00.000Z",
-          runs: [{
-            id: "run-1",
-            attempt: 1,
-            status: "failed",
-            createdAt: "2026-07-23T00:00:00.000Z",
-            updatedAt: "2026-07-23T00:00:00.000Z",
-            error: { code: 42, message: "Model failed." },
-          }],
-        }],
-      }), { status: 200 })),
-    })).rejects.toEqual(
-      new RunProtocolError("服务端返回了无效的会话数据。"),
-    );
+  it.each([
+    ["missing openingSeq", { openingSeq: undefined }, {}],
+    ["missing firstSeq", {}, { firstSeq: undefined }],
+    ["invalid attempt", {}, { attempt: 0 }],
+    ["invalid error code", {}, { error: { code: 42, message: "Model failed." } }],
+  ] as const)("rejects conversation detail with %s", async (_, turnFields, runFields) => {
+    const { detail } = conversationFixture();
+    const turn = detail.turns[0]!;
+    const body = {
+      ...detail,
+      turns: [{ ...turn, ...turnFields, runs: [{ ...turn.runs[0], ...runFields }] }],
+    };
+
+    await expect(getConversation(detail.id, {
+      fetch: async () => Response.json(body),
+    })).rejects.toEqual(new RunProtocolError("服务端返回了无效的会话数据。"));
+  });
+
+  it("accepts an explicit null firstSeq for a retry without new messages", async () => {
+    const { detail } = conversationFixture();
+    const turn = detail.turns[0]!;
+    const retry = { ...turn.runs[0], id: "run-2", attempt: 2, firstSeq: null };
+    const body = { ...detail, turns: [{ ...turn, runs: [...turn.runs, retry] }] };
+
+    await expect(getConversation(detail.id, {
+      fetch: async () => Response.json(body),
+    })).resolves.toEqual(body);
   });
 
   it.each([undefined, null, "dangerous"])(
