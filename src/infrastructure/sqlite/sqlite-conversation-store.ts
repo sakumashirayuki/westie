@@ -389,7 +389,11 @@ export class SQLiteConversationStore implements ConversationStore {
     };
   }
 
-  /** 每个 Run 第一条已保存转录的序号；没有新增消息的重试没有记录，读取为 null。 */
+  /**
+   * 查询每个 Run 写入的第一条消息的序号（seq）。
+   * 首次运行取用户提问的序号，重试取本次新增的第一条消息的序号。
+   * 没有新增消息的重试不出现在结果中。
+   */
   #readRunFirstSeqs(conversationId: string): Map<string, number> {
     const rows = this.database.prepare(`
       SELECT transcript_messages.run_id AS run_id, MIN(transcript_messages.seq) AS first_seq
