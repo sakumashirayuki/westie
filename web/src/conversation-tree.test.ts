@@ -76,7 +76,7 @@ describe("splitThreadHistory", () => {
     const pending = { seq: null, summary: "待排定回传" };
     const history = splitThreadHistory({
       fork: { parentId: "a", forkSeq: 2, state: "open" },
-      inherited: [{ seq: 1, message: { role: "assistant", content: "父会话回答" } }],
+      inherited: [{ seq: 1, roleLabel: "Westie", preview: "父会话回答" }],
       returns: [atFork, later, pending],
     });
 

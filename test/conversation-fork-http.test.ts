@@ -131,14 +131,17 @@ test("POST :fork creates one open child and rejects a second one", async (t) => 
   assert.equal(detail.status, 200);
   const body = await detail.json() as {
     chain: { id: string; forkSeq: number | null }[];
-    inherited: { seq: number }[];
+    inherited: unknown[];
     returns: unknown[];
   };
   assert.deepEqual(body.chain.map(({ id, forkSeq }) => [id, forkSeq]), [
     [root.id, null],
     [conversationId, 1],
   ]);
-  assert.deepEqual(body.inherited.map(({ seq }) => seq), [0, 1]);
+  assert.deepEqual(body.inherited, [
+    { seq: 0, roleLabel: "你", preview: "问题一" },
+    { seq: 1, roleLabel: "Westie", preview: "回答一" },
+  ]);
   assert.deepEqual(body.returns, []);
 
   // 同一父会话已有开放子节点。

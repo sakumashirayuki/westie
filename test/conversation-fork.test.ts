@@ -260,8 +260,8 @@ test("segmented inheritance reads only the parent prefix and the child's own tur
   const b = store.getConversation(childB);
   assert.deepEqual(b.fork, { parentId: root.id, forkSeq: 1, state: "open" });
   assert.deepEqual(b.inherited, [
-    { seq: 0, message: { role: "user", content: "q1" } },
-    { seq: 1, message: { role: "assistant", content: "a1" } },
+    { seq: 0, roleLabel: "你", preview: "q1" },
+    { seq: 1, roleLabel: "Westie", preview: "a1" },
   ]);
   assert.deepEqual(b.turns, []);
   assert.equal(b.title, "a1");
@@ -313,7 +313,7 @@ test("segmented inheritance reads only the parent prefix and the child's own tur
   // 从继承区再分叉：只继承到该位置为止，界面上的直接父节点仍是上一跳。
   const childD = store.createFork({ parentId: childC, forkSeq: 0 });
   assert.deepEqual(store.getConversation(childD).inherited, [
-    { seq: 0, message: { role: "user", content: "q1" } },
+    { seq: 0, roleLabel: "你", preview: "q1" },
   ]);
   assert.deepEqual(
     store.getConversation(childD).chain.map(({ id }) => id),
@@ -395,6 +395,27 @@ test("a return anchor shows up once as a return card and never in the inherited 
   assert.deepEqual(store.loadConversationCompactions(nested), [compaction(1, "父摘要")]);
 });
 
+test("inherited previews label automatic messages without changing the model transcript", (t) => {
+  const { store } = createStore(t);
+  const root = store.createConversation("/workspace/project", "workspace_sandbox");
+  const run = store.beginRun(root.id, "排查", "run-1");
+  const messages: TranscriptMessage[] = [
+    { role: "user", source: "sub_agent", subAgentRunId: "child-run", content: " 子任务完成 " },
+    { role: "user", source: "stop_hook", content: '{"passed":true}' },
+    { role: "assistant", content: "完成" },
+  ];
+  store.appendRunMessages(root.id, run.turnId, run.runId, messages, {
+    status: "completed",
+    finalAnswer: "完成",
+  });
+  const child = store.createFork({ parentId: root.id, forkSeq: 3 });
+  assert.deepEqual(store.getConversation(child).inherited.slice(1, 3), [
+    { seq: 1, roleLabel: "子任务结果", preview: "子任务完成" },
+    { seq: 2, roleLabel: "完成检查", preview: '{"passed":true}' },
+  ]);
+  assert.deepEqual(store.loadConversationTranscript(child).slice(1), messages);
+});
+
 test("attachments are readable only inside the visible prefix", (t) => {
   const { store } = createStore(t);
   const root = store.createConversation("/workspace/project", "workspace_sandbox");
@@ -403,8 +424,8 @@ test("attachments are readable only inside the visible prefix", (t) => {
 
   const early = store.createFork({ parentId: root.id, forkSeq: 1 });
   assert.deepEqual(
-    store.getConversation(early).inherited[0]?.message,
-    { role: "user", content: "看图", attachmentIds: ["att-1"] },
+    store.getConversation(early).inherited[0],
+    { seq: 0, roleLabel: "你", preview: "看图（含 1 张图片）", attachmentIds: ["att-1"] },
   );
   assert.deepEqual(store.readAttachment(early, "att-1")?.data, PNG);
   // 越界图片按不存在处理，不泄露父侧后来的内容。
@@ -441,7 +462,7 @@ test("a fork from an image-only opening uses the fallback title", (t) => {
   const fromImage = store.createFork({ parentId: root.id, forkSeq: 0 });
   assert.equal(store.getConversation(fromImage).title, "子会话");
   assert.deepEqual(store.getConversation(fromImage).inherited, [
-    { seq: 0, message: { role: "user", content: "", attachmentIds: ["att-1"] } },
+    { seq: 0, roleLabel: "你", preview: "（含 1 张图片）", attachmentIds: ["att-1"] },
   ]);
 
   store.finishFork({ conversationId: fromImage, revision: 0, action: "discard" });
@@ -591,7 +612,7 @@ test("fork anchors accept user messages and completed answers, not tool batches"
   // 开场用户消息可选，只是不作为历史入口。
   const fromOpening = store.createFork({ parentId: conversation.id, forkSeq: 0 });
   assert.deepEqual(store.getConversation(fromOpening).inherited, [
-    { seq: 0, message: { role: "user", content: "跑一下" } },
+    { seq: 0, roleLabel: "你", preview: "跑一下" },
   ]);
   store.finishFork({ conversationId: fromOpening, revision: 0, action: "discard" });
   // 已完成轮次的末尾也是可选分叉点，标题和继承范围都取该序号对应的消息。
@@ -599,6 +620,31 @@ test("fork anchors accept user messages and completed answers, not tool batches"
   const detail = store.getConversation(fromCompletedAnswer);
   assert.equal(detail.title, "完成");
   assert.deepEqual(detail.inherited.map(({ seq }) => seq), [0, 1, 2, 3]);
+  assert.deepEqual(detail.inherited.slice(1, 3), [
+    {
+      seq: 1,
+      roleLabel: "Westie",
+      preview: "调用工具：read_file",
+      details: {
+        label: "查看工具调用",
+        records: [{ callId: "call-1", name: "read_file", arguments: "{}" }],
+      },
+    },
+    {
+      seq: 2,
+      roleLabel: "工具",
+      preview: "工具结果：read_file",
+      details: {
+        label: "查看工具结果",
+        records: [{
+          toolCallId: "call-1",
+          status: "success",
+          tool: "read_file",
+          output: { text: "ok" },
+        }],
+      },
+    },
+  ]);
   store.finishFork({
     conversationId: fromCompletedAnswer,
     revision: 0,

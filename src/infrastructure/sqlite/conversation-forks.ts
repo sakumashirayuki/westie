@@ -15,6 +15,7 @@ import {
 import { ConversationNotFoundError } from "../../domain/conversation.js";
 import {
   ConversationClosedError,
+  toInheritedMessageView,
   type ConversationAnchorView,
   type ConversationChainEntry,
   type ConversationForkState,
@@ -247,14 +248,16 @@ function readVisibleEntries(
  * 同位置的「子会话回传」卡片渲染。两处都放会让同一条回传出现两次，并让
  * `fork-anchor-<seq>` 同时挂在继承条目与卡片上，定位分叉点时只能命中第一个。
  */
-export function readInheritedTranscript(
+export function readInheritedMessages(
   database: DatabaseSync,
   conversationId: string,
 ): readonly InheritedMessageView[] {
   const segments = readVisibleSegments(database, conversationId);
   const inherited: InheritedMessageView[] = [];
   for (const segment of segments.slice(0, -1)) {
-    inherited.push(...readSegmentMessages(database, segment));
+    for (const { seq, message } of readSegmentMessages(database, segment)) {
+      inherited.push(toInheritedMessageView(seq, message));
+    }
   }
   return inherited;
 }

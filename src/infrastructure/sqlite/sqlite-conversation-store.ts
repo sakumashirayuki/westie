@@ -61,7 +61,7 @@ import {
   readLocalTranscript,
   readConversationChain,
   readForkRow,
-  readInheritedTranscript,
+  readInheritedMessages,
   readOpenChildId,
   readVisibleReturns,
   readVisibleTranscript,
@@ -339,7 +339,7 @@ export class SQLiteConversationStore implements ConversationStore {
             state: forkRow.state,
           },
       chain: readConversationChain(this.database, conversationId),
-      inherited: readInheritedTranscript(this.database, conversationId),
+      inherited: readInheritedMessages(this.database, conversationId),
       returns: readVisibleReturns(this.database, conversationId),
       anchors,
       defaultForkSeq: this.#readDefaultForkSeq(

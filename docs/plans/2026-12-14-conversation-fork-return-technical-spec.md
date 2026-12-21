@@ -142,7 +142,7 @@ CREATE INDEX IF NOT EXISTS conversation_forks_parent_idx
 
 1. 自当前层向上迭代，初始上界为无限。每层只取 `(本层 fork_seq, 上界]`，根的下界为 −1。上界更新为两者较小值。跳过空段，反向拼接各段。
 2. 段内合并本层 `transcript_messages.seq` 和以本层为 parent 的 `return_seq`，按序号升序。已排定回传在模型输入中映射成 `{"role":"user","content":"超时后复用原幂等键"}`，只使用确认文本。直接父会话显示「子会话回传」和摘要正文。父会话正在运行时，卡片显示在当前轮次下方，标注「下一轮可用」。
-3. 读取详情与模型输入采用相同边界。继承区只返回范围内的原始消息、图片引用、完整工具调用和结果。截在开场时只取开场及其图片，屏蔽后来写入的回答、工具、用量、错误、Run 状态和订阅入口。祖先历史始终只读。
+3. 读取详情与模型输入采用相同边界。模型读取原始转录。服务端为继承区生成展示记录，保留图片引用、工具调用参数和执行结果。截在开场时只取开场及其图片，屏蔽后来写入的回答、工具、用量、错误、Run 状态和订阅入口。祖先历史始终只读。
 4. [附件路由](../../src/http/conversation-attachment-route.ts) 的 `readAttachment` 按当前会话可见段校验附件所属轮次的 `opening_seq` 及该消息的附件引用，再取原图。越界按不存在处理。[模型加载器](../../src/server-bootstrap.ts) 现按 ID 读取尺寸和内容，继续只接收服务端组装的可见消息里的 ID。归档根保留自身图片。
 
 **统一序号**　开轮和收尾原先只查本表最大值。两处和空闲回传、等待回传结算共同使用以下查询。在同一个写事务中取一次起点，按追加顺序递增。重试仍使用原开场位置，新增消息从当前末尾开始。空根从 0 开始，空子从分叉点后一条开始。
@@ -233,10 +233,18 @@ SELECT MAX(
 
 例如正在运行的 A 收到 B 的回传，详情中 `chain=[{"id":"A","title":"排查支付失败","forkSeq":null}]`，`returns=[{"seq":null,"summary":"超时后复用原幂等键"}]`。收尾刷新后同一项的 seq 变为 89。
 
+例如父会话中序号为 3 的图片消息 `{"role":"user","content":"看图","attachmentIds":["att-1"]}` 在子会话的 `inherited` 中显示为 `{"seq":3,"roleLabel":"你","preview":"看图（含 1 张图片）","attachmentIds":["att-1"]}`。
+
 | 详情增量 | 来源 | 必填与默认 |
 | --- | --- | --- |
 | chain[] | 当前根至开放叶的有序路径 | 必填，至少根一项。每项必有 id、显示标题 title 和 forkSeq，根的 forkSeq 为 null。通过当前 id 找到直接父和最深层。 |
-| inherited[] | 4.2 的只读前缀 | 必填，根为空数组。每项含 seq 和 message，后者沿用 [TranscriptMessage](../../src/transcript.ts) 原有结构。继承回传以同位置的 returns 卡片替代渲染。 |
+| inherited[] | 4.2 的只读前缀 | 必填，根为空数组。继承的回传仅通过 returns 返回，界面按序号插入卡片。 |
+| inherited[].seq | 祖先会话中的消息序号 | 必填，用于排序和定位分叉点。 |
+| inherited[].roleLabel | 消息角色及来源 | 必填，显示「你」「Westie」「子任务结果」「完成检查」或「工具」。 |
+| inherited[].preview | 正文、图片数量或工具名称 | 必填，作为纯文本展示。 |
+| inherited[].attachmentIds | 开场消息引用的图片 ID | 仅有图片时返回，按原顺序使用当前会话的附件接口读取。 |
+| inherited[].details.label | 工具详情的展开按钮文字 | 仅工具调用或结果有 details，分别显示「查看工具调用」或「查看工具结果」。 |
+| inherited[].details.records | 一批工具调用或结果 | 有 details 时必填。非空对象数组，包含调用 ID、工具名及参数或执行结果，展开时格式化为 JSON。 |
 | turns[].openingSeq | turns.opening_seq | 已落库轮次必填。用于定位开场和合并卡片，流式临时轮次等开场提交后刷新。 |
 | turns[].runs[].firstSeq | 该尝试第一条已保存转录的 seq | 必有，首次为开场位置，无新增消息的重试为 null。重试时用它区分两次尝试之间的回传。 |
 | returns[] | 可见范围内所有回传，末尾追加本层待定回传 | 必填，默认空数组。每项必有 seq 和 summary，seq 为空表示「下一轮可用」。 |

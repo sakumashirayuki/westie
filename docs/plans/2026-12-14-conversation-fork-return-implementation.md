@@ -13,7 +13,7 @@
 - `LATEST_SCHEMA_VERSION` 从 9 改为 10。9 → 10 只建空表与索引，不读写既有行；存量会话没有子行，自然都是根。迁移记录补在[数据结构与迁移](../data-storage.md)的「版本 10」。
 - 服务端新增 7 个模块：领域类型与错误（`src/domain/conversation-fork.ts`）、可见段读取（`src/infrastructure/sqlite/conversation-forks.ts`）、分叉与结束的写事务（`conversation-fork-writes.ts`）、序号分配与结算（`conversation-seq.ts`）、归档门闩（`src/application/conversation-archive-gate.ts`）、草稿输入组织（`fork-summary.ts`）与生成编排（`fork-summary-generation.ts`）。
 - HTTP 新增 3 个 POST 端点与 1 个错误映射模块（`src/http/conversation-fork-errors.ts`）：`POST /v1/agent/conversations/:id:fork`、`:summary`、`:finishFork`。详情响应增加 `fork`、`chain`、`inherited`、`returns`、`anchors`、`defaultForkSeq`，并下发 `turns[].openingSeq` 与 `turns[].runs[].firstSeq`。
-- 前端新增 7 个组件（`ConversationForkBar`、`InheritedHistory`、`ConversationThread`、`ConversationReturnCard`、`ConversationTreeDrawer`、`ForkDialog`、`FinishForkDialog`）与 4 个模块（`conversation-tree.ts`、`transcript-message.ts`、`hooks/useConversationFork.ts`、`hooks/useConversationSync.ts`）。
+- 前端由 `ConversationHistoryPanel` 组织分叉栏、继承历史、对话线程、回传卡片、会话树与分叉和结束弹窗。`InheritedHistory` 直接渲染服务端提供的角色标签、预览和图片引用，展开工具详情时再格式化记录。
 
 ## 与方案的差异
 
@@ -38,7 +38,7 @@
 ## 关键规则
 
 - 可见段：自当前层向上，初始上界为无限；每层取 `(本层 fork_seq, 上界]`，根的 `lowerExclusive` 为 −1；上界取两者较小值，收集完成后反转为根到叶的顺序。区间内没有条目的层自然贡献空段。段内合并本层 `transcript_messages.seq` 与以本层为 `parent_id` 的 `return_seq`，按序号升序。已排定回传在模型输入中映射为 `{"role":"user","content":"<确认文本>"}`。
-- 详情与模型输入共用同一套分段边界。`readVisibleTranscript` 供 Run 服务使用，`readInheritedTranscript` 供详情继承区使用。`readLocalTranscript` 返回本层记录和继承条数，祖先分段只统计原始消息和已排定回传的数量，供回传草稿换算压缩切点。
+- 详情与模型输入共用同一套分段边界。`readVisibleTranscript` 供 Run 服务使用，`readInheritedMessages` 通过 `toInheritedMessageView` 将祖先消息转换为只读展示记录。`readLocalTranscript` 返回本层记录和继承条数，祖先分段只统计原始消息和已排定回传的数量，供回传草稿换算压缩切点。
 - 序号：`nextConversationSeq` 取 `MAX(COALESCE(child fork_seq, -1), COALESCE(MAX(seq), -1), COALESCE(MAX(return_seq), -1)) + 1`，调用方必须已处于写事务。开轮、收尾、空闲回传共用这一分配器。
 - 结算：`settlePendingReturns` 只在 Run 收尾与 `recoverStaleRuns` 中调用，按关系 id 升序给 `state = 'returned' AND return_seq IS NULL` 的行连续编号。收尾顺序为追加本轮消息 → 写压缩记录 → 结算待定回传 → 写模型调用明细。
 - 可选分叉点包括轮次开场消息、已完成轮次最后一次成功尝试的末尾消息和已排定回传。开场消息按 `opening_seq` 识别，steering 不可选。服务端只读取目标消息的正文，统计它之前的可见条数得到下标。
@@ -79,7 +79,7 @@
 - 生成中丢弃：生成摘要期间只锁编辑与回传，「丢弃子会话」仍可点；提交前先中止摘要请求，再按原版本提交 `discard`。
 - 受理刷新：`useConversationRun` 增加 `onRunAccepted`，在本次 Run 首次受理（收到 `X-Run-Id`）时触发一次，`App` 用它调用 `refreshDetail()`。开场消息随 `beginRun` 事务落库，刷新后顶部「分叉」才能预览本轮开场与附件；收尾刷新沿用同一函数。
 - 已结束子会话不可再分叉：`insertForkConversation` 在写事务内先调 `assertForkOpen(database, command.parentId)`，与读取路径使用同一判定。修复前 `GET /B` 返回 410，但 `POST /B:fork` 仍返回 201，建出的游离子节点把回传写进已回收的层级，祖先永远读不到；现在返回 410 `CONVERSATION_CLOSED`，不新增 `conversation_forks` 行。
-- 继承区与回传卡片不重复：`readInheritedTranscript` 改用只读 `transcript_messages` 的 `readSegmentMessages`，已排定的回传只经 `readSegmentEntries` 合并进模型输入，不再进入继承前缀。修复前从 `return(seq 2)` 分叉时，`inherited` 与 `returns` 同时包含 seq 2，`InheritedHistory` 与 `ConversationReturnCard` 各渲染一次并共用 `id="fork-anchor-2"`，`App.tsx` 的 `getElementById` 定位失效。
+- `readInheritedMessages` 只从 `transcript_messages` 读取消息。已排定的回传由 `readSegmentEntries` 合并进模型输入，在会话详情中只出现在 `returns` 里。前端按序号插入回传卡片，保证每个分叉点只有一个定位目标。
 - 锚点查询范围：`readConversationAnchors` 的 completed-runs 查询先按 `readVisibleSegments` 限定 `turns.conversation_id IN (...)`，`MAX(seq)` 子查询补 `conversation_id = turns.conversation_id`。`EXPLAIN QUERY PLAN` 由全表扫描改为走索引，同一查询 2.087 ms → 0.034 ms（200 次均值，120 会话 / 1200 Run / 8400 消息）。
 - 已结束子会话的归档与删除：`archiveConversation` 与 `deleteConversation` 在写事务前先调 `#assertNotClosed`，`conversation-archive-route.ts` 的 catch 先走 `writeConversationAccessError`。修复前归档返回 500 `INTERNAL_ERROR`（`getActiveRunId` 抛 `ConversationClosedError` 未映射），删除返回 409 `CONVERSATION_NOT_ROOT`（根校验先于状态校验）；现在两者都返回 410 `CONVERSATION_CLOSED`，与详情、分叉、改名、附件与 Run 入口一致。
 - 飞书绑定码仅对根会话签发。开放子会话返回 409 `CONVERSATION_NOT_ROOT`，已结束子会话返回 410。`LarkBindingStore.bind` 在写事务内拒绝子会话。查询和解绑沿用会话访问规则。

@@ -8,10 +8,6 @@ import {
   type ToolGrantScope,
 } from "./events";
 import { parseSseStream } from "./sse";
-import {
-  readTranscriptMessage,
-  type TranscriptMessage,
-} from "./transcript-message";
 
 export interface RunRequest {
   input: string;
@@ -114,10 +110,13 @@ export interface ConversationChainEntry {
   forkSeq: number | null;
 }
 
-/** 子会话继承的只读前缀消息；`seq` 是父侧可见历史中的序号。 */
+/** 继承区的只读展示记录，保留父侧序号用于排序和分叉定位。 */
 export interface InheritedMessage {
   seq: number;
-  message: TranscriptMessage;
+  roleLabel: string;
+  preview: string;
+  attachmentIds?: string[];
+  details?: { label: string; records: Record<string, unknown>[] };
 }
 
 /**
@@ -698,14 +697,38 @@ function parseInheritedMessages(value: unknown): InheritedMessage[] {
     throw new RunProtocolError("服务端返回了无效的会话数据。");
   }
   return value.map((entry) => {
-    if (!isRecord(entry) || !isNonNegativeInteger(entry.seq)) {
+    if (
+      !isRecord(entry) ||
+      !isNonNegativeInteger(entry.seq) ||
+      typeof entry.roleLabel !== "string" ||
+      typeof entry.preview !== "string"
+    ) {
       throw new RunProtocolError("服务端返回了无效的会话数据。");
     }
-    const message = readTranscriptMessage(entry.message);
-    if (message === null) {
-      throw new RunProtocolError("服务端返回了无效的会话数据。");
+    const { seq, roleLabel, preview, attachmentIds, details } = entry;
+    const message: InheritedMessage = { seq, roleLabel, preview };
+    if (attachmentIds !== undefined) {
+      if (
+        !Array.isArray(attachmentIds) ||
+        !attachmentIds.every((id) => typeof id === "string" && id.length > 0)
+      ) {
+        throw new RunProtocolError("服务端返回了无效的会话数据。");
+      }
+      message.attachmentIds = attachmentIds;
     }
-    return { seq: entry.seq, message };
+    if (details !== undefined) {
+      if (
+        !isRecord(details) ||
+        typeof details.label !== "string" ||
+        !Array.isArray(details.records) ||
+        details.records.length === 0 ||
+        !details.records.every(isRecord)
+      ) {
+        throw new RunProtocolError("服务端返回了无效的会话数据。");
+      }
+      message.details = { label: details.label, records: details.records };
+    }
+    return message;
   });
 }
 

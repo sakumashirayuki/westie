@@ -361,6 +361,19 @@ describe("conversation client", () => {
     })).rejects.toEqual(new RunProtocolError("服务端返回了无效的会话数据。"));
   });
 
+  it.each([
+    { preview: undefined },
+    { attachmentIds: [""] },
+    { details: { label: "查看工具结果", records: [null] } },
+  ])("rejects malformed inherited display data %j", async (fields) => {
+    const { detail } = conversationFixture();
+    const inherited = [{ seq: 0, roleLabel: "你", preview: "问题", ...fields }];
+
+    await expect(getConversation(detail.id, {
+      fetch: async () => Response.json({ ...detail, inherited }),
+    })).rejects.toEqual(new RunProtocolError("服务端返回了无效的会话数据。"));
+  });
+
   it("accepts an explicit null firstSeq for a retry without new messages", async () => {
     const { detail } = conversationFixture();
     const turn = detail.turns[0]!;

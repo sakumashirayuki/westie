@@ -30,10 +30,64 @@ export interface ConversationAnchorView {
   readonly turnId?: string;
 }
 
-/** 子会话继承的只读前缀消息；`seq` 是父侧可见历史中的序号。 */
+/** 子会话继承区的一条展示记录，保留父侧序号用于排序和分叉定位。 */
 export interface InheritedMessageView {
   readonly seq: number;
-  readonly message: TranscriptMessage;
+  readonly roleLabel: string;
+  readonly preview: string;
+  readonly attachmentIds?: readonly string[];
+  readonly details?: {
+    readonly label: string;
+    readonly records: readonly Record<string, unknown>[];
+  };
+}
+
+/** 从已校验的转录生成预览。工具详情保留结构化数据，按需展开。 */
+export function toInheritedMessageView(
+  seq: number,
+  message: TranscriptMessage,
+): InheritedMessageView {
+  if (message.role === "user") {
+    const text = message.content.trim();
+    if ("attachmentIds" in message) {
+      return {
+        seq,
+        roleLabel: "你",
+        preview: `${text}（含 ${message.attachmentIds.length} 张图片）`,
+        attachmentIds: message.attachmentIds,
+      };
+    }
+    let roleLabel = "你";
+    if ("source" in message) {
+      roleLabel = message.source === "sub_agent" ? "子任务结果" : "完成检查";
+    }
+    return { seq, roleLabel, preview: text || "（空消息）" };
+  }
+  if (message.role === "assistant") {
+    if (message.content !== null) {
+      return { seq, roleLabel: "Westie", preview: message.content.trim() || "（无文字回答）" };
+    }
+    return {
+      seq,
+      roleLabel: "Westie",
+      preview: `调用工具：${message.toolCalls.map((call) => call.name).join("、")}`,
+      details: { label: "查看工具调用", records: message.toolCalls },
+    };
+  }
+  return {
+    seq,
+    roleLabel: "工具",
+    preview: `工具结果：${message.results.map(({ result }) => result.tool).join("、")}`,
+    details: {
+      label: "查看工具结果",
+      records: message.results.map(({ toolCallId, result }) => ({
+        toolCallId,
+        status: result.status,
+        tool: result.tool,
+        ...(result.status === "success" ? { output: result.output } : { error: result.error }),
+      })),
+    },
+  };
 }
 
 /** 一个会话作为子节点的关系；根会话为 null。 */

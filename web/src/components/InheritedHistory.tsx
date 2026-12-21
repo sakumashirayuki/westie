@@ -1,10 +1,6 @@
 import { useState } from "react";
 
 import type { InheritedEntry } from "../conversation-tree";
-import {
-  transcriptMessagePreview,
-  transcriptMessageRoleLabel,
-} from "../transcript-message";
 import { attachmentUrl } from "./AttachmentThumbnails";
 import { ConversationReturnCard } from "./ConversationReturnCard";
 import { ImagePreview } from "./ImagePreview";
@@ -52,7 +48,7 @@ export function InheritedHistory({
                 ) : (
                   <div>
                     <span className="text-xs font-bold text-[#3c4741]">
-                      {transcriptMessageRoleLabel(entry.message)}
+                      {entry.roleLabel}
                     </span>
                     {forkable.has(entry.seq) && (
                       <button
@@ -64,9 +60,9 @@ export function InheritedHistory({
                       </button>
                     )}
                     <p className="mt-1 leading-[1.6] break-words whitespace-pre-wrap text-[#3f4942]">
-                      {transcriptMessagePreview(entry.message)}
+                      {entry.preview}
                     </p>
-                    {entry.message.role === "user" && entry.message.attachmentIds?.map((id, index) => {
+                    {entry.attachmentIds?.map((id, index) => {
                       const src = attachmentUrl(conversationId, id);
                       const name = `继承图片 ${index + 1}`;
                       return (
@@ -75,12 +71,7 @@ export function InheritedHistory({
                         </ImagePreview>
                       );
                     })}
-                    {entry.message.role === "assistant" && entry.message.toolCalls && entry.message.toolCalls.length > 0 && (
-                      <ToolDetails label="查看工具调用" records={entry.message.toolCalls} />
-                    )}
-                    {entry.message.role === "tool" && (
-                      <ToolDetails label="查看工具结果" records={entry.message.results} />
-                    )}
+                    {entry.details && <ToolDetails {...entry.details} />}
                   </div>
                 )}
               </li>
