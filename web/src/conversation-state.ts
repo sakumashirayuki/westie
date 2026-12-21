@@ -24,11 +24,6 @@ export interface ConversationTurnState {
    * 本地刚提交、还没落库的轮次没有序号，界面把它排在已落库内容之后。
    */
   openingSeq?: number;
-  /**
-   * 该轮每次尝试的起始序号，按 `attempt` 升序；用于把回传卡片穿插到失败后的
-   * 重试之间。本地新开的轮次为空。
-   */
-  runFirstSeqs?: readonly number[];
   userMessage: string;
   /** 用户消息的图片附件，按上传顺序；本地发送的消息使用预览地址。 */
   attachments: ConversationAttachment[];
@@ -248,7 +243,7 @@ function mergeConversationDetail(
     const local = turn.run.runId === undefined ? undefined : byRun.get(turn.run.runId);
     if (local === undefined || local.run.status !== turn.run.status) return turn;
     // 实时轮次使用临时 ID，按 Run 匹配以保留本窗口的过程记录和展开状态。
-    return { ...local, openingSeq: turn.openingSeq, runFirstSeqs: turn.runFirstSeqs };
+    return { ...local, openingSeq: turn.openingSeq };
   });
   // 未受理的提交只存在于本窗口，保留错误提示与重试对应的临时轮次。
   for (const turn of state.turns) {
@@ -417,7 +412,6 @@ function hydrateTurn(
 ): ConversationTurnState {
   const attachments = turn.attachments ?? [];
   const openingSeq = turn.openingSeq;
-  const runFirstSeqs = readRunFirstSeqs(turn.runs);
   const run = turn.runs.at(-1);
   const answer = turn.assistantMessage ?? "";
   const answerStatus = answer === "" ? "idle" : "completed";
@@ -426,7 +420,6 @@ function hydrateTurn(
       id: turn.id,
       conversationId,
       openingSeq,
-      runFirstSeqs,
       userMessage: turn.userMessage,
       attachments,
       run: { ...initialRunState },
@@ -439,7 +432,6 @@ function hydrateTurn(
       id: turn.id,
       conversationId,
       openingSeq,
-      runFirstSeqs,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
@@ -461,7 +453,6 @@ function hydrateTurn(
       id: turn.id,
       conversationId,
       openingSeq,
-      runFirstSeqs,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: cancelRunningSubAgents(hydrateSubAgentRuns(run.subAgentRuns)),
@@ -485,7 +476,6 @@ function hydrateTurn(
       id: turn.id,
       conversationId,
       openingSeq,
-      runFirstSeqs,
       userMessage: turn.userMessage,
       attachments,
       subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
@@ -506,7 +496,6 @@ function hydrateTurn(
     id: turn.id,
     conversationId,
     openingSeq,
-    runFirstSeqs,
     userMessage: turn.userMessage,
     attachments,
     subAgentRuns: hydrateSubAgentRuns(run.subAgentRuns),
@@ -527,13 +516,4 @@ function hydrateTurn(
       },
     },
   };
-}
-
-function readRunFirstSeqs(
-  runs: readonly ConversationRun[],
-): readonly number[] {
-  return [...runs]
-    .sort((left, right) => left.attempt - right.attempt)
-    .map((run) => run.firstSeq)
-    .filter((firstSeq): firstSeq is number => firstSeq !== null);
 }

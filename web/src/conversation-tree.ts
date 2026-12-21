@@ -96,14 +96,6 @@ export function latestCompletedAnswer(
   return "";
 }
 
-/**
- * 轮次的排序序号：已落库轮次用开场消息序号；本地刚提交、尚未落库的轮次没有
- * 序号，用最大安全整数排在最后，与「等待中的卡片始终跟在当前轮之后」一致。
- */
-export function turnSeq(turn: ConversationTurnState): number {
-  return turn.openingSeq ?? Number.MAX_SAFE_INTEGER;
-}
-
 export type InheritedEntry = InheritedMessage | (ConversationReturn & { seq: number });
 
 /** 分叉点本身属于继承历史，待排定的回传只属于当前会话。 */
@@ -140,77 +132,31 @@ export type ThreadItem =
     };
 
 /**
- * 把本地轮次和回传卡片按序号归并。
- *
- * 有位置的卡片排在序号小于它的最近一个位置之后：位置包括每轮开场和轮内各次
- * 尝试的起始序号（失败后重试时回传按尝试穿插）。序号为 null 的卡片（父会话
- * 运行中保存的摘要）始终排在最后一个轮次之后。
+ * 每轮只渲染一次，按开场序号与回传卡片一起排序。
+ * 未落库的轮次跟在已排定内容之后，待排定的回传按原顺序放在最后。
  */
 export function buildThreadItems(
   turns: readonly ConversationTurnState[],
   returns: readonly ConversationReturn[],
 ): ThreadItem[] {
-  const positioned = returns
-    .map((item, index) => ({ item, index }))
-    .filter((entry): entry is { item: ConversationReturn & { seq: number }; index: number } =>
-      entry.item.seq !== null
-    )
-    .sort((left, right) => left.item.seq - right.item.seq);
-  const pending = returns
-    .map((item, index) => ({ item, index }))
-    .filter((entry) => entry.item.seq === null);
-
-  const items: ThreadItem[] = [];
-  let cursor = 0;
-  const emitReturnsBefore = (seq: number) => {
-    while (cursor < positioned.length && positioned[cursor]!.item.seq < seq) {
-      const entry = positioned[cursor]!;
-      items.push({
-        kind: "return",
-        key: `return-${entry.item.seq}-${entry.index}`,
-        seq: entry.item.seq,
-        item: entry.item,
-      });
-      cursor += 1;
-    }
-  };
-
-  const orderedTurns = [...turns].sort(
-    (left, right) => turnSeq(left) - turnSeq(right),
-  );
-  for (const turn of orderedTurns) {
-    const seq = turnSeq(turn);
-    emitReturnsBefore(seq);
-    items.push({
-      kind: "turn",
-      key: turn.id,
-      seq,
-      turn,
-    });
-    // 比本轮开场更靠前的卡片已由上面的 emitReturnsBefore 发出；这里再按每次
-    // 尝试的起始序号推进，把落在本轮重试之间的回传排到对应尝试之前。没有新增
-    // 转录的重试没有起始序号，不产生位置。
-    for (const firstSeq of turn.runFirstSeqs ?? []) {
-      if (firstSeq > seq) emitReturnsBefore(firstSeq);
-    }
-  }
-  while (cursor < positioned.length) {
-    const entry = positioned[cursor]!;
+  const items: ThreadItem[] = turns.map((turn) => ({
+    kind: "turn",
+    key: turn.id,
+    seq: turn.openingSeq ?? Number.MAX_SAFE_INTEGER,
+    turn,
+  }));
+  returns.forEach((item, index) => {
     items.push({
       kind: "return",
-      key: `return-${entry.item.seq}-${entry.index}`,
-      seq: entry.item.seq,
-      item: entry.item,
+      key: `return-${item.seq ?? "pending"}-${index}`,
+      seq: item.seq,
+      item,
     });
-    cursor += 1;
-  }
-  for (const entry of pending) {
-    items.push({
-      kind: "return",
-      key: `return-pending-${entry.index}`,
-      seq: null,
-      item: entry.item,
-    });
-  }
-  return items;
+  });
+  return items.sort((left, right) => {
+    if (left.seq === right.seq) return 0;
+    if (left.seq === null) return 1;
+    if (right.seq === null) return -1;
+    return left.seq - right.seq;
+  });
 }

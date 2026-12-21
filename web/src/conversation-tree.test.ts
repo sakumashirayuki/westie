@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import type { ConversationTurnState } from "./conversation-state";
 import {
   anchorForSeq,
   buildThreadItems,
@@ -9,6 +10,7 @@ import {
   splitThreadHistory,
 } from "./conversation-tree";
 import type { ConversationChainEntry } from "./run-client";
+import { initialRunState } from "./run-state";
 
 function chain(ids: readonly string[]): ConversationChainEntry[] {
   return ids.map((id, index) => ({
@@ -84,26 +86,25 @@ describe("splitThreadHistory", () => {
 });
 
 describe("buildThreadItems", () => {
-  function turn(id: string, openingSeq: number | undefined, runFirstSeqs?: number[]) {
+  function turn(id: string, openingSeq?: number): ConversationTurnState {
     return {
       id,
       conversationId: "c",
       openingSeq,
-      runFirstSeqs,
       userMessage: `Q ${id}`,
       attachments: [],
-      run: { status: "completed" },
+      run: { ...initialRunState, status: "completed" },
       subAgentRuns: {},
       subAgentDescriptions: {},
-    } as never;
+    };
   }
 
-  it("places returns between retry attempts of the same turn", () => {
+  it("orders multiple returns after the same turn by sequence", () => {
     const items = buildThreadItems(
-      [turn("t1", 0, [0, 4])],
+      [turn("t1", 0)],
       [
-        { seq: 2, summary: "between attempts" },
         { seq: 6, summary: "after turn" },
+        { seq: 2, summary: "between attempts" },
       ],
     );
 
@@ -111,9 +112,9 @@ describe("buildThreadItems", () => {
       .toEqual(["turn:t1", "return:2", "return:6"]);
   });
 
-  it("keeps the order stable without retry positions", () => {
+  it("places returns between turns ordered by opening sequence", () => {
     const items = buildThreadItems(
-      [turn("t1", 0), turn("t2", 5)],
+      [turn("t2", 5), turn("t1", 0)],
       [{ seq: 3, summary: "between turns" }],
     );
 
@@ -123,10 +124,25 @@ describe("buildThreadItems", () => {
 
   it("keeps pending returns after the last turn", () => {
     const items = buildThreadItems(
-      [turn("t1", 0, [0, 4])],
+      [turn("t1", 0)],
       [{ seq: null, summary: "pending" }],
     );
 
     expect(items.map((item) => item.kind)).toEqual(["turn", "return"]);
+  });
+
+  it("keeps local turns after saved items and pending returns last in input order", () => {
+    const items = buildThreadItems(
+      [turn("local-1"), turn("saved", 2), turn("local-2")],
+      [
+        { seq: null, summary: "pending-1" },
+        { seq: 4, summary: "after" },
+        { seq: 1, summary: "before" },
+        { seq: null, summary: "pending-2" },
+      ],
+    );
+
+    expect(items.map((item) => item.kind === "turn" ? item.turn.id : item.item.summary))
+      .toEqual(["before", "saved", "after", "local-1", "local-2", "pending-1", "pending-2"]);
   });
 });

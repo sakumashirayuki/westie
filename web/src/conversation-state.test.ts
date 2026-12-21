@@ -10,6 +10,7 @@ import {
 } from "./conversation-state";
 import { emptyRunUsageTotals, type AgentEvent } from "./events";
 import type { ConversationDetail } from "./run-client";
+import { buildThreadItems } from "./conversation-tree";
 import { selectPendingInteractions } from "./pending-interactions";
 
 type ReducerEvent = AgentEvent;
@@ -657,7 +658,7 @@ describe("conversationReducer with sub agent events", () => {
 });
 
 describe("hydrateConversation run positions", () => {
-  it("collects run firstSeq in attempt order for threading returns", () => {
+  it("keeps a retried turn at its original opening and displays the latest run", () => {
     const timestamp = "2026-07-28T00:00:00.000Z";
     const failed = persistedTurn("failed", "run-1", timestamp);
     const retried = persistedTurn("failed", "run-2", timestamp);
@@ -678,7 +679,7 @@ describe("hydrateConversation run positions", () => {
       fork: null,
       chain: [{ id: "conversation-1", title: "project", forkSeq: null }],
       inherited: [],
-      returns: [],
+      returns: [{ seq: 4, summary: "between attempts" }],
       anchors: [],
       defaultForkSeq: null,
       turns: [{ ...failed, runs: [failed.runs[0]!, retried.runs[0]!] }],
@@ -686,6 +687,9 @@ describe("hydrateConversation run positions", () => {
 
     const state = hydrateConversation(conversation);
 
-    expect(state.turns[0]!.runFirstSeqs).toEqual([1, 7]);
+    expect(buildThreadItems(state.turns, conversation.returns)).toMatchObject([
+      { kind: "turn", seq: 1, turn: { run: { runId: "run-2" } } },
+      { kind: "return", seq: 4 },
+    ]);
   });
 });

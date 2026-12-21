@@ -154,10 +154,7 @@ export interface ConversationRun {
   id: string;
   attempt: number;
   status: ConversationRunStatus;
-  /**
-   * 该尝试第一条已保存转录的序号；首次尝试即开场位置，没有新增消息的重试为
-   * null。界面用它区分两次尝试之间的回传卡片。
-   */
+  /** 本次尝试写入的第一条消息的序号。首次运行取开场序号，没有新增消息的重试为 null。 */
   firstSeq: number | null;
   createdAt: string;
   updatedAt: string;
