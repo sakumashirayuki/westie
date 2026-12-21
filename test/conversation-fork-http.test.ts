@@ -8,8 +8,7 @@ import { ConversationRunService } from "../src/application/conversation-run-serv
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
 import type { LlmProvider } from "../src/provider-protocol.js";
-import { AgentController } from "../src/http/agent-controller.js";
-import { createAgentServer } from "../src/server.js";
+import { createTestServer } from "./support/http-server.js";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import {
   createSQLiteTestStore,
@@ -61,13 +60,12 @@ async function startForkServer(
     },
     provider,
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService: service,
     conversationStore: store,
-    conversationRunService: runService,
     registry: new RunRegistry({ runService }),
     interactionBroker: new InMemoryInteractionBroker(),
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>

@@ -1,43 +1,36 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { ConversationService } from "../application/conversation-service.js";
-import type { RunRegistry } from "../application/run-registry.js";
+import { Inject, Injectable } from "@nestjs/common";
+
+import { RunRegistry } from "../application/run-registry.js";
+
 import {
   findRunStatus,
-  getAccessibleRunConversation,
+  ConversationRunAccess,
 } from "./conversation-run-access.js";
 import { writeHttpError, writeJson } from "./http-response.js";
-
-export interface ConversationRunCancelRouteOptions {
-  readonly conversationService: ConversationService;
-  readonly registry: RunRegistry;
-  readonly allowedOrigin?: string;
-  readonly fullAccessAvailable?: boolean;
-}
 
 /**
  * 取消 Run：`registry.cancel`，返回 `202 { runId, status: "cancelling" }`。
  * 幂等：已在取消中也返回 202。
  */
+@Injectable()
 export class ConversationRunCancelRoute {
-  constructor(private readonly options: ConversationRunCancelRouteOptions) {}
+  constructor(
+    @Inject(ConversationRunAccess) private readonly access: ConversationRunAccess,
+    @Inject(RunRegistry) private readonly registry: RunRegistry,
+  ) {}
 
-  /** 方法校验、Origin 校验与 Allow 头由挂载处的 defineRoute 负责。 */
   async handle(
     request: IncomingMessage,
     response: ServerResponse,
     conversationId: string,
     runId: string,
   ): Promise<void> {
-    const conversation = await getAccessibleRunConversation(
-      request,
-      response,
-      conversationId,
-      this.options,
-    );
+    const conversation = await this.access.getConversation(request, response, conversationId);
     if (conversation === undefined) return;
 
-    const active = this.options.registry.getByConversation(
+    const active = this.registry.getByConversation(
       conversationId,
       runId,
     );
@@ -68,7 +61,7 @@ export class ConversationRunCancelRoute {
       return;
     }
 
-    const result = this.options.registry.cancel(
+    const result = this.registry.cancel(
       runId,
       "Run cancelled by request.",
     );

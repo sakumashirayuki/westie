@@ -1,26 +1,25 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { ConversationService } from "../application/conversation-service.js";
-import type { RunRegistry } from "../application/run-registry.js";
-import { getAccessibleRunConversation } from "./conversation-run-access.js";
+
+import { Inject, Injectable } from "@nestjs/common";
+
+import { RunRegistry } from "../application/run-registry.js";
+
+import { ConversationRunAccess } from "./conversation-run-access.js";
 import { writeHttpError, writeJson } from "./http-response.js";
 
-export interface ConversationSubAgentCancelRouteOptions {
-  readonly conversationService: ConversationService;
-  readonly registry: RunRegistry;
-  readonly allowedOrigin?: string;
-  readonly fullAccessAvailable?: boolean;
-}
-
+@Injectable()
 export class ConversationSubAgentCancelRoute {
-  constructor(private readonly options: ConversationSubAgentCancelRouteOptions) {}
+  constructor(
+    @Inject(ConversationRunAccess) private readonly access: ConversationRunAccess,
+    @Inject(RunRegistry) private readonly registry: RunRegistry,
+  ) {}
 
-  /** 方法校验、Origin 校验与 Allow 头由挂载处的 defineRoute 负责。 */
   async handle(request: IncomingMessage, response: ServerResponse, conversationId: string, parentRunId: string, childRunId: string): Promise<void> {
-    const conversation = await getAccessibleRunConversation(request, response, conversationId, this.options);
+    const conversation = await this.access.getConversation(request, response, conversationId);
     if (conversation === undefined) return;
-    const active = this.options.registry.getByConversation(conversationId, parentRunId);
+    const active = this.registry.getByConversation(conversationId, parentRunId);
     if (active !== undefined) {
-      const result = this.options.registry.cancelChild(parentRunId, childRunId);
+      const result = this.registry.cancelChild(parentRunId, childRunId);
       if (result !== "not_found") {
         writeJson(response, result.status === "stopping" ? 202 : 200, result);
         return;

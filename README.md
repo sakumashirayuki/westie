@@ -1,6 +1,6 @@
 # my-agent-harness
 
-一个不依赖应用框架的最小 Agent Harness，使用模型原生 Tool Calling 执行工具并继续对话。支持 CLI、Web 运行台和 macOS 桌面客户端。
+一个最小 Agent Harness，使用模型原生 Tool Calling 执行工具并继续对话。HTTP 服务基于 NestJS。支持 CLI、Web 运行台和 macOS 桌面客户端。
 
 ## 环境要求
 

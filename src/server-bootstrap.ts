@@ -4,7 +4,7 @@ import {
   type SandboxRunnerFactory,
 } from "./runtime.js";
 import { resolveSupportsImageInput } from "./application/image-input-policy.js";
-import { createAgentServer } from "./server.js";
+import { createAgentHttp } from "./server.js";
 import { initializeServiceProcessManager } from "./service-process-bootstrap.js";
 import {
   isLoopbackBindHost,
@@ -21,7 +21,6 @@ import { InMemoryToolGrantStore } from "./application/tool-grant-store.js";
 import { RunSteeringQueue } from "./application/run-steering-queue.js";
 import { RunRegistry } from "./application/run-registry.js";
 import { createLarkBridge, type LarkBridge } from "./lark/lark-bridge.js";
-import { AgentController } from "./http/agent-controller.js";
 import {
   initializeSqliteSchema,
   openSqliteDatabase,
@@ -41,9 +40,6 @@ import {
 } from "./infrastructure/workspace-skills.js";
 import { acquireMcpToolSet } from "./mcp/acquire-tools.js";
 import { McpServerPool } from "./mcp/server-pool.js";
-import { McpConfigRoutes } from "./http/mcp-config-routes.js";
-import { ProjectWorkspaceRoutes } from "./http/project-workspace-routes.js";
-import { WorkspaceProjectsRoutes } from "./http/workspace-projects-route.js";
 import { createProjectServices } from "./application/project-services.js";
 import { SQLiteWorktreeOperationStore } from "./infrastructure/sqlite/worktree-operation-store.js";
 import { probeMcpServer } from "./mcp/probe.js";
@@ -91,6 +87,16 @@ export async function startAgentServer(
   const conversationStore = new SQLiteConversationStore(database);
   // 飞书桥在 try 内装配，catch 中需要拿到它做关停，声明提到外层。
   let larkBridge: LarkBridge | undefined;
+  let http: Awaited<ReturnType<typeof createAgentHttp>> | undefined;
+  const mcpServerPool = new McpServerPool();
+
+  // 先结束 HTTP 层的生命周期，再释放注入的业务实例。
+  function closeResources(): Promise<void> {
+    return (http?.app.close() ?? Promise.resolve())
+      .finally(() => serviceProcessManager?.shutdown())
+      .finally(() => conversationStore.close())
+      .finally(() => mcpServerPool.close());
+  }
   // 持久进程管理器在 catch 关停分支同样需要访问，声明提到 try 外层。
   let serviceProcessManager: ServiceProcessManager | undefined;
 
@@ -123,7 +129,6 @@ export async function startAgentServer(
     const workspaceGrantStore = new InMemoryWorkspaceGrantStore();
     const toolGrantStore = new InMemoryToolGrantStore();
     const steeringQueue = new RunSteeringQueue();
-    const mcpServerPool = new McpServerPool();
     const workspaceRuntimeProvider = new CachedWorkspaceRuntimeProvider(
       (canonicalWorkspaceRoot, executionMode) =>
         createDefaultWorkspaceRuntime(
@@ -246,46 +251,32 @@ export async function startAgentServer(
       steeringQueue,
     });
     larkBridge = bridge;
-    await bridge.start();
-    const controller = new AgentController({
+    http = await createAgentHttp({
       conversationService,
       conversationStore,
-      conversationRunService,
       registry: runRegistry,
       supportsImageInput: resolveSupportsImageInput(provider),
       interactionBroker,
       steeringQueue,
-      getActiveRunId: (conversationId) =>
-        conversationStore.getActiveRunId(conversationId),
       hostFilePicker: new MacOsHostFilePicker(),
       allowedOrigin: config.allowedOrigin,
       fullAccessAvailable: isLoopbackBindHost(config.host),
       staticDirectory: "web/dist",
-      workspaceProjectsRoutes: new WorkspaceProjectsRoutes({
-        conversationService,
-        conversationOpenService,
+      workspaceSelection: {
         selectionTokens: projectServices.selectionTokens,
         projectInspection: projectServices.projectInspection,
-        git: projectServices.git,
         hostDirectoryPicker:
           options.hostDirectoryPicker ?? new MacOsHostDirectoryPicker(),
-        allowedOrigin: config.allowedOrigin,
-        fullAccessAvailable: isLoopbackBindHost(config.host),
-      }),
-      projectWorkspaceRoutes: new ProjectWorkspaceRoutes({
-        conversationOpenService,
-      }),
+      },
       conversationOpenService,
-      mcpConfigRoutes: new McpConfigRoutes({
+      mcpConfig: {
         homeDir: homedir(),
-        allowedOrigin: config.allowedOrigin,
-        fullAccessAvailable: isLoopbackBindHost(config.host),
         probe: probeMcpServer,
-      }),
-      larkBindingRoutes: bridge.bindingRoutes,
-      larkBindingStore: bridge.bindingStore,
+      },
+      lark: bridge,
     });
-    const server = createAgentServer(controller);
+    const { server } = http;
+    await bridge.start();
 
     const listenPort = options.port ?? config.port;
     await new Promise<void>((resolve, reject) => {
@@ -307,33 +298,25 @@ export async function startAgentServer(
       const stopped = new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
-      await bridge.shutdown(() =>
-        // 取消运行中的 Run 并等它们落库（上限 10 秒）；飞书启动的 Run 一并被取消，
-        // 终态事件推动出站泵把取消/结果通知放入出站队列。
-        new Promise<void>((resolve) => {
-          const timeout = setTimeout(resolve, 10_000);
-          timeout.unref();
-          runRegistry.cancelAll("Agent service is shutting down.").then(
-            () => {
-              clearTimeout(timeout);
-              resolve();
-            },
-          );
-        }),
-      );
-      server.closeAllConnections();
       try {
-        await stopped;
+        await bridge.shutdown(() =>
+          // 取消运行中的 Run 并等它们落库（上限 10 秒）；飞书启动的 Run 一并被取消，
+          // 终态事件推动出站泵把取消/结果通知放入出站队列。
+          new Promise<void>((resolve) => {
+            const timeout = setTimeout(resolve, 10_000);
+            timeout.unref();
+            runRegistry.cancelAll("Agent service is shutting down.").then(
+              () => {
+                clearTimeout(timeout);
+                resolve();
+              },
+            );
+          }),
+        );
       } finally {
-        try {
-          await serviceProcessManager?.shutdown();
-        } finally {
-          try {
-            conversationStore.close();
-          } finally {
-            await mcpServerPool.close();
-          }
-        }
+        server.closeAllConnections();
+        await stopped;
+        await closeResources();
       }
     };
 
@@ -358,8 +341,9 @@ export async function startAgentServer(
         }));
       });
     }
-    await serviceProcessManager?.shutdown().catch(() => {});
-    conversationStore.close();
+    await closeResources().catch((cleanupError: unknown) => {
+      console.error("Failed to release server resources during startup", cleanupError);
+    });
     throw error;
   }
 }

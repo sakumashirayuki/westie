@@ -1,8 +1,8 @@
 # Westie 服务端平滑迁移到 NestJS
 
-待评审 · 2026-12-17 · 代码基线 `ca9678b`
+2026-12-17 · 实施基线 `ad73381` · 2026-12-21 更新
 
-**本次交付覆盖服务端全部 22 个 HTTP 路径模板、26 个业务操作，以及跨域预检、静态资源和页面回退。** NestJS 接管路由、Controller、依赖注入、来源校验和异常处理。现有 Node HTTP 监听器负责连接生命周期，Agent 核心与存储层继续复用。
+**本次交付覆盖服务端全部 25 个 HTTP 路径模板、29 个业务操作，以及跨域预检、静态资源和页面回退。** NestJS 接管路由、Controller、依赖注入、来源校验和异常处理。现有 Node HTTP 监听器负责连接生命周期，Agent 核心与存储层继续复用。
 
 **全部 HTTP 接口在同一版本切换到 NestJS。** 发布前，用同一组 HTTP 用例分别验证旧版和新版。发布后如需回退，直接换回上一版完整产物。
 
@@ -10,7 +10,7 @@
 
 ## 当前实现存在的问题
 
-Westie 已经有共享的路由、校验和响应函数。维护 26 个 HTTP 操作时，开发者仍要逐个接口决定如何传递依赖、匹配请求、调用校验函数和处理错误。接入 NestJS 后，框架可以按统一的声明执行这些步骤，减少每次新增接口时要写的重复代码。
+Westie 已经有共享的路由、校验和响应函数。维护 29 个 HTTP 操作时，开发者仍要逐个接口决定如何传递依赖、匹配请求、调用校验函数和处理错误。接入 NestJS 后，框架可以按统一的声明执行这些步骤，减少每次新增接口时要写的重复代码。
 
 | 维护项 | 手动维护的成本 | NestJS 带来的收益 |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ Westie 已经有共享的路由、校验和响应函数。维护 26 个 HTTP 操
 
 `createAgentServer` 将所有请求直接交给 Nest 路由器，删除原 `AgentController` 的路径正则和方法分发。每个 Controller 直接注入所需依赖，复用现有业务校验、存储和流式写入逻辑。
 
-### 22 个路径模板和 26 个业务操作
+### 25 个路径模板和 29 个业务操作
 
 所有路径都省略前缀 `/v1/agent`。`{id}` 是会话 ID，其他花括号是对应资源的路径参数。冒号是 URL 中的字面字符。
 
@@ -71,6 +71,9 @@ Westie 已经有共享的路由、校验和响应函数。维护 26 个 HTTP 操
 | Conversation | `PATCH /conversations/{id}` | 可信来源，改名或清空标题，200 摘要保留绑定标记 |
 | Conversation | `DELETE /conversations/{id}` | 可信来源，成功 204，活动 Run 冲突 409 |
 | Conversation | `POST /conversations/{id}:archive` | 可信来源，成功 204，保留共享目录保护与 worktree 清理 |
+| Conversation | `POST /conversations/{id}:fork` | 可信来源，按历史位置创建子会话，201 返回子会话 ID |
+| Conversation | `POST /conversations/{id}:summary` | 可信来源，校验修订号，生成回传草稿，断线时中止生成 |
+| Conversation | `POST /conversations/{id}:finishFork` | 可信来源，回传或丢弃子会话，保留冲突检查和跳转信息 |
 | Workspace | `GET /projects/branches` | 可信来源，`projectKey` 与 `selectionToken` 二选一，保留推荐分支 |
 | Workspace | `GET /projects/worktrees` | 同上，返回项目、主目录及 worktree 列表 |
 | Workspace | `GET /worktree-operations/{operationId}` | 服务端接口，可信来源，查询创建操作记录，缺失返回 404 |
@@ -92,11 +95,11 @@ Westie 已经有共享的路由、校验和响应函数。维护 26 个 HTTP 操
 | Run | `GET /conversations/{id}/runs/{runId}/events` | 按执行模式校验权限，续传、快照、结束或无法回放时的 410 |
 | Run | `POST /conversations/{id}/runs:stream` | 按执行模式校验权限，保留图片、幂等键、Run ID 和流式输出 |
 
-按服务端的“方法 + 路径”计数。预检、错误方法、静态资源和页面回退另行验证。Web 和桌面端共用 [Web 客户端](../../web/src/run-client.ts)、[附件缩略图](../../web/src/components/AttachmentThumbnails.tsx)和[状态订阅](../../web/src/hooks/useRunActivity.ts)。操作记录查询已在[服务端注册](../../src/http/agent-controller.ts)，当前未找到页面调用，单独做接口回归。
+按服务端的“方法 + 路径”计数。预检、错误方法、静态资源和页面回退另行验证。Web 和桌面端共用 [Web 客户端](../../web/src/run-client.ts)、[附件缩略图](../../web/src/components/AttachmentThumbnails.tsx)和[状态订阅](../../web/src/hooks/useRunActivity.ts)。操作记录查询已在[服务端注册](../../src/http/workspace.controller.ts)，当前未找到页面调用，单独做接口回归。
 
 ### 路由和权限如何兼容
 
-- **路径和方法**。普通方法用 `@Get`、`@Post`、`@Patch`、`@Delete`、`@Put`。先注册动作路径再注册通用 ID，装饰器路径里转义字面冒号，例如在前缀为 `v1/agent` 的 Controller 中写 `@Post("conversations/:id\\:archive")`。保留路径参数当前的解码次数。例如归档 ID 目前解码一次，详情 ID 目前从原始路径截取。逐项核对后再使用 `@Param`，避免二次解码。
+- **路径和方法**。普通方法用 `@Get`、`@Post`、`@Patch`、`@Delete`、`@Put`。先注册动作路径再注册通用 ID，装饰器路径里转义字面冒号，例如在前缀为 `v1/agent` 的 Controller 中写 `@Post("conversations/:id\\:archive")`。保留路径参数当前的解码次数。归档等需要解码一次的参数用 `@Param`。详情、Run 和交互等按原文查找的 ID 用 [@RawParam](../../src/http/raw-param.ts) 保留路径中的百分号编码。
 - **方法兼容**。保留现有方法检查和 `Allow` 响应头。受方法限制的路径在具体方法后注册 `@All` 处理不支持的方法，其中 GET 路径用 `@Head` 保留已有拒绝逻辑。[附件](../../src/http/conversation-attachment-route.ts)、[启动 Run](../../src/http/conversation-run-sse-route.ts) 和 [steering](../../src/http/conversation-run-steer-route.ts) 当前按路径分发，迁移时用 `@All` 保持原有行为。
 - **来源与权限**。可信来源沿用 [isTrustedHostActionOrigin](../../src/http/origin-policy.ts)，允许缺省 Origin、配置明确允许的来源以及本机回环同源。将现有 `defineRoute` 中的可信来源判断迁入对应方法的 Nest Guard，拒绝时抛出携带原文案的 `ForbiddenException`，过滤器将其映射为 403 和 `UNTRUSTED_ORIGIN`，避免被兜底为 500。先判断方法，再判断来源，再按该接口顺序读取请求体。Full Access 依赖执行模式，仍在取得配置或会话后执行 [evaluateFullAccessRequest](../../src/http/origin-policy.ts)。全局 CORS 只设置响应头。
 - **中间件和未匹配请求**。在 `app.init()` 前注册。复用 `applyCors`、`isAgentApiPath` 和预检响应。业务路径进入 Controller。其他 GET 在路由未命中时沿用 [静态文件校验](../../src/http/static-files.ts)，只有非 `/v1/` 且接受 HTML 的未命中请求可返回首页。由过滤器单独处理 Nest 路由未命中的 `NotFoundException`，按原顺序尝试静态资源与页面回退，均未命中时调用 `writeNotFound`。业务 404 沿用各接口错误码。保留 JSON 错误格式和已发头保护。
@@ -110,7 +113,7 @@ Westie 已经有共享的路由、校验和响应函数。维护 26 个 HTTP 操
 | ConversationController | `ConversationService`、会话存储、绑定存储和图片能力。列表保留查询解析与摘要映射，详情、改名和删除分成独立方法 | `ConversationListRoutes` 的方法分发、`ConversationItemRoutes.#dispatch` 与重复的方法守卫 |
 | WorkspaceController | [目录选择与打开](../../src/http/workspace-projects-route.ts)、[项目查询](../../src/http/project-workspace-routes.ts)、`ConversationOpenService`、既有选择令牌存储及宿主选择器 | 原控制器中的弹窗入口和操作记录分支 |
 | LarkBindingController | [飞书桥](../../src/lark/lark-bridge.ts) 持有的绑定存储、绑定令牌和启用状态。网页签码和飞书验码共用同一个 `tokenStore` | 桥中构造 HTTP 路由的职责和旧 `bindingRoutes` 出口 |
-| McpConfigController | [配置读取、保存、校验和探测](../../src/http/mcp-config-routes.ts)，复用主目录与探测函数 | 旧配置分发和重复的 Origin 校验 |
+| McpConfigController | [配置读取、保存、校验和探测](../../src/http/mcp-config.controller.ts)，复用主目录与探测函数 | 旧配置分发和重复的 Origin 校验 |
 | InteractionController | [交互处理](../../src/http/interaction-routes.ts)、同一个 `interactionBroker` 和文件选择器 | 旧路由对交互 ID 的手工分发 |
 | RunController | `RunRegistry`、`RunSteeringQueue`、会话服务和存储。复用运行权限、订阅、背压和取消逻辑 | 旧入口对 Run 和子任务的路径匹配及方法分发 |
 
@@ -126,41 +129,40 @@ Nest 的 [NodeAdapter](https://docs.nestjs.com/techniques/performance) 直接使
 
 ### 1. 记录旧版全部 HTTP 接口的行为
 
-按 26 个操作复用现有 HTTP 测试，分别记录请求、响应头、响应体和可观察的副作用。旧版和新版分别使用初始数据一致的独立临时库、工作区和外部服务替身。列表 GET 也可能[写回历史会话的项目归属](../../src/application/conversation-service.ts)，因此每个真实请求只执行一次。动态生成的 ID 和时间验证格式及后续引用关系。
+按 29 个操作复用现有 HTTP 测试，分别记录请求、响应头、响应体和可观察的副作用。旧版和新版分别使用初始数据一致的独立临时库、工作区和外部服务替身。列表 GET 也可能[写回历史会话的项目归属](../../src/application/conversation-service.ts)，因此每个真实请求只执行一次。动态生成的 ID 和时间验证格式及后续引用关系。
 
 把 [列表 HTTP 用例](../../test/conversation-list.test.ts) 中的请求和断言提取为可接收服务地址的同一组用例。结合[归档筛选](../../test/conversation-archive.test.ts)及[飞书绑定](../../test/lark-binding-http.test.ts)补齐全字段断言，保留原有服务层、存储层和写接口测试。新版复用同一组请求和预期。
 
 ### 2. 用 Nest 接管全部 HTTP 请求
 
-在根包 `dependencies` 安装同版本的 `@nestjs/common`、`@nestjs/core`、`@nestjs/platform-node`，以及 `reflect-metadata`、`rxjs`。更新 `package-lock.json`。以隔离验证过的 Nest 12.7.2 为候选版本。沿用 NodeNext、ESM 和现有 tsc 构建，根 `tsconfig.json` 开启 `experimentalDecorators`。显式使用 `@Inject`，无需开启 `emitDecoratorMetadata`。
+在根包 `dependencies` 安装同版本的 `@nestjs/common`、`@nestjs/core`、`@nestjs/platform-node`，以及 `reflect-metadata`、`rxjs`。更新 `package-lock.json`。三个 Nest 包均固定为 12.7.2。沿用 NodeNext、ESM 和现有 tsc 构建，根 `tsconfig.json` 开启 `experimentalDecorators`。显式使用 `@Inject`，无需开启 `emitDecoratorMetadata`。
 
 在 `src/http/http.module.ts` 中注册上表的六个 Controller。由 [server-bootstrap.ts](../../src/server-bootstrap.ts) 把已有依赖传入 `HttpModule.register`。以下节选展示会话列表用到的两个 [useValue](https://docs.nestjs.com/fundamentals/custom-providers) 注册项，类名作为注入标识，使用运行时导入。
 
 ```ts
 const providers = [
-  { provide: ConversationService, useValue: conversationService },
-  { provide: LarkBindingStore, useValue: bridge.bindingStore },
+  { provide: ConversationService, useValue: options.conversationService },
+  { provide: LarkBindingStore, useValue: options.lark?.bindingStore },
 ];
 ```
 
-在 `src/http/conversation.controller.ts` 中，列表方法直接调用注入的服务。将原列表路由中的 URL 参数解析提取为 `parseConversationListQuery`，保留 `toConversationListItem` 的字段裁剪。飞书关闭时仍注入 `bridge.bindingStore`，以便展示库中已有绑定。
+在 `src/http/conversation.controller.ts` 中，列表方法直接调用注入的服务。由 [ConversationListPipe](../../src/http/conversation-list.ts) 使用 Zod 校验并转换列表参数，保留 `toConversationListItem` 的字段裁剪。飞书关闭时仍注入 `bridge.bindingStore`，以便展示库中已有绑定。
 
 ```ts
 @Controller("v1/agent/conversations")
 export class ConversationController {
   constructor(
     @Inject(ConversationService) private readonly conversations: ConversationService,
-    @Inject(LarkBindingStore) private readonly bindings: LarkBindingStore,
+    @Inject(LarkBindingStore) private readonly bindings: LarkBindingStore | undefined,
   ) {}
 
   @Get()
-  async list(@Req() request: IncomingMessage, @Res() response: ServerResponse) {
-    const query = parseConversationListQuery(request.url ?? "/");
+  async list(@Query(ConversationListPipe) query: ListConversationsOptions, @Res() response: ServerResponse) {
     const page = await this.conversations.listConversations(query);
     const items = page.items.map(toConversationListItem);
-    const boundIds = this.bindings.findBoundConversationIds(items.map(item => item.id));
+    const boundIds = this.bindings?.findBoundConversationIds(items.map(item => item.id));
     writeJson(response, 200, {
-      items: items.map(item => ({ ...item, larkBound: boundIds.has(item.id) })),
+      items: items.map(item => ({ ...item, larkBound: boundIds?.has(item.id) ?? false })),
       nextCursor: page.nextCursor,
     });
   }
@@ -174,15 +176,15 @@ const adapter = new NodeAdapter();
 const app = await NestFactory.create(
   HttpModule.register(dependencies),
   adapter,
-  { bodyParser: false, abortOnError: false },
+  { bodyParser: false, abortOnError: false, logger: ["error"] },
 );
-app.use(corsAndPreflight);
-app.useGlobalFilters(new HttpErrorFilter());
+app.use(corsAndPreflight(dependencies.allowedOrigin));
+app.useGlobalFilters(new HttpErrorFilter(dependencies.staticDirectory));
 await app.init();
 const server = createAgentServer(adapter.getInstance<NodeRouter>());
 ```
 
-`corsAndPreflight` 复用原有 CORS 和 OPTIONS 逻辑。在 [server.ts](../../src/server.ts) 中，将 `createAgentServer` 的参数从 `AgentRequestHandler` 改为 Node 的 `RequestListener`。删除 [AgentController](../../src/http/agent-controller.ts) 及其手写路由表。HTTP 测试也使用相同的 Nest 模块和监听函数。
+`corsAndPreflight` 复用原有 CORS 和 OPTIONS 逻辑。在 [server.ts](../../src/server.ts) 中，将 `createAgentServer` 的参数从 `AgentRequestHandler` 改为 Node 的 `RequestListener`。删除 `AgentController` 及其手写路由表。HTTP 测试也使用相同的 Nest 模块和监听函数。
 
 | 接入点 | 取值或来源 | 作用 |
 | --- | --- | --- |
@@ -238,12 +240,13 @@ Nest 在现有 Node 服务进程内运行。桌面主进程通过 IPC 等待 `re
 | 请求限制 | 单位 | 上限 | 超限行为 |
 | --- | --- | --- | --- |
 | [普通 JSON](../../src/http/request-json.ts) 默认值、Run 非图片部分 | KiB | 64 | 413，`REQUEST_TOO_LARGE` |
+| 结束子会话的 JSON 请求体 | KiB | 128 | 413，`CONVERSATION_RETURN_TOO_LARGE` |
 | Run 完整 JSON 请求体 | MiB | 27 | 413，`REQUEST_TOO_LARGE` |
 
 ## 保持不变
 
 - Web 请求 URL、HTTP 方法、响应格式、前端分页与合并逻辑、运行状态来源保持不变。桌面 IPC 与 CLI 入口保持不变。
-- [数据库版本](../../src/infrastructure/sqlite/migrations.ts) 在本基线为 `user_version = 9`。框架迁移不改变版本、表、列、约束、索引或数据格式，无新增 DDL、清库或数据复制。旧库仍通过原迁移链升级。若实施前主线已升级数据库，使用合入时相同 schema 的前后两个版本验证回退。
+- [数据库版本](../../src/infrastructure/sqlite/migrations.ts) 在本基线为 `user_version = 10`。框架迁移不改变版本、表、列、约束、索引或数据格式，无新增 DDL、清库或数据复制。旧库仍通过原迁移链升级。若实施前主线已升级数据库，使用合入时相同 schema 的前后两个版本验证回退。
 - Agent 循环、模型适配、飞书长连接、Git、工具权限、沙箱、MCP 和持久进程仍由原模块负责。一次服务启动只执行一遍恢复，不增加常驻进程、代理、独立端口或运行时开关。
 
 ## 验收、切换与回退
@@ -254,6 +257,7 @@ Nest 在现有 Node 服务进程内运行。桌面主进程通过 IPC 等待 `re
 | --- | --- | --- |
 | 路由与页面 | [会话页面](../../e2e/conversation.spec.ts)、[归档操作](../../web/src/hooks/useConversationArchive.ts) | 直接打开并刷新会话链接，确认页面和历史可用。归档空闲会话后，侧栏移除该项，归档页可见 |
 | 会话与工作区 | [项目测试](../../test/project-worktree.test.ts)、[归档](../../test/conversation-archive.test.ts)、[附件](../../test/attachments.test.ts) | 选 Git 目录后加载分支和 worktree，打开会话、改名、发送图片，刷新后仍能打开原图 |
+| 会话分叉 | [分叉 HTTP 测试](../../test/conversation-fork-http.test.ts)、[浏览器分叉流程](../../e2e/conversation-fork.spec.ts) | 从历史回复创建子会话，验证生成草稿、回传和丢弃。已结束的子会话返回带跳转信息的 410 |
 | 飞书与 MCP | [绑定](../../test/lark-binding-http.test.ts)、[MCP 配置](../../test/mcp-config-routes.test.ts) | 启用飞书后验证签码、绑定和解绑。关闭飞书时隐藏绑定入口。用临时 HOME 验证配置读写和探测草稿，探测不写入配置 |
 | 交互与 Run | [HTTP 集成测试](../../test/server.test.ts)、[子任务](../../test/async-sub-agent-http.test.ts)、[全局状态流](../../test/run-activity-route.test.ts) | 让任务等待审批，答复后原流继续且工具只执行一次。验证重试接回原任务、断线续传、steering、父子取消和终态落库 |
 | 发布与回滚 | [生命周期](../../test/server-lifecycle.test.ts)、[重启](../../test/sqlite-server-restart.test.ts)、[浏览器](../../e2e/fixtures.ts) | 旧客户端访问新服务，切回旧服务可读新数据。桌面端从独立 runtime 启动，无第二个监听端口或残留进程 |
@@ -285,7 +289,7 @@ Nest 在现有 Node 服务进程内运行。桌面主进程通过 IPC 等待 `re
 
 ### 完成条件
 
-合并前逐项核对 26 个操作的 Nest 路由、响应和副作用。每个成功请求只命中一次对应的 Controller 方法，写操作只执行一次。服务端和测试均移除旧 `AgentController` 的实例化及旧 API 正则分发。分别记录产品流程、接口回归和版本回退演练的结果。
+合并前逐项核对 29 个操作的 Nest 路由、响应和副作用。每个成功请求只命中一次对应的 Controller 方法，写操作只执行一次。服务端和测试均移除旧 `AgentController` 的实例化及旧 API 正则分发。分别记录产品流程、接口回归和版本回退演练的结果。
 
 实施时运行 `npm run check`、`npm run test:server`、`npm run test:web`、`npm run test:desktop`、`npm run test:e2e`，并在 macOS 验证 `npm run desktop:pack` 的产物。按仓库沙箱规则选择可运行的服务端用例。升级演练用停服后的一致性测试库副本，包含历史会话、归档、附件和绑定。
 
@@ -296,9 +300,10 @@ Nest 在现有 Node 服务进程内运行。桌面主进程通过 IPC 等待 `re
 3. **停止条件**包括启动失败、重复初始化、用户流程异常、旧游标失效、权限变化、流式中断、关停超时或现有回归测试失败。切换前发现则不发布。切换后发现则先停止新任务，能等待时让活动 Run 完成。紧急关闭会触发现有取消与恢复语义。
 4. **回退**确认新版进程已退出，用上一版完整产物和原库重启。源码运行时恢复对应依赖并重新构建，避免混用新旧 `dist`。验证旧版能读到切换后新增的会话，重复列表、详情、绑定和流式检查。保留期间产生的数据，不用旧快照覆盖当前库，不自动重放写请求。
 
-### 方案阶段已验证的范围
+### 迁移验证记录
 
-- 调用 [Web 请求函数](../../web/src/run-client.ts)，用模拟响应核对列表首屏、翻页、归档和两种事件订阅请求。确认列表请求不带 `limit`，事件订阅按页面传参使用 `after` 或 `snapshot=1`。缺少 `nextCursor` 的列表响应会触发 `RunProtocolError`。
-- 在 Node 22.23.1 下将当前源码编译到临时目录，运行 `conversation-list`、`conversation-archive`、`lark-binding-http`、`server-lifecycle` 四个测试文件，28 项通过。临时构建未包含 macOS 原生进程管理 helper，未验证实际沙箱运行。
-- 模拟路由实验覆盖 22 个路径模板和 6 种方法。132 个组合命中预期分支，此数量仅反映路由测试覆盖范围。另用未转义和已转义的归档路径对照，前者初始化失败，后者成功匹配 `123:archive` 并取得 ID `123`。
-- Playwright 隔离样例已验证编译产物可被发现。正式代码的异常过滤器、完整双向游标对照、应用启停、桌面打包、浏览器流程及版本回退演练留在实施验收。
+- 对照基线和新版的生产启动入口。两版使用独立临时库，按 25 个路径、7 种 HTTP 方法和 2 种来源发送 350 组请求。状态码、选定响应头及响应体一致。写接口使用空请求体验证路由和拒绝行为，成功写入由集成测试和浏览器流程覆盖。
+- 使用同一个临时 SQLite 库依次启动旧版、新版、旧版，每次确认前一个服务已关闭。用 51 条会话验证双向游标翻页，回退后可读取新版创建的会话。另用包含历史对话、归档记录、子会话、飞书绑定和 PNG 附件的测试库验证读取、附件字节和响应头，回退后保留新版改动的标题。
+- [生命周期测试](../../test/server-lifecycle.test.ts)覆盖动态端口、重复关闭、监听失败、Nest 初始化失败、关闭失败和活动 Run 取消落库。
+- TypeScript 检查通过。服务端 1,004 项、Web 366 项、桌面 14 项、Playwright 28 项测试通过。
+- macOS arm64 未签名 DMG 校验通过。将打包应用内的后端复制到仓库外，使用独立的 Node 和临时数据目录启动，验证 IPC 就绪、动态端口、首页、脚本、会话列表、页面回退和关闭后端口释放。

@@ -25,9 +25,8 @@ import {
   projectDirectoryName,
 } from "../src/application/git-project-service.js";
 import { ProjectInspection } from "../src/application/project-inspection.js";
-import { AgentController } from "../src/http/agent-controller.js";
-import { ProjectWorkspaceRoutes } from "../src/http/project-workspace-routes.js";
-import { WorkspaceProjectsRoutes } from "../src/http/workspace-projects-route.js";
+import { createTestServer } from "./support/http-server.js";
+import type { WorkspaceSelection } from "../src/http/workspace-projects-route.js";
 import {
   initializeSqliteSchema,
   openSqliteDatabase,
@@ -36,7 +35,6 @@ import {
 import { SQLiteConversationStore } from "../src/infrastructure/sqlite/sqlite-conversation-store.js";
 import type { ConversationProjectAssignment } from "../src/application/conversation-store.js";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
-import { createAgentServer } from "../src/server.js";
 
 interface GitFixture {
   readonly directory: string;
@@ -146,12 +144,9 @@ async function createApiFixture(
   });
   const openService = projectServices.createOpenService(service);
   let pickedPath = "";
-  const routes = new WorkspaceProjectsRoutes({
-    conversationService: service,
-    conversationOpenService: openService,
+  const workspaceSelection: WorkspaceSelection = {
     selectionTokens: projectServices.selectionTokens,
     projectInspection: projectServices.projectInspection,
-    git: projectServices.git,
     hostDirectoryPicker: {
       async pickDirectory() {
         return pickedPath === ""
@@ -159,7 +154,7 @@ async function createApiFixture(
           : { status: "selected", path: pickedPath };
       },
     },
-  });
+  };
   const runService = new ConversationRunService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
@@ -171,19 +166,13 @@ async function createApiFixture(
       },
     },
   });
-  const server = createAgentServer(
-    new AgentController({
-      conversationService: service,
-      conversationRunService: runService,
-      registry: new RunRegistry({ runService }),
-      interactionBroker: new InMemoryInteractionBroker(),
-      workspaceProjectsRoutes: routes,
-      projectWorkspaceRoutes: new ProjectWorkspaceRoutes({
-        conversationOpenService: openService,
-      }),
-      conversationOpenService: openService,
-    }),
-  );
+  const server = await createTestServer({
+    conversationService: service,
+    registry: new RunRegistry({ runService }),
+    interactionBroker: new InMemoryInteractionBroker(),
+    workspaceSelection,
+    conversationOpenService: openService,
+  });
   const origin = await listen(t, server);
   t.after(() => store.close());
   const registerProject = (assignment: ConversationProjectAssignment): void => {

@@ -53,7 +53,7 @@ test("runs:watch does not leak a rejection when the client disconnects while run
     const { registry, listeners } = fakeRegistry();
     const request = Object.assign(new EventEmitter(), { method: "GET" });
     const response = new StalledResponse();
-    const route = new RunActivityRoute({ registry });
+    const route = new RunActivityRoute(registry);
 
     const handled = route.handle(
       request as unknown as IncomingMessage,
@@ -68,7 +68,7 @@ test("runs:watch does not leak a rejection when the client disconnects while run
 
     // 客户端断开：两条等待 drain 的写入都会 reject。
     response.emit("close");
-    // handle 自身的 rejection 由 createAgentServer 的 catch 兜底，这里同样吞掉。
+    // handle 自身的 rejection 由 HTTP 异常过滤器 兜底，这里同样吞掉。
     await handled.catch(() => {});
     await new Promise((resolve) => setImmediate(resolve));
 

@@ -39,10 +39,8 @@ import { InMemoryToolGrantStore } from "../src/application/tool-grant-store.js";
 import { RunSteeringQueue } from "../src/application/run-steering-queue.js";
 import { RunRegistry } from "../src/application/run-registry.js";
 import { LarkBindingTokenStore } from "../src/application/lark-binding-token-store.js";
-import { LarkBindingRoutes } from "../src/http/lark-binding-routes.js";
 import type { WorkspaceRuntimeProvider } from "../src/application/workspace-runtime.js";
-import { AgentController } from "../src/http/agent-controller.js";
-import { WorkspaceProjectsRoutes } from "../src/http/workspace-projects-route.js";
+import { createTestServer } from "./support/http-server.js";
 import { watchClientDisconnect } from "../src/http/client-disconnect.js";
 import type {
   HostDirectoryPicker,
@@ -57,7 +55,6 @@ import {
 } from "../src/infrastructure/sqlite/index.js";
 import { SQLiteWorktreeOperationStore } from "../src/infrastructure/sqlite/worktree-operation-store.js";
 import {
-  createAgentServer as createConfiguredAgentServer,
   writeWithBackpressure,
 } from "../src/server.js";
 import {
@@ -104,7 +101,7 @@ interface TestAgentServerOptions {
   readonly runRegistry?: RunRegistry;
 }
 
-function createAgentServer(options: TestAgentServerOptions) {
+async function createAgentServer(options: TestAgentServerOptions) {
   const provider: LlmProvider = {
     model: "test-model",
     contextWindowTokens:
@@ -174,25 +171,20 @@ function createAgentServer(options: TestAgentServerOptions) {
     runService: conversationRunService,
   });
   const larkBindingStore = new LarkBindingStore(operationDatabase);
-  const controller = new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: runRegistry,
     interactionBroker,
     steeringQueue,
-    getActiveRunId: (conversationId) =>
-      conversationStore.getActiveRunId(conversationId),
+    conversationStore,
     hostFilePicker: options.hostFilePicker,
     allowedOrigin: options.allowedOrigin,
     fullAccessAvailable: options.fullAccessAvailable ?? true,
     staticDirectory: options.staticDirectory,
     conversationOpenService,
-    workspaceProjectsRoutes: new WorkspaceProjectsRoutes({
-      conversationService,
-      conversationOpenService,
+    workspaceSelection: {
       selectionTokens: projectServices.selectionTokens,
       projectInspection: projectServices.projectInspection,
-      git: projectServices.git,
       hostDirectoryPicker: options.disableWorkspaceSelection === true
         ? undefined
         : options.hostDirectoryPicker ?? {
@@ -200,18 +192,13 @@ function createAgentServer(options: TestAgentServerOptions) {
               return { status: "selected", path: defaultWorkspaceRoot };
             },
           },
-      allowedOrigin: options.allowedOrigin,
-      fullAccessAvailable: options.fullAccessAvailable ?? true,
-    }),
-    larkBindingRoutes: new LarkBindingRoutes({
+    },
+    lark: {
       bindingStore: larkBindingStore,
       tokenStore: new LarkBindingTokenStore(),
-      conversationService,
-      bridgeEnabled: true,
-    }),
-    larkBindingStore,
+      enabled: true,
+    },
   });
-  const server = createConfiguredAgentServer(controller);
   if (database !== undefined) {
     server.once("close", () => {
       if (database.isOpen) database.close();
@@ -268,7 +255,7 @@ test("POST SSE delivers an answer delta before the provider completes", async ()
       providerFinished = true;
     },
   };
-  const server = createAgentServer({ provider, allowedOrigin: "http://localhost:5173" });
+  const server = await createAgentServer({ provider, allowedOrigin: "http://localhost:5173" });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
@@ -350,7 +337,7 @@ test("POST SSE delivers an answer delta before the provider completes", async ()
 
 test("rejects invalid run requests before starting SSE", async () => {
   const provider = providerReturning("unused");
-  const server = createAgentServer({ provider });
+  const server = await createAgentServer({ provider });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -430,7 +417,7 @@ test("serves the web entry point and static assets from the configured directory
   await writeFile(join(staticDirectory, "assets", "app.css"), "main {}\n");
 
   const provider = providerReturning("unused");
-  const server = createAgentServer({ provider, staticDirectory });
+  const server = await createAgentServer({ provider, staticDirectory });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -487,7 +474,7 @@ test("does not serve files outside the configured static directory", async () =>
   await symlink(outsideFile, join(staticDirectory, "linked.txt"));
 
   const provider = providerReturning("unused");
-  const server = createAgentServer({ provider, staticDirectory });
+  const server = await createAgentServer({ provider, staticDirectory });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -514,7 +501,7 @@ test("sends one run.error and then closes cleanly on business failure", async ()
       throw new Error("provider failed");
     },
   };
-  const server = createAgentServer({ provider });
+  const server = await createAgentServer({ provider });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -556,7 +543,7 @@ test("client disconnect does not abort the running provider stream", async () =>
       yield { type: "completed", turn: finalStep("partialdone") } as const;
     },
   };
-  const server = createAgentServer({ provider });
+  const server = await createAgentServer({ provider });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -618,7 +605,7 @@ test("conversation runs carry completed history into the next turn", async () =>
       });
       return finalStep(`answer ${requests.length}`);
   });
-  const server = createAgentServer({ provider });
+  const server = await createAgentServer({ provider });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -685,7 +672,7 @@ test("conversation runs carry completed history into the next turn", async () =>
 
 test("workspace selection requires an explicit workspace runtime provider", async () => {
   let pickerSignal: AbortSignal | undefined;
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider: providerReturning("unused"),
     disableWorkspaceSelection: true,
   });
@@ -717,7 +704,7 @@ test("workspace selection requires an explicit workspace runtime provider", asyn
 });
 
 test("select-workspace rejects the removed direct-creation request", async () => {
-  const server = createAgentServer({ provider: providerReturning("unused") });
+  const server = await createAgentServer({ provider: providerReturning("unused") });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
     const { port } = server.address() as AddressInfo;
@@ -798,7 +785,7 @@ test("host directory picker creates a conversation bound to one canonical worksp
       );
       return finalStep("workspace confirmed");
   });
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider,
     hostDirectoryPicker,
     workspaceRuntimeProvider,
@@ -927,7 +914,7 @@ test("full access creation and runs require loopback and a trusted origin", asyn
       return { workspaceRoot, executionMode, sandboxRunner: new HostSandboxRunner(), tools: [bash] };
     },
   };
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider: providerFromTurnFactory(() =>
       generation++ === 0 ? toolStep("bash", {}) : finalStep("done")
     ),
@@ -1008,7 +995,7 @@ test("full access creation and runs require loopback and a trusted origin", asyn
 });
 
 test("full access is unavailable when the server is not loopback-bound", async () => {
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider: providerReturning("unused"),
     fullAccessAvailable: false,
   });
@@ -1046,7 +1033,7 @@ test("an existing full access conversation cannot run after a non-loopback resta
   const store = new SQLiteConversationStore(database);
   t.after(() => store.close());
   const conversation = store.createConversation(process.cwd(), "full_access");
-  const server = createAgentServer({
+  const server = await createAgentServer({
     conversationStore: store,
     provider: providerReturning("must not run"),
     fullAccessAvailable: false,
@@ -1080,7 +1067,7 @@ test("cancel route enforces the same full-access gate as runs:stream", async (t)
   const store = new SQLiteConversationStore(database);
   t.after(() => store.close());
   const conversation = store.createConversation(process.cwd(), "full_access");
-  const server = createAgentServer({
+  const server = await createAgentServer({
     conversationStore: store,
     provider: providerReturning("must not run"),
     fullAccessAvailable: false,
@@ -1112,7 +1099,7 @@ test("disconnect during directory inspection aborts the picker without creating 
   initializeSqliteSchema(database);
   const store = new SQLiteConversationStore(database);
   t.after(() => store.close());
-  const server = createAgentServer({
+  const server = await createAgentServer({
     conversationStore: store,
     provider: providerReturning("unused"),
     hostDirectoryPicker: {
@@ -1170,7 +1157,7 @@ test("rejects a concurrent run before opening SSE", async () => {
       await gate;
       return finalStep("done");
   });
-  const server = createAgentServer({ provider });
+  const server = await createAgentServer({ provider });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -1230,7 +1217,7 @@ test("responding to an interaction resumes the same SSE run and executes bash on
       return response;
   });
   const broker = new InMemoryInteractionBroker();
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider,
     tools: [bash],
     interactionBroker: broker,
@@ -1353,7 +1340,7 @@ test("cancelling while awaiting approval closes the transcript into valid batche
     return response;
   });
   const broker = new InMemoryInteractionBroker();
-  const server = createAgentServer({
+  const server = await createAgentServer({
     conversationStore: store,
     provider,
     tools: [bash],
@@ -1407,9 +1394,44 @@ test("cancelling while awaiting approval closes the transcript into valid batche
   }
 });
 
+test("Nest preserves literal actions, raw IDs and method checks before Origin", async (t) => {
+  const broker = new InMemoryInteractionBroker();
+  const resolveInteraction = t.mock.method(broker, "resolve");
+  const server = await createAgentServer({
+    provider: providerReturning("unused"),
+    interactionBroker: broker,
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const { port } = server.address() as AddressInfo;
+  const api = `http://127.0.0.1:${port}/v1/agent`;
+  const headers = { origin: "http://untrusted.example" };
+  for (const action of ["archive", "fork", "summary", "finishFork"]) {
+    const url = `${api}/conversations/abc:${action}`;
+    const wrongMethod = await fetch(url, { headers });
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(wrongMethod.headers.get("allow"), "POST, OPTIONS");
+    const denied = await fetch(url, { method: "POST", headers });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json() as { error: { code: string } }).error.code, "UNTRUSTED_ORIGIN");
+  }
+  const head = await fetch(api + "/runs:watch", { method: "HEAD", signal: AbortSignal.timeout(3000) });
+  assert.equal(head.status, 405);
+  assert.equal(head.headers.get("allow"), "GET, OPTIONS");
+  assert.equal((await fetch(api + "/conversations/")).status, 404);
+  const response = await fetch(api + "/interactions/a%2Fb:respond", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ response: { decision: "approve" } }),
+  });
+  assert.equal(response.status, 404);
+  assert.equal(resolveInteraction.mock.callCount(), 1);
+  assert.equal(resolveInteraction.mock.calls[0].arguments[0], "a%2Fb");
+});
+
 test("interaction response route validates requests and reports unknown ids", async () => {
   const provider = providerReturning("unused");
-  const server = createAgentServer({ provider });
+  const server = await createAgentServer({ provider });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -1484,7 +1506,7 @@ test("host file picker keeps workspace grant pending until the exact file is sel
     scope: "once",
   });
   const provider = providerReturning("unused");
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider,
     interactionBroker: broker,
     hostFilePicker,
@@ -1562,7 +1584,7 @@ test("sensitive workspace grants use direct confirmation without a file picker",
     access: "read",
     scope: "once",
   });
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider: providerReturning("unused"),
     interactionBroker: broker,
   });
@@ -1654,7 +1676,7 @@ test("steering an active run injects a user instruction at the next step", async
       yield { type: "completed", turn: finalStep("done") } as const;
     },
   };
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider,
     tools: [clock],
     toolPermissionPolicy: allowAllToolPermissionPolicy,
@@ -1727,7 +1749,7 @@ test("a full access conversation cannot be steered after a non-loopback restart"
   const store = new SQLiteConversationStore(database);
   t.after(() => store.close());
   const conversation = store.createConversation(process.cwd(), "full_access");
-  const server = createAgentServer({
+  const server = await createAgentServer({
     conversationStore: store,
     provider: providerReturning("must not run"),
     fullAccessAvailable: false,
@@ -1765,7 +1787,7 @@ test("rejects steering an idle conversation, a missing runId and an oversized me
       yield { type: "completed", turn: finalStep("done") } as const;
     },
   };
-  const server = createAgentServer({ provider });
+  const server = await createAgentServer({ provider });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 
   try {
@@ -1837,7 +1859,7 @@ test("events route replays from after=N and Last-Event-ID, then reaches terminal
       return { now: "12:00" };
     },
   });
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider,
     tools: [clock],
     toolPermissionPolicy: allowAllToolPermissionPolicy,
@@ -1905,7 +1927,7 @@ test("cancel stops the run, all subscribers see run.cancelled, and repeats are i
       yield { type: "completed", turn: finalStep("never") } as const;
     },
   };
-  const server = createAgentServer({ provider });
+  const server = await createAgentServer({ provider });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
     const { port } = server.address() as AddressInfo;
@@ -2028,7 +2050,7 @@ test("runs:watch emits snapshot and run.state transitions", async () => {
     if (response === undefined) throw new Error("No response.");
     return response;
   });
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider,
     tools: [bash],
     interactionBroker: new InMemoryInteractionBroker(),
@@ -2158,12 +2180,12 @@ function parseSseEvents(body: string): AgentEvent[] {
 }
 
 test("select-workspace accepts a configured cross-origin frontend", async (t) => {
-  // 回归守卫：defineRoute 的 Origin 闸门必须拿到 CORS_ALLOW_ORIGIN 配置的
+  // 回归守卫：Nest 的 Origin 守卫必须拿到 CORS_ALLOW_ORIGIN 配置的
   // allowedOrigin，否则跨域前端连 workspace_sandbox 都拿 403。
   const directory = await mkdtemp(join(tmpdir(), "agent-allowed-origin-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   let picks = 0;
-  const server = createAgentServer({
+  const server = await createAgentServer({
     provider: {
       model: "test-model",
       async *stream() {

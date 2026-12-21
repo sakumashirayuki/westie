@@ -1,45 +1,29 @@
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
+
+import { Inject, Injectable } from "@nestjs/common";
 
 import type { ConversationStore } from "../application/conversation-store.js";
-import {
-  ConversationNotFoundError,
-} from "../domain/conversation.js";
-import { writeConversationAccessError } from "./conversation-fork-errors.js";
-import {
-  writeConversationNotFound,
-  writeHttpError,
-} from "./http-response.js";
 
-export interface ConversationAttachmentRouteOptions {
-  readonly conversationStore: ConversationStore;
-}
+import { writeNotFound, writeHttpError } from "./http-response.js";
+import { CONVERSATION_STORE } from "./http.tokens.js";
 
 /**
  * 会话图片原字节读取。会话归属不符、附件越界或不存在都返回 404；归档会话可读取。
  * 已结束的子会话按 410 返回跳转信息。响应不缓存，浏览器用同源请求懒加载。
  */
+@Injectable()
 export class ConversationAttachmentRoute {
-  constructor(private readonly options: ConversationAttachmentRouteOptions) {}
+  constructor(
+    @Inject(CONVERSATION_STORE) private readonly conversationStore: ConversationStore | undefined,
+  ) {}
 
   handle(
     response: ServerResponse,
     conversationId: string,
     attachmentId: string,
   ): void {
-    let attachment;
-    try {
-      attachment = this.options.conversationStore.readAttachment(
-        conversationId,
-        attachmentId,
-      );
-    } catch (error) {
-      if (writeConversationAccessError(response, error)) return;
-      if (error instanceof ConversationNotFoundError) {
-        writeConversationNotFound(response);
-        return;
-      }
-      throw error;
-    }
+    if (!this.conversationStore) return writeNotFound(response);
+    const attachment = this.conversationStore.readAttachment(conversationId, attachmentId);
     if (attachment === undefined) {
       writeHttpError(response, {
         status: 404,

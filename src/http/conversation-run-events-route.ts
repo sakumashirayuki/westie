@@ -1,45 +1,39 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { ConversationService } from "../application/conversation-service.js";
-import { RunRegistryNotReplayableError, type RunRegistry } from "../application/run-registry.js";
+
+import { Inject, Injectable } from "@nestjs/common";
+
+import { RunRegistryNotReplayableError, RunRegistry } from "../application/run-registry.js";
+
+import { watchClientDisconnect } from "./client-disconnect.js";
 import {
   findRunStatus,
-  getAccessibleRunConversation,
+  ConversationRunAccess,
 } from "./conversation-run-access.js";
 import { writeHttpError } from "./http-response.js";
 import { writeSseEvent } from "./sse.js";
-import { watchClientDisconnect } from "./client-disconnect.js";
-
-export interface ConversationRunEventsRouteOptions {
-  readonly conversationService: ConversationService;
-  readonly registry: RunRegistry;
-  readonly allowedOrigin?: string;
-  readonly fullAccessAvailable?: boolean;
-}
 
 /**
  * 启动之后的所有订阅都走这里：断线重连、刷新页面、切回会话、另开标签页。
  * 从 `Last-Event-ID`（`{runId}:{seq}`）或 `?after={seq}` 之后续传，都没有则从头
  * 回放，然后接上实时事件。
  */
+@Injectable()
 export class ConversationRunEventsRoute {
-  constructor(private readonly options: ConversationRunEventsRouteOptions) {}
+  constructor(
+    @Inject(ConversationRunAccess) private readonly access: ConversationRunAccess,
+    @Inject(RunRegistry) private readonly registry: RunRegistry,
+  ) {}
 
-  /** 方法校验与 Allow 头由挂载处的 defineRoute 负责。 */
   async handle(
     request: IncomingMessage,
     response: ServerResponse,
     conversationId: string,
     runId: string,
   ): Promise<void> {
-    const conversation = await getAccessibleRunConversation(
-      request,
-      response,
-      conversationId,
-      this.options,
-    );
+    const conversation = await this.access.getConversation(request, response, conversationId);
     if (conversation === undefined) return;
 
-    const active = this.options.registry.getByConversation(
+    const active = this.registry.getByConversation(
       conversationId,
       runId,
     );
@@ -74,8 +68,8 @@ export class ConversationRunEventsRoute {
     const watcher = watchClientDisconnect(request, response);
     try {
       const live = snapshot
-        ? this.options.registry.subscribeSnapshot(runId, watcher.signal)
-        : this.options.registry.subscribe(runId, parseAfterSeq(request, runId), watcher.signal);
+        ? this.registry.subscribeSnapshot(runId, watcher.signal)
+        : this.registry.subscribe(runId, parseAfterSeq(request, runId), watcher.signal);
       writeSseHead(response);
       for await (const event of live) {
         await writeSseEvent(response, event, watcher.signal, runId);

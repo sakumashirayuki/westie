@@ -111,3 +111,15 @@ export function writeNotFound(response: ServerResponse): void {
     message: "Route not found.",
   });
 }
+
+export function writeInternalError(response: ServerResponse): void {
+  if (response.headersSent) {
+    response.end();
+    return;
+  }
+  writeHttpError(response, {
+    status: 500,
+    code: "INTERNAL_ERROR",
+    message: "Internal server error.",
+  });
+}

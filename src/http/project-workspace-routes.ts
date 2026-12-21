@@ -1,21 +1,23 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { ConversationOpenService } from "../application/conversation-open-service.js";
-import { ProjectDirectoryUnavailableError } from "../application/project-inspection.js";
-import { GitRepositoryError } from "../application/git-project-service.js";
-import { writeHttpError, writeJson } from "./http-response.js";
+import { Inject, Injectable } from "@nestjs/common";
 
-export interface ProjectWorkspaceRouteOptions {
-  readonly conversationOpenService?: ConversationOpenService;
-}
+import { ConversationOpenService } from "../application/conversation-open-service.js";
+import { GitRepositoryError } from "../application/git-project-service.js";
+import { ProjectDirectoryUnavailableError } from "../application/project-inspection.js";
+
+import { writeHttpError, writeJson } from "./http-response.js";
 
 /**
  * 已登记项目或本次选择项目的只读 Git 信息：worktree 列表与本地分支。
  * 读取与创建共用同一份服务端授权：已登记项目用 `projectKey`，
  * 首次由目录选择器确认的项目用 `selectionToken`。
  */
+@Injectable()
 export class ProjectWorkspaceRoutes {
-  constructor(private readonly options: ProjectWorkspaceRouteOptions) {}
+  constructor(
+    @Inject(ConversationOpenService) private readonly conversationOpenService: ConversationOpenService | undefined,
+  ) {}
 
   /** `GET /v1/agent/projects/worktrees?projectKey=<opaque>` 或 `?selectionToken=<token>` */
   async listWorktrees(
@@ -48,7 +50,7 @@ export class ProjectWorkspaceRoutes {
       ReturnType<ConversationOpenService["describeProject"]>
     >>) => void,
   ): Promise<void> {
-    const service = this.options.conversationOpenService;
+    const service = this.conversationOpenService;
     if (service === undefined) {
       writeHttpError(response, {
         status: 501,

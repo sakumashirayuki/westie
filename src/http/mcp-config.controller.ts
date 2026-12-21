@@ -1,25 +1,28 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+import { All, Controller, Get, Head, Inject, Post, Put, Req, Res } from "@nestjs/common";
 import { z } from "zod";
 
+import {
+  userMcpConfigStore,
+  type UserMcpConfigStore,
+} from "../infrastructure/mcp-config-store.js";
 import {
   expandVariables,
   type McpServerDraft,
   type WorkspaceMcpServerConfig,
 } from "../infrastructure/workspace-mcp-config.js";
-import {
-  userMcpConfigStore,
-  type UserMcpConfigStore,
-} from "../infrastructure/mcp-config-store.js";
 import type { McpProbeResult } from "../mcp/probe.js";
-import {
-  isTrustedHostActionOrigin,
-} from "./origin-policy.js";
+
 import {
   writeHttpError,
   writeJson,
+  writeMethodNotAllowed,
+  writeNotFound,
 } from "./http-response.js";
+import { FULL_ACCESS_AVAILABLE, MCP_CONFIG } from "./http.tokens.js";
 import { parseJsonRequest } from "./request-json.js";
+import { TrustedOrigin } from "./trusted-origin.guard.js";
 
 const serverNamePattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -43,35 +46,35 @@ const probeRequestSchema = z.strictObject({
   config: serverConfigSchema,
 });
 
-export interface McpConfigRoutesOptions {
+export interface McpConfigOptions {
   readonly homeDir: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly store?: UserMcpConfigStore;
   readonly probe?: (config: WorkspaceMcpServerConfig) => Promise<McpProbeResult>;
-  readonly allowedOrigin?: string;
-  readonly fullAccessAvailable?: boolean;
 }
 
-/**
- * 用户级 `~/.agents/mcp.json` 的管理端点。全部要求受信任的宿主动作 Origin；
- * 写回（PUT）还会要求服务绑定 loopback。读/写复用同一个校验与 `${VAR}` 展开。
- */
-export class McpConfigRoutes {
-  readonly #options: McpConfigRoutesOptions;
+const configPath = "mcp-config";
+const probePath = "mcp-config\\:probe";
+const denyMessage = "This origin cannot manage MCP config.";
 
-  constructor(options: McpConfigRoutesOptions) {
-    this.#options = options;
+@Controller("v1/agent")
+export class McpConfigController {
+  constructor(
+    @Inject(MCP_CONFIG) private readonly options: McpConfigOptions | undefined,
+    @Inject(FULL_ACCESS_AVAILABLE) private readonly fullAccessAvailable: boolean,
+  ) {}
+
+  @Head(configPath)
+  rejectHead(@Res() response: ServerResponse) {
+    writeMethodNotAllowed(response, "GET, OPTIONS");
   }
 
-  async getConfig(
-    request: IncomingMessage,
-    response: ServerResponse,
-  ): Promise<void> {
-    // 方法校验与 Allow 头由挂载处的 defineRoute 负责。
-    if (!this.#trusted(request, response)) return;
-
+  @Get(configPath)
+  @TrustedOrigin(denyMessage)
+  async getConfig(@Res() response: ServerResponse): Promise<void> {
+    if (!this.options) return writeNotFound(response);
     const store = this.#store();
-    const config = await store.read(this.#options.homeDir);
+    const config = await store.read(this.options.homeDir);
     writeJson(response, 200, {
       servers: config.servers,
       diagnostics: config.diagnostics.map(({ code, server, path, message }) => ({
@@ -83,13 +86,14 @@ export class McpConfigRoutes {
     });
   }
 
+  @Put(configPath)
+  @TrustedOrigin(denyMessage)
   async saveConfig(
-    request: IncomingMessage,
-    response: ServerResponse,
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
   ): Promise<void> {
-    // 方法校验与 Allow 头由挂载处的 defineRoute 负责。
-    if (!this.#trusted(request, response)) return;
-    if (this.#options.fullAccessAvailable !== true) {
+    if (!this.options) return writeNotFound(response);
+    if (!this.fullAccessAvailable) {
       writeHttpError(response, {
         status: 403,
         code: "MCP_CONFIG_REQUIRES_LOOPBACK",
@@ -118,25 +122,17 @@ export class McpConfigRoutes {
     }
 
     const store = this.#store();
-    await store.write(this.#options.homeDir, build.servers);
-    const config = await store.read(this.#options.homeDir);
-    writeJson(response, 200, {
-      servers: config.servers,
-      diagnostics: config.diagnostics.map(({ code, server, path, message }) => ({
-        code,
-        ...(server === undefined ? {} : { server }),
-        path,
-        message,
-      })),
-    });
+    await store.write(this.options.homeDir, build.servers);
+    await this.getConfig(response);
   }
 
+  @Post(probePath)
+  @TrustedOrigin(denyMessage)
   async probeServer(
-    request: IncomingMessage,
-    response: ServerResponse,
+    @Req() request: IncomingMessage,
+    @Res() response: ServerResponse,
   ): Promise<void> {
-    // 方法校验与 Allow 头由挂载处的 defineRoute 负责。
-    if (!this.#trusted(request, response)) return;
+    if (!this.options) return writeNotFound(response);
 
     const parsed = await parseJsonRequest(request, probeRequestSchema, {
       code: "INVALID_MCP_SERVER",
@@ -157,7 +153,7 @@ export class McpConfigRoutes {
       return;
     }
 
-    const probe = this.#options.probe ?? (() =>
+    const probe = this.options.probe ?? (() =>
       Promise.resolve({
         ok: false as const,
         message: "MCP probing is unavailable.",
@@ -166,20 +162,18 @@ export class McpConfigRoutes {
     writeJson(response, 200, await probe(draft.probeConfig));
   }
 
-  #trusted(request: IncomingMessage, response: ServerResponse): boolean {
-    if (isTrustedHostActionOrigin(request, this.#options.allowedOrigin)) {
-      return true;
-    }
-    writeHttpError(response, {
-      status: 403,
-      code: "UNTRUSTED_ORIGIN",
-      message: "This origin cannot manage MCP config.",
-    });
-    return false;
+  @All(configPath)
+  rejectConfigMethod(@Res() response: ServerResponse) {
+    writeMethodNotAllowed(response, "GET, OPTIONS");
+  }
+
+  @All(probePath)
+  rejectProbeMethod(@Res() response: ServerResponse) {
+    writeMethodNotAllowed(response, "POST, OPTIONS");
   }
 
   #store(): UserMcpConfigStore {
-    return this.#options.store ?? userMcpConfigStore;
+    return this.options?.store ?? userMcpConfigStore;
   }
 
   #buildDrafts(
@@ -219,7 +213,7 @@ export class McpConfigRoutes {
           "server name must be 1-32 lowercase letters, digits, or single hyphens",
       };
     }
-    const env = this.#options.env ?? process.env;
+    const env = this.options?.env ?? process.env;
 
     let expandedEnv: Record<string, string> | undefined;
     if (raw.env !== undefined) {

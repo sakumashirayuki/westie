@@ -1,24 +1,22 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+import { Inject, Injectable } from "@nestjs/common";
 import { z } from "zod";
 
-import type { ConversationService } from "../application/conversation-service.js";
-import type { RunSteeringQueue } from "../application/run-steering-queue.js";
-import {
-  SteeringQueueFullError,
-} from "../domain/conversation.js";
+import type { ConversationStore } from "../application/conversation-store.js";
+import { RunSteeringQueue } from "../application/run-steering-queue.js";
+import { SteeringQueueFullError } from "../domain/conversation.js";
 import {
   MAX_PENDING_STEERING_MESSAGES,
   MAX_STEERING_MESSAGE_BYTES,
 } from "../protocol.js";
-import { writeConversationAccessError } from "./conversation-fork-errors.js";
+
+import { ConversationRunAccess } from "./conversation-run-access.js";
 import {
-  writeFullAccessRequiresLoopback,
   writeHttpError,
   writeJson,
-  writeUntrustedFullAccessOrigin,
 } from "./http-response.js";
-import { evaluateFullAccessRequest } from "./origin-policy.js";
+import { CONVERSATION_STORE } from "./http.tokens.js";
 import { parseJsonRequest } from "./request-json.js";
 
 const steeringRequestSchema = z.strictObject({
@@ -26,16 +24,13 @@ const steeringRequestSchema = z.strictObject({
   input: z.string().trim().min(1),
 });
 
-export interface ConversationRunSteerRouteOptions {
-  readonly conversationService: ConversationService;
-  readonly steeringQueue?: RunSteeringQueue;
-  readonly getActiveRunId?: (conversationId: string) => string | undefined;
-  readonly allowedOrigin?: string;
-  readonly fullAccessAvailable?: boolean;
-}
-
+@Injectable()
 export class ConversationRunSteerRoute {
-  constructor(private readonly options: ConversationRunSteerRouteOptions) {}
+  constructor(
+    @Inject(ConversationRunAccess) private readonly access: ConversationRunAccess,
+    @Inject(CONVERSATION_STORE) private readonly conversationStore: ConversationStore | undefined,
+    @Inject(RunSteeringQueue) private readonly steeringQueue: RunSteeringQueue | undefined,
+  ) {}
 
   async handle(
     request: IncomingMessage,
@@ -43,8 +38,8 @@ export class ConversationRunSteerRoute {
     conversationId: string,
   ): Promise<void> {
     if (
-      this.options.steeringQueue === undefined ||
-      this.options.getActiveRunId === undefined
+      this.steeringQueue === undefined ||
+      this.conversationStore === undefined
     ) {
       writeHttpError(response, {
         status: 501,
@@ -73,31 +68,8 @@ export class ConversationRunSteerRoute {
       return;
     }
 
-    let conversation;
-    try {
-      conversation = await this.options.conversationService.getConversation(
-        conversationId,
-      );
-    } catch (error) {
-      if (writeConversationAccessError(response, error)) return;
-      throw error;
-    }
-
-    // 转向消息由模型当作用户指令执行，因此与发起 Run 同等的门禁要求。
-    const accessDecision = evaluateFullAccessRequest(
-      conversation.executionMode,
-      this.options.fullAccessAvailable,
-      request,
-      this.options.allowedOrigin,
-    );
-    if (accessDecision === "requires_loopback") {
-      writeFullAccessRequiresLoopback(response);
-      return;
-    }
-    if (accessDecision === "untrusted_origin") {
-      writeUntrustedFullAccessOrigin(response);
-      return;
-    }
+    const conversation = await this.access.getConversation(request, response, conversationId);
+    if (conversation === undefined) return;
 
     if (conversation.archived) {
       writeHttpError(response, {
@@ -108,7 +80,7 @@ export class ConversationRunSteerRoute {
       return;
     }
 
-    const activeRunId = this.options.getActiveRunId(conversationId);
+    const activeRunId = this.conversationStore.getActiveRunId(conversationId);
     if (activeRunId === undefined) {
       writeHttpError(response, {
         status: 409,
@@ -127,7 +99,7 @@ export class ConversationRunSteerRoute {
     }
 
     try {
-      const seq = this.options.steeringQueue.enqueue(
+      const seq = this.steeringQueue.enqueue(
         activeRunId,
         parsed.data.input,
       );

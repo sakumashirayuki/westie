@@ -1,16 +1,19 @@
 import { realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+import { Inject, Injectable } from "@nestjs/common";
 import { z } from "zod";
 
 import type { InteractionBroker } from "../application/interaction-broker.js";
 import type { HostFilePicker } from "../infrastructure/host-file-picker.js";
+
 import { watchClientDisconnect } from "./client-disconnect.js";
 import {
   writeHttpError,
   writeJson,
   writeRetryableSelectionError,
 } from "./http-response.js";
+import { INTERACTION_BROKER, HOST_FILE_PICKER } from "./http.tokens.js";
 import { parseJsonRequest } from "./request-json.js";
 
 const interactionResponseSchema = z.strictObject({
@@ -19,20 +22,18 @@ const interactionResponseSchema = z.strictObject({
   }),
 });
 
-export interface InteractionRoutesOptions {
-  readonly interactionBroker: InteractionBroker;
-  readonly hostFilePicker?: HostFilePicker;
-}
-
+@Injectable()
 export class InteractionRoutes {
-  constructor(private readonly options: InteractionRoutesOptions) {}
+  constructor(
+    @Inject(INTERACTION_BROKER) private readonly interactionBroker: InteractionBroker,
+    @Inject(HOST_FILE_PICKER) private readonly hostFilePicker: HostFilePicker | undefined,
+  ) {}
 
   async respondToInteraction(
     request: IncomingMessage,
     response: ServerResponse,
     interactionId: string,
   ): Promise<void> {
-    // 方法校验与 Allow 头由挂载处的 defineRoute 负责。
     const parsed = await parseJsonRequest(
       request,
       interactionResponseSchema,
@@ -47,7 +48,7 @@ export class InteractionRoutes {
       return;
     }
 
-    const result = this.options.interactionBroker.resolve(
+    const result = this.interactionBroker.resolve(
       interactionId,
       parsed.data.response,
     );
@@ -94,8 +95,7 @@ export class InteractionRoutes {
     response: ServerResponse,
     interactionId: string,
   ): Promise<void> {
-    // 方法校验与 Allow 头由挂载处的 defineRoute 负责。
-    if (this.options.hostFilePicker === undefined) {
+    if (this.hostFilePicker === undefined) {
       writeHttpError(response, {
         status: 501,
         code: "HOST_FILE_PICKER_UNAVAILABLE",
@@ -104,7 +104,7 @@ export class InteractionRoutes {
       return;
     }
 
-    const inspected = this.options.interactionBroker.inspect(interactionId);
+    const inspected = this.interactionBroker.inspect(interactionId);
     if (inspected.status === "not_found") {
       writeHttpError(response, {
         status: 404,
@@ -132,7 +132,7 @@ export class InteractionRoutes {
 
     const watcher = watchClientDisconnect(request, response);
     try {
-      const selection = await this.options.hostFilePicker.pickFile(
+      const selection = await this.hostFilePicker.pickFile(
         watcher.signal,
       );
       if (selection.status === "cancelled") {
@@ -174,7 +174,7 @@ export class InteractionRoutes {
         return;
       }
 
-      const result = this.options.interactionBroker.resolve(interactionId, {
+      const result = this.interactionBroker.resolve(interactionId, {
         decision: "approve",
         selectedPath,
       });

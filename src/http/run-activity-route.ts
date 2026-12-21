@@ -1,23 +1,24 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type {
-  RunActivityEvent,
+import { Inject, Injectable } from "@nestjs/common";
+
+import {
+  type RunActivityEvent,
   RunRegistry,
 } from "../application/run-registry.js";
-import { writeWithBackpressure } from "./sse.js";
 
-export interface RunActivityRouteOptions {
-  readonly registry: RunRegistry;
-}
+import { writeWithBackpressure } from "./sse.js";
 
 /**
  * 全局运行状态流：连接建立时先发一条 `snapshot`，之后每次状态变化发一条
  * `run.state`。运行状态只有一个来源，保证侧栏与对话区一致。
  */
+@Injectable()
 export class RunActivityRoute {
-  constructor(private readonly options: RunActivityRouteOptions) {}
+  constructor(
+    @Inject(RunRegistry) private readonly registry: RunRegistry,
+  ) {}
 
-  /** 方法校验与 Allow 头由挂载处的 defineRoute 负责。 */
   async handle(
     request: IncomingMessage,
     response: ServerResponse,
@@ -46,7 +47,7 @@ export class RunActivityRoute {
     }, 30_000);
     heartbeat.unref();
 
-    const registry = this.options.registry;
+    const registry = this.registry;
     const write = (event: string, data: unknown): Promise<void> =>
       writeWithBackpressure(
         response,

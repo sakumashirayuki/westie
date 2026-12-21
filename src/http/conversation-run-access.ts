@@ -1,53 +1,45 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { ConversationService } from "../application/conversation-service.js";
+import { Inject, Injectable } from "@nestjs/common";
+
+import { ConversationService } from "../application/conversation-service.js";
 import type { ConversationView } from "../domain/conversation.js";
-import { writeConversationAccessError } from "./conversation-fork-errors.js";
-import {
-  writeFullAccessRequiresLoopback,
-  writeUntrustedFullAccessOrigin,
-} from "./http-response.js";
+
+import { writeFullAccessRequiresLoopback, writeUntrustedFullAccessOrigin } from "./http-response.js";
+import { ALLOWED_ORIGIN, FULL_ACCESS_AVAILABLE } from "./http.tokens.js";
 import { evaluateFullAccessRequest } from "./origin-policy.js";
 
-interface ConversationRunAccessOptions {
-  readonly conversationService: ConversationService;
-  readonly allowedOrigin?: string;
-  readonly fullAccessAvailable?: boolean;
-}
+/** 在各操作完成前置校验后，按会话的实际执行模式检查 Full Access。 */
+@Injectable()
+export class ConversationRunAccess {
+  constructor(
+    @Inject(ConversationService) private readonly conversations: ConversationService,
+    @Inject(ALLOWED_ORIGIN) private readonly allowedOrigin: string | undefined,
+    @Inject(FULL_ACCESS_AVAILABLE) private readonly fullAccessAvailable: boolean,
+  ) {}
 
-/** 获取会话并校验访问条件；拒绝时写入错误响应。 */
-export async function getAccessibleRunConversation(
-  request: IncomingMessage,
-  response: ServerResponse,
-  conversationId: string,
-  options: ConversationRunAccessOptions,
-): Promise<ConversationView | undefined> {
-  let conversation: ConversationView;
-  try {
-    conversation = await options.conversationService.getConversation(
-      conversationId,
+  async getConversation(
+    request: IncomingMessage,
+    response: ServerResponse,
+    conversationId: string,
+  ): Promise<ConversationView | undefined> {
+    const conversation = await this.conversations.getConversation(conversationId);
+    const decision = evaluateFullAccessRequest(
+      conversation.executionMode,
+      this.fullAccessAvailable,
+      request,
+      this.allowedOrigin,
     );
-  } catch (error) {
-    if (writeConversationAccessError(response, error)) return;
-    throw error;
+    if (decision === "requires_loopback") {
+      writeFullAccessRequiresLoopback(response);
+      return;
+    }
+    if (decision === "untrusted_origin") {
+      writeUntrustedFullAccessOrigin(response);
+      return;
+    }
+    return conversation;
   }
-
-  const accessDecision = evaluateFullAccessRequest(
-    conversation.executionMode,
-    options.fullAccessAvailable,
-    request,
-    options.allowedOrigin,
-  );
-  if (accessDecision === "requires_loopback") {
-    writeFullAccessRequiresLoopback(response);
-    return;
-  }
-  if (accessDecision === "untrusted_origin") {
-    writeUntrustedFullAccessOrigin(response);
-    return;
-  }
-
-  return conversation;
 }
 
 export function findRunStatus(

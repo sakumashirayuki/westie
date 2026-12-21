@@ -4,8 +4,12 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as base, expect } from "@playwright/test";
 import { initializeSqliteSchema, openSqliteDatabase, SQLiteConversationStore } from "../src/infrastructure/sqlite/index.js";
-import { startAgentServer, type RunningAgentServer } from "../src/server-bootstrap.js";
+import type { RunningAgentServer } from "../src/server-bootstrap.js";
 import { installDeepSeekFetchInterceptor, startDeepSeekModelMock, type DeepSeekModelMock, type ModelMockResponse } from "./model-mock.js";
+
+// Playwright 的 TS 转换不支持 Nest 参数装饰器，运行 tsc 编译后的后端。
+const { startAgentServer }: typeof import("../src/server-bootstrap.js") =
+  await import(new URL("../dist/src/server-bootstrap.js", import.meta.url).href);
 
 type Session = {
   url: string;

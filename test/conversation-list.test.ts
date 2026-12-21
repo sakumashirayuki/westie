@@ -15,13 +15,12 @@ import {
 } from "../src/application/conversation-service.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
-import { AgentController } from "../src/http/agent-controller.js";
+import { createTestServer } from "./support/http-server.js";
 import {
   initializeSqliteSchema,
   openSqliteDatabase,
   SQLiteConversationStore,
 } from "../src/infrastructure/sqlite/index.js";
-import { createAgentServer } from "../src/server.js";
 import type { ConversationSummaryView } from "../src/domain/conversation.js";
 
 test("lists lightweight conversation summaries in recently-updated order", async (t) => {
@@ -194,12 +193,11 @@ test("GET conversations validates query parameters", async (t) => {
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -224,6 +222,10 @@ test("GET conversations validates query parameters", async (t) => {
     }[];
     nextCursor: string | null;
   };
+  assert.deepEqual(Object.keys(firstPage.items[0]!).sort(), [
+    "archived", "createdAt", "executionMode", "id", "larkBound", "project",
+    "revision", "title", "updatedAt", "workspace", "workspaceKind",
+  ]);
   assert.deepEqual(firstPage.items.map(omitStatus), [{
     id: newer.id,
     revision: 0,
@@ -305,13 +307,12 @@ test("DELETE conversation enforces deletion, busy, origin, and method contracts"
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -404,13 +405,12 @@ test("OPTIONS preflight advertises PATCH for the conversation path", async (t) =
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -462,12 +462,11 @@ test("the conversation item path rejects unsupported methods with a correct Allo
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -524,13 +523,12 @@ test("PATCH conversation renames, clears, and enforces its contracts", async (t)
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>

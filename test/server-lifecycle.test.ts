@@ -6,8 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { NestApplication } from "@nestjs/core";
+import { NodeAdapter } from "@nestjs/platform-node";
+
 import type { HostDirectoryPicker } from "../src/infrastructure/host-file-picker.js";
-import { openSqliteDatabase } from "../src/infrastructure/sqlite/index.js";
+import { openSqliteDatabase, SQLiteConversationStore } from "../src/infrastructure/sqlite/index.js";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import {
   startAgentServer,
@@ -51,6 +54,46 @@ test("listening on port 0 returns a reachable url and close is idempotent", asyn
     openDatabase(join(directory, "agent.sqlite")).close();
   } finally {
     await server?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Nest initialization failure closes the HTTP adapter, bridge timer and store", async (t) => {
+  const directory = await prepareEnvironment();
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const adapterClose = t.mock.method(NodeAdapter.prototype, "close");
+  const storeClose = t.mock.method(SQLiteConversationStore.prototype, "close");
+  t.mock.method(NestApplication.prototype, "init", async () => {
+    throw new Error("Nest init failed");
+  });
+  try {
+    await assert.rejects(startAgentServer({ port: 0 }), /Nest init failed/);
+    assert.equal(adapterClose.mock.callCount(), 1);
+    assert.equal(storeClose.mock.callCount(), 1);
+    assert.doesNotThrow(() => t.mock.timers.tick(61 * 60 * 1000));
+  } finally {
+    t.mock.timers.reset();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Nest close failure still releases the listener and store exactly once", async (t) => {
+  const directory = await prepareEnvironment();
+  const storeClose = t.mock.method(SQLiteConversationStore.prototype, "close");
+  const close = NodeAdapter.prototype.close;
+  const adapterClose = t.mock.method(NodeAdapter.prototype, "close", async function (this: NodeAdapter) {
+    await close.call(this);
+    throw new Error("Nest close failed");
+  });
+  try {
+    const server = await startAgentServer({ port: 0 });
+    const closing = server.close();
+    assert.equal(server.close(), closing);
+    await assert.rejects(closing, /Nest close failed/);
+    assert.equal(adapterClose.mock.callCount(), 1);
+    assert.equal(storeClose.mock.callCount(), 1);
+    await assert.rejects(fetch(server.url));
+  } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });
