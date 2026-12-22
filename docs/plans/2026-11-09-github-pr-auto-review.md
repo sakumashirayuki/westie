@@ -19,7 +19,7 @@
 
 提供两条可独立落地的路线，审查标准共用一套，沿用项目既有审查方法论：P0/P1/P2 分级、要求真实触发路径与证据、证据不足进验证缺口、低噪声行内评论、只发 COMMENT。
 
-- 路线 A：Copilot 原生 code review。开通付费计划后，用仓库 ruleset 配置自动触发，用 `.github/copilot-instructions.md` 承载项目审查规则。维护成本最低，按次消耗 AI credits。
+- 路线 A：Copilot 原生 code review。开通付费计划后，用仓库 ruleset 配置自动触发，用 `.github/copilot-instructions.md` 引用仓库根目录的 `REVIEW.md`。维护成本最低，按次消耗 AI credits。
 - 路线 B（推荐）：GitHub Actions + DeepSeek 自建。`pull_request` 事件触发一次性 runner，运行独立 Node 脚本获取 diff、调用 Chat Completions、解析结构化结果并通过 GitHub REST 发布行内评论。复用现有模型密钥，无新增订阅，规则与输出完全可控。
 
 两条路线共同边界：
@@ -117,7 +117,7 @@ GitHub 平台（pull_request 事件源）
 └── GitHub-hosted ephemeral runner（ubuntu，一次性虚拟机）
     └── workflow job 进程
         └── node scripts/pr-review/run-pr-review.mjs
-            ├── git 子进程（merge-base、diff）
+            ├── git 子进程（merge-base、diff、show）
             └── HTTPS 请求（api.deepseek.com、api.github.com）
 ```
 
@@ -138,11 +138,14 @@ sequenceDiagram
 
     GH->>R: pull_request 事件，注入 GITHUB_TOKEN 与事件 JSON
     R->>D: 读取 PR 编号、base/head sha
-    D->>D: git merge-base + 截断 diff
-    D-->>R: 结构化 diff 与覆盖缺口
-    R->>L: 审查规则 + diff（JSON 模式，超时与重试）
-    L-->>R: findings / summary / coverageGaps
-    R->>R: zod 等价手写校验 + hunk 行号映射
+    D->>D: 从 base 读取 REVIEW.md，按文件划分 diff
+    D-->>R: 审查规则、各批 diff 与覆盖缺口
+    loop 每组最多并发 3 批
+        R->>L: 审查规则和本批 diff
+        L-->>R: findings / summary / coverageGaps
+        R->>R: 按本批文件校验结果
+    end
+    R->>R: 合并结果，按严重级别排序并映射行号
     R->>API: 列出 review 与 bot 行内评论
     R->>API: 首次 POST 创建 review；复审收集旧评论 id 后 PUT 刷新 body、POST 新评论、DELETE 旧评论
     API-->>R: review id，job 按规则退出
@@ -152,9 +155,9 @@ sequenceDiagram
 
 | 文件 | 职责 |
 | --- | --- |
-| `.github/workflows/pr-auto-review.yml` | 触发事件、并发取消、最小权限、runner 环境与入口命令 |
-| `scripts/pr-review/collect-diff.mjs` | 读取 `GITHUB_EVENT_PATH` 事件 JSON；计算 merge-base；执行 `git diff --unified=3` 生成带 3 行上下文、按文件分组的 diff；解析 hunk 时分别记录新增行与上下文行的新文件行号；按行边界执行单文件与总量截断、限制文件数，产出覆盖缺口 |
-| `scripts/pr-review/review-client.mjs` | 组装系统提示（审查标准与输出协议）；调用 Chat Completions；处理 HTTP 错误、超时与有限重试；解析并校验 JSON 结构 |
+| `.github/workflows/pr-auto-review.yml` | 检出事件对应的 base 提交运行脚本，拉取 PR head 并核对 SHA |
+| `scripts/pr-review/collect-diff.mjs` | 从 base 读取 `REVIEW.md`，从 merge-base 到 head 收集 diff，按文件分批，记录新文件行号和覆盖缺口 |
+| `scripts/pr-review/review-client.mjs` | 组装系统提示，分批调用 Chat Completions，处理超时和重试，校验并合并各批结果 |
 | `scripts/pr-review/publish-comments.mjs` | 解析 unified diff hunk 建立新文件行号映射，新增行与 hunk 内上下文行均可作为行内评论落点；按 20 条上限拆分行内评论与汇总条目；首次运行创建 COMMENT review，复审时先翻页收集 bot 自身旧评论 id，PUT 刷新持久 review 的 body、POST 新行内评论全部成功后再按快照 id 删除旧评论 |
 | `scripts/pr-review/run-pr-review.mjs` | 编排入口，串联以上三个模块，统一退出码与日志 |
 | `scripts/pr-review/collect-diff.test.mjs`、`review-client.test.mjs`、`publish-comments.test.mjs` | `node:test` 单测：按行截断与 UTF-8 完整性、JSON 校验、hunk 新增行与上下文行号映射、持久 review 识别、行内评论按作者过滤、翻页收集后两阶段删除（含 offset 偏移仿真）、首次创建与复审刷新两条路径、复审调用顺序与中途失败保留旧评论、行内评论上限 |
@@ -163,7 +166,7 @@ sequenceDiagram
 
 ### 模型输入输出协议
 
-请求使用 OpenAI 兼容 Chat Completions：`POST {baseURL}/chat/completions`，`temperature: 0`，`response_format: { type: "json_object" }`，默认携带 `thinking: { type: "disabled" }` 关闭推理模型的思考模式，消息由系统提示（固定审查标准）和用户消息（PR 元信息 + 截断后 diff）组成。
+请求使用 OpenAI 兼容 Chat Completions：`POST {baseURL}/chat/completions`，`temperature: 0`，`response_format: { type: "json_object" }`，默认携带 `thinking: { type: "disabled" }` 关闭推理模型的思考模式，系统消息包含 PR 目标提交的 `REVIEW.md` 和输出协议，用户消息包含 PR 元信息与本批 diff。PR 对规则的修改仅作为待审内容。
 
 输出字段：
 
@@ -208,16 +211,21 @@ Secrets 在仓库 Settings → Secrets and variables → Actions 中维护，只
 
 | 限制对象 | 单位 | 初始上限 | 超限行为 |
 | --- | --- | --- | --- |
-| 单次 diff 总量 | 字节 | 60000 | 超出部分不送审，文件清单写入 `coverageGaps` |
-| 单文件 diff | 字节 | 20000 | 按行边界截断并标记缺口；截断文件不发行内评论，该文件的 finding 全部进 body 汇总 |
-| 审查文件数 | 个 | 50 | 后续文件跳过并标记缺口 |
+| Git 命令输出 | MiB | 16 | 超限时任务失败 |
+| 每批 diff | 字节 | 60000 | 当前文件整体移入下一批 |
+| 单文件 diff | 字节 | 60000 | 按行截断并标记缺口，截断文件的发现只进汇总 |
+| 每批文件数 | 个 | 50 | 后续文件移入下一批 |
+| 单次审查批数 | 批 | 16 | 记录未送审文件数及前 50 个路径 |
+| 并发批数 | 批 | 3 | 等本组全部返回后再发下一组 |
 | 模型请求超时 | 秒 | 120 | 触发 `AbortController`，按重试策略处理 |
 | 模型请求重试 | 次 | 2 | 仅对 429 和 5xx 指数退避重试；4xx 不重试 |
 | 模型输出 token 预算 | token | 首次 8000，length 空响应时翻倍至 16000 | 翻倍重试一次后仍为空则 job 失败并输出 finish_reason 诊断 |
 | 行内评论数量 | 条 | 20（与 `PR_REVIEW_MAX_FINDINGS` 默认值一致） | 超出部分转入 body 汇总段落，并在 body 提示溢出条数 |
 | job 总时长 | 分钟 | 10 | `timeout-minutes` 到期由平台终止 |
 
-上限依据首次在真实 PR 上的实测 token 与耗时调整，调整时同步更新本表。
+按实现、测试、文档的顺序分批，同类文件保留 Git 顺序。每批只接收本批文件的发现。全部批次成功后按严重级别合并，统一应用 `PR_REVIEW_MAX_FINDINGS`，发布一条 review。任一批请求或解析失败时不发布部分结果。
+
+汇总列出完整送审的文件数、总文件数、批数和覆盖缺口。多批独立审查时注明跨批调用关系未经联合验证。二进制文件、截断文件和未送审文件均不计入完整送审数。
 
 ### 幂等与复审
 
@@ -227,7 +235,7 @@ Secrets 在仓库 Settings → Secrets and variables → Actions 中维护，只
 - 首次运行（PR 上没有标记 review）：`POST /repos/{owner}/{repo}/pulls/{pr}/reviews` 一次创建 COMMENT review，body 为汇总，comments 数组携带首批行内评论。
 - 复审运行（已存在标记 review）：第一步 `GET /repos/{owner}/{repo}/pulls/{pr}/comments` 按 `per_page=100` 翻页拉全全部行内评论，只把 `user.login` 等于 bot login 的条目 id 收集为待删快照，此阶段不执行任何删除；第二步 `PUT /repos/{owner}/{repo}/pulls/{pr}/reviews/{review_id}` 把新汇总与新标记写回同一条 review；第三步通过 `POST /repos/{owner}/{repo}/pulls/{pr}/comments` 以 head 提交为 `commit_id` 逐条发布新行内评论；以上全部成功后，第四步才按快照 id 调 `DELETE /repos/{owner}/{repo}/pulls/comments/{comment_id}` 删除旧评论。收集与删除分成两个阶段，避免边翻页边删除导致 offset 分页前移、漏删后续页条目。最终 PR 上始终只有一条 bot review，行内评论只反映最新一次审查。
 - PUT 或 POST 中途失败时 job 直接失败并输出接口响应摘要；删除尚未开始，旧 review body 与旧行内评论保持完整，下一轮运行重新收集快照并完成清理，审查结果不会出现残缺。删除阶段失败时新 body 与新评论已发布完成，残留旧评论由下一轮运行自愈清理。
-- 行内评论只允许落在当前 diff hunk 内的右侧行：`collect-diff.mjs` 执行 `git diff --unified=3`，每个 hunk 保留 3 行上下文，解析 hunk 头与内容时分别记录新增行（`+`）和上下文行（空格前缀）的新文件行号，删除行（`-`）不占右侧行号；`publish-comments.mjs` 允许 finding 映射到这两类行，映射失败或所属文件已截断的 finding 移入汇总段落，禁止虚构行号。
+- 行内评论只允许落在当前 diff hunk 内的右侧行：`collect-diff.mjs` 执行 `git diff --unified=3`，每个 hunk 保留 3 行上下文，解析 hunk 头与内容时分别记录新增行（`+`）和上下文行（空格前缀）的新文件行号，删除行（`-`）保留在送审内容中，不占右侧行号；`publish-comments.mjs` 允许 finding 映射到这两类行，映射失败或所属文件已截断的 finding 移入汇总段落，禁止虚构行号。
 - 手动 rerun 同一提交时复用同一条持久 review：按上述四阶段刷新 body 并重建行内评论；标记缺失或归属不明的 review 不更新、不删除，只作为新 review 创建条件之外的对象跳过。
 
 ### 失败处理与门禁语义
@@ -255,7 +263,7 @@ PR 标题、描述、diff 内容属于待审查材料，系统提示明确声明
 
 - `src/`、`web/`、`desktop/`、`native/` 下全部应用代码，SQLite schema 与迁移机制，现有 `npm run check`、`npm test`、`npm run test:e2e`、`npm run test:desktop` 命令均不变。
 - 不新增 npm 依赖，不改动 `.env.example` 中已有变量；GitHub 侧变量与密钥在平台设置中维护。
-- 仓库 AGENTS.md 的协作与写作规范不变，路线 A 的 `copilot-instructions.md` 是其审查规则的子集转述。
+- 路线 A 的 `copilot-instructions.md` 和路线 B 的审查脚本共用仓库根目录的 `REVIEW.md`。
 
 ## 验收
 
@@ -263,7 +271,7 @@ PR 标题、描述、diff 内容属于待审查材料，系统提示明确声明
 2. 在 GitHub 创建指向 main 的测试 PR：opened 事件自动触发 workflow，PR 上出现一条 COMMENT review，含至少一条行内评论，body 标记中的 head/base sha 与事件提交一致。
 3. 向同一 PR 推送新提交：旧 run 状态变为 cancelled，新 run 完成后该 PR 仍只有同一条 bot review（body 标记更新为最新 head sha），旧行内评论被清理并替换为新一轮评论，人工与其他 bot 的评论保持不变；手动 rerun 后行为一致。
 4. 构造行号无法映射、所属文件已截断、可映射 finding 超过 20 条三类场景：确认对应 finding 只出现在汇总段落，没有行内评论，溢出时 body 含条数提示；构造模型 5xx 和非法 JSON 两类故障：确认 job 失败、日志有明确原因、PR 上没有残缺评论。人工 review 正文即使包含标记文本，重新触发后也仍然保留且不被修改。
-5. 构造超过 diff 上限的 PR：超限文件出现在 `coverageGaps`，summary 不出现“审查通过”类结论。
+5. 构造多批 PR，核对每个文件恰好送审一次，纯删除内容完整保留。超过单文件或总批数限制时，汇总列出缺口，避免给出“审查通过”类结论。
 6. 在 workflow 运行日志中确认 `GITHUB_TOKEN` 与 `DEEPSEEK_API_KEY` 均未明文出现；workflow 文件权限声明只有 `contents: read` 和 `pull-requests: write`。
 7. 把该 job 配置为 required status check 后，未完成审查的 PR 无法合并；移除 required 配置后恢复为仅提示。
 8. 若选择路线 A：ruleset 保存后新建 PR 能看到 Copilot 自动评审，review session 证据中确认读取了 `.github/copilot-instructions.md`，且 Copilot 只提交 Comment；push 复审与 draft 行为与 ruleset 勾选一致。

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { collectDiff, parseDiff, DIFF_CONTEXT_LINES } from "./collect-diff.mjs";
+import { collectDiff, collectReviewInput, createExecGit, parseDiff, DIFF_CONTEXT_LINES } from "./collect-diff.mjs";
 
 const SAMPLE_DIFF = `diff --git a/src/http/sse.ts b/src/http/sse.ts
 index 1111111..2222222 100644
@@ -70,15 +73,50 @@ test("parseDiff 记录 hunk 内上下文行号，删除行不占右侧行号", (
 
   assert.deepEqual(sse.hunks[0].addedLines, [12]);
   assert.deepEqual(sse.hunks[0].contextLines, [10, 11, 13, 14]);
+  assert.match(index.diffText, /-import old from "old";\n\+import fresh/);
   assert.deepEqual(index.hunks[0].addedLines, [5]);
   assert.deepEqual(index.hunks[0].contextLines, [4, 6]);
 });
 
-test("parseDiff 在文件数超限时把多余文件写入缺口", () => {
-  const result = parseDiff(SAMPLE_DIFF, { totalBytes: 1_000_000, perFileBytes: 1_000_000, maxFiles: 1 });
+test("parseDiff 在文件数和批次均超限时把多余文件写入缺口", () => {
+  const result = parseDiff(SAMPLE_DIFF, { totalBytes: 1_000_000, perFileBytes: 1_000_000, maxFiles: 1, maxBatches: 1 });
   assert.equal(result.files.length, 1);
   assert.equal(result.files[0].path, "src/http/sse.ts");
   assert.ok(result.coverageGaps.some((gap) => gap.includes("src/index.ts")));
+});
+
+test("parseDiff 保留纯删除的内容，删除行没有右侧评论位置", () => {
+  const { files } = parseDiff(`diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -4 +3,0 @@
+-controller.abort();
+`);
+  assert.match(files[0].diffText, /-controller\.abort\(\);/);
+  assert.deepEqual(files[0].hunks[0].addedLines, []);
+  assert.deepEqual(files[0].hunks[0].contextLines, []);
+});
+
+test("parseDiff 按文件换批，文档不挤占实现代码的预算", () => {
+  const diff = [
+    ["docs/spec.md", 400],
+    ["test/a.test.ts", 180],
+    ["src/a.ts", 220],
+    ["web/src/a.ts", 230],
+  ].map(([path, size]) => `diff --git a/${path} b/${path}\n@@ -0,0 +1 @@\n+${"x".repeat(size)}`).join("\n");
+  const limits = { totalBytes: 500, perFileBytes: 500, maxFiles: 50, maxBatches: 3 };
+  const { batches, totalFiles, coverageGaps } = parseDiff(diff, limits);
+  assert.equal(totalFiles, 4);
+  assert.deepEqual(coverageGaps, []);
+  assert.deepEqual(batches.map((batch) => batch.map((file) => file.path)), [
+    ["src/a.ts", "web/src/a.ts"], ["test/a.test.ts"], ["docs/spec.md"],
+  ]);
+  for (const batch of batches) {
+    assert.ok(batch.reduce((sum, file) => sum + Buffer.byteLength(file.diffText), 0) <= limits.totalBytes);
+  }
+  const limited = parseDiff(diff, { ...limits, maxBatches: 1 });
+  assert.deepEqual(limited.files.map((file) => file.path), ["src/a.ts", "web/src/a.ts"]);
+  assert.match(limited.coverageGaps[0], /test\/a.test.ts.*docs\/spec.md/);
 });
 
 test("parseDiff 在单文件超限时按行截断并标记", () => {
@@ -153,4 +191,32 @@ test("collectDiff 在事件缺字段时失败", () => {
 test("collectDiff 在 diff 为空时失败", () => {
   const execGit = (args) => (args[0] === "merge-base" ? "sha\n" : "");
   assert.throws(() => collectDiff({ event: EVENT, execGit }), /没有可审查内容/);
+});
+
+test("collectReviewInput 只从 PR 目标提交读取规则，PR 修改的规则保留在 diff 中", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "westie-review-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const execGit = createExecGit(dir);
+  execGit(["init", "-q"]);
+  execGit(["config", "user.name", "Review Test"]);
+  execGit(["config", "user.email", "review@example.test"]);
+
+  function commitRules(rules) {
+    writeFileSync(join(dir, "REVIEW.md"), rules);
+    execGit(["add", "REVIEW.md"]);
+    execGit(["commit", "--no-gpg-sign", "-qm", "Update rules"]);
+    return execGit(["rev-parse", "HEAD"]).trim();
+  }
+
+  const ancestor = commitRules("原始规则");
+  const base = { sha: commitRules("目标分支规则") };
+  execGit(["checkout", "--detach", ancestor]);
+  const head = { sha: commitRules("PR 提议的规则") };
+  writeFileSync(join(dir, "REVIEW.md"), "工作区规则");
+
+  const event = { pull_request: { number: 1, base, head } };
+  const { diffBundle, reviewRules } = collectReviewInput({ event, execGit });
+  assert.equal(reviewRules, "目标分支规则");
+  assert.equal(diffBundle.mergeBase, ancestor);
+  assert.match(diffBundle.files[0].diffText, /\+PR 提议的规则/);
 });

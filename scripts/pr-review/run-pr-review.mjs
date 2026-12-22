@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { collectDiff, createExecGit, DIFF_LIMITS } from "./collect-diff.mjs";
+import { collectReviewInput, createExecGit } from "./collect-diff.mjs";
 import { runReview } from "./review-client.mjs";
 import { publishReview } from "./publish-comments.mjs";
 
@@ -54,8 +54,7 @@ async function main() {
     throw new Error("事件缺少 repository.owner.login/repository.name");
   }
 
-  const execGit = createExecGit(process.cwd());
-  const diffBundle = collectDiff({ event, execGit, limits: DIFF_LIMITS });
+  const { diffBundle, reviewRules } = collectReviewInput({ event, execGit: createExecGit() });
   console.log(
     `PR #${diffBundle.prNumber} 收集到 ${diffBundle.files.length} 个文件，diff ${diffBundle.totalBytes} 字节，缺口 ${diffBundle.coverageGaps.length} 项`,
   );
@@ -63,6 +62,7 @@ async function main() {
   const result = await runReview({
     event,
     diffBundle,
+    reviewRules,
     baseUrl,
     apiKey,
     model,
