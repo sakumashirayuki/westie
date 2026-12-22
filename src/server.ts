@@ -1,38 +1,42 @@
-import {
-  createServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http";
+import "reflect-metadata";
+import { createServer, type RequestListener, type Server } from "node:http";
 
-export {
-  formatSseEvent,
-  writeWithBackpressure,
-} from "./http/sse.js";
+import { NestFactory } from "@nestjs/core";
+import { NodeAdapter, type NodeRouter } from "@nestjs/platform-node";
 
-export interface AgentRequestHandler {
-  handle(
-    request: IncomingMessage,
-    response: ServerResponse,
-  ): Promise<void>;
+import { HttpErrorFilter } from "./http/http-error.filter.js";
+import { HttpModule, type HttpDependencies } from "./http/http.module.js";
+import { writeInternalError } from "./http/http-response.js";
+import { corsAndPreflight } from "./http/origin-policy.js";
+
+export { formatSseEvent, writeWithBackpressure } from "./http/sse.js";
+
+function createAgentServer(listener: RequestListener): Server {
+  return createServer((request, response) => {
+    try {
+      listener(request, response);
+    } catch {
+      writeInternalError(response);
+    }
+  });
 }
 
-export function createAgentServer(handler: AgentRequestHandler): Server {
-  return createServer((request, response) => {
-    handler.handle(request, response).catch(() => {
-      if (response.headersSent) {
-        response.end();
-        return;
-      }
-      response.writeHead(500, {
-        "Content-Type": "application/json; charset=utf-8",
-      });
-      response.end(JSON.stringify({
-        error: {
-          code: "INTERNAL_ERROR",
-          message: "Internal server error.",
-        },
-      }));
-    });
+/** Nest 负责请求处理，监听和连接排空由宿主统一管理。 */
+export async function createAgentHttp(dependencies: HttpDependencies) {
+  const adapter = new NodeAdapter();
+  const app = await NestFactory.create(HttpModule.register(dependencies), adapter, {
+    bodyParser: false,
+    abortOnError: false,
+    logger: ["error"],
   });
+  try {
+    app.use(corsAndPreflight(dependencies.allowedOrigin));
+    app.useGlobalFilters(new HttpErrorFilter(dependencies.staticDirectory));
+    await app.init();
+    const server = createAgentServer(adapter.getInstance<NodeRouter>());
+    return { server, app };
+  } catch (error) {
+    await app.close().catch(() => {});
+    throw error;
+  }
 }

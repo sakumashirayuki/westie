@@ -13,22 +13,19 @@ import { LarkRunBridge } from "../application/lark-run-bridge.js";
 import { LarkOutbound } from "../application/lark-outbound.js";
 import type { RunRegistry } from "../application/run-registry.js";
 import type { RunSteeringQueue } from "../application/run-steering-queue.js";
-import { LarkBindingRoutes } from "../http/lark-binding-routes.js";
 import { LarkBindingStore } from "../infrastructure/sqlite/lark-binding-store.js";
 import { LarkClient } from "./lark-client.js";
 import { isLarkConfigEnabled } from "./lark-config.js";
 
 /**
  * 飞书渠道的组合根：把 lark 相关组件的装配、入站协议解析与启停时序收敛在一处。
- * server-bootstrap 只通过这个门面拿到两个 HTTP 出口与生命周期钩子，不再接触
- * 任何飞书组件细节。本模块允许跨层引用 application/http/infrastructure，
- * 定位是渠道级装配，业务规则仍在各组件内部。
+ * HTTP 和飞书入站共用绑定存储与绑定码。
  */
 export interface LarkBridge {
-  /** 网页绑定接口；桥接关闭时 capability 返回 false、变更接口返回 501。 */
-  readonly bindingRoutes: LarkBindingRoutes;
   /** 会话列表 / 详情装饰 `larkBound` 字段的绑定查询，桥接关闭时仍存在。 */
   readonly bindingStore: LarkBindingStore;
+  readonly tokenStore: LarkBindingTokenStore;
+  readonly enabled: boolean;
   /** 建立长连接；失败只记日志，不影响 HTTP 服务启动。 */
   start(): Promise<void>;
   /**
@@ -97,17 +94,10 @@ export function createLarkBridge(deps: CreateLarkBridgeDeps): LarkBridge {
     : new LarkInboundQueue((event) =>
         handleInboundEvent(router, bindingStore, event),
       );
-  const bindingRoutes = new LarkBindingRoutes({
+  return {
     bindingStore,
     tokenStore,
-    conversationService: deps.conversationService,
-    bridgeEnabled: enabled,
-    allowedOrigin: config.allowedOrigin,
-  });
-
-  return {
-    bindingRoutes,
-    bindingStore,
+    enabled,
 
     async start(): Promise<void> {
       if (client === undefined || inboundQueue === undefined) return;

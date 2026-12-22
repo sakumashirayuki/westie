@@ -5,7 +5,7 @@
   "workspaces": [
     "web"
   ],
-  "description": "A framework-free agent harness.",
+  "description": "An agent harness with a NestJS HTTP server.",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -33,7 +33,12 @@
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.76.0",
+    "@nestjs/common": "12.7.2",
+    "@nestjs/core": "12.7.2",
+    "@nestjs/platform-node": "12.7.2",
     "openai": "^6.47.0",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2",
     "sharp": "^0.35.5",
     "yaml": "^2.9.0",
     "zod": "^4.4.3"

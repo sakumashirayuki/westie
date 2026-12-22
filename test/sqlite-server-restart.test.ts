@@ -16,15 +16,13 @@ import { ConversationService } from "../src/application/conversation-service.js"
 import { createProjectServices } from "../src/application/project-services.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
-import { AgentController } from "../src/http/agent-controller.js";
-import { WorkspaceProjectsRoutes } from "../src/http/workspace-projects-route.js";
+import { createTestServer } from "./support/http-server.js";
 import {
   initializeSqliteSchema,
   openSqliteDatabase,
   SQLiteConversationStore,
 } from "../src/infrastructure/sqlite/index.js";
 import { SQLiteWorktreeOperationStore } from "../src/infrastructure/sqlite/worktree-operation-store.js";
-import { createAgentServer } from "../src/server.js";
 import {
   finalTurn,
   providerFromTurnFactory,
@@ -42,7 +40,7 @@ test("HTTP conversations survive a SQLite-backed server restart", async () => {
   await mkdir(workspaceRoot);
   let conversationId = "";
   try {
-    const first = createPersistentServer(
+    const first = await createPersistentServer(
       databasePath,
       workspaceRoot,
       providerFromTurnFactory(
@@ -100,7 +98,7 @@ test("HTTP conversations survive a SQLite-backed server restart", async () => {
       },
       providerCapacity,
     );
-    const second = createPersistentServer(
+    const second = await createPersistentServer(
       databasePath,
       workspaceRoot,
       secondProvider,
@@ -143,14 +141,14 @@ test("HTTP conversations survive a SQLite-backed server restart", async () => {
   }
 });
 
-function createPersistentServer(
+async function createPersistentServer(
   databasePath: string,
   workspaceRoot: string,
   provider: LlmProvider,
-): {
+): Promise<{
   readonly server: Server;
   readonly store: SQLiteConversationStore;
-} {
+}> {
   const database = openSqliteDatabase(databasePath);
   initializeSqliteSchema(database);
   const store = new SQLiteConversationStore(database);
@@ -182,26 +180,22 @@ function createPersistentServer(
     },
   };
   const conversationOpenService = projectServices.createOpenService(conversationService);
-  const workspaceProjectsRoutes = new WorkspaceProjectsRoutes({
-    conversationService,
-    conversationOpenService,
+  const workspaceSelection = {
     selectionTokens: projectServices.selectionTokens,
     projectInspection: projectServices.projectInspection,
-    git: projectServices.git,
     hostDirectoryPicker,
-    fullAccessAvailable: true,
-  });
-  const controller = new AgentController({
+  };
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-    workspaceProjectsRoutes,
+    workspaceSelection,
+    fullAccessAvailable: true,
     conversationOpenService,
   });
   return {
     store,
-    server: createAgentServer(controller),
+    server,
   };
 }
 

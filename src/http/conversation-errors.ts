@@ -1,8 +1,4 @@
-// 分叉、草稿与结束三个端点的错误映射。
-//
-// 会话可访问性（404 / 410）与状态冲突（409）在三个端点上完全一致，集中在这里
-// 映射，避免每个路由各写一份而出现码值不一致。
-
+// 会话、分叉、飞书绑定和 Run 共享的领域错误映射。
 import type { ServerResponse } from "node:http";
 
 import {
@@ -36,7 +32,7 @@ import {
  *
  * `ConversationClosedError` 带结束状态与最近可访问上级，写成 410 供前端跳转。
  */
-export function writeConversationAccessError(
+function writeConversationAccessError(
   response: ServerResponse,
   error: unknown,
 ): boolean {
@@ -56,11 +52,11 @@ export function writeConversationAccessError(
 }
 
 /**
- * 写入分叉与结束的状态冲突；返回 true 表示已经写出响应。
+ * 写入会话领域错误；返回 true 表示已经写出响应。
  *
  * 冲突一律 409，参数与锚点问题 400，文本或输入超限 413，草稿超时 504。
  */
-export function writeConversationForkError(
+export function writeConversationError(
   response: ServerResponse,
   error: unknown,
 ): boolean {

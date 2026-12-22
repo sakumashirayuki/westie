@@ -8,11 +8,9 @@ import { ConversationService } from "../../src/application/conversation-service.
 import { InMemoryInteractionBroker } from "../../src/application/interaction-broker.js";
 import { RunRegistry } from "../../src/application/run-registry.js";
 import { RunSteeringQueue } from "../../src/application/run-steering-queue.js";
-import { AgentController } from "../../src/http/agent-controller.js";
+import { createTestServer } from "./http-server.js";
 import { initializeSqliteSchema, openSqliteDatabase, SQLiteConversationStore } from "../../src/infrastructure/sqlite/index.js";
-import { createAgentServer } from "../../src/server.js";
 import { createProjectServices } from "../../src/application/project-services.js";
-import { WorkspaceProjectsRoutes } from "../../src/http/workspace-projects-route.js";
 import { SQLiteWorktreeOperationStore } from "../../src/infrastructure/sqlite/worktree-operation-store.js";
 import { AuthorizedToolExecutor } from "../../src/tool-permissions.js";
 import { defineTool } from "../../src/tools.js";
@@ -102,15 +100,11 @@ export async function createAsyncSubAgentFixture(options: {
       return { status: "selected" as const, path: workspaceRoot };
     },
   };
-  const workspaceProjectsRoutes = new WorkspaceProjectsRoutes({
-    conversationService,
-    conversationOpenService,
+  const workspaceSelection = {
     selectionTokens: projectServices.selectionTokens,
     projectInspection: projectServices.projectInspection,
-    git: projectServices.git,
     hostDirectoryPicker,
-    fullAccessAvailable: true,
-  });
+  };
   const runService = new ConversationRunService({
     provider, conversationStore: store, authorizedToolExecutor: executor,
     workspaceRuntimeProvider, loadWorkspaceInstructions: async () => undefined,
@@ -121,16 +115,15 @@ export async function createAsyncSubAgentFixture(options: {
     }),
   });
   const registry = new RunRegistry({ runService, eventLogMaxBytes: options.eventLogMaxBytes, retentionMs: options.retentionMs });
-  const controller = new AgentController({
-    conversationService, conversationRunService: runService, registry,
+  const server = await createTestServer({
+    conversationService, registry,
     interactionBroker: broker, steeringQueue: steering,
-    getActiveRunId: (id) => store.getActiveRunId(id),
-    workspaceProjectsRoutes,
+    conversationStore: store,
+    workspaceSelection,
     conversationOpenService,
     fullAccessAvailable: true,
     ...(options.staticDirectory === undefined ? {} : { staticDirectory: options.staticDirectory }),
   });
-  const server = createAgentServer(controller);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("Expected a TCP server.");

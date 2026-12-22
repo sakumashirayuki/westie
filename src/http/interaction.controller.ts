@@ -1,0 +1,38 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+
+import { All, Controller, HttpCode, Inject, Param, Post, Req, Res } from "@nestjs/common";
+
+import { MethodNotAllowed } from "./http-response.js";
+import { InteractionRoutes } from "./interaction-routes.js";
+import { TrustedOrigin } from "./trusted-origin.guard.js";
+
+@Controller("v1/agent/interactions")
+export class InteractionController {
+  constructor(@Inject(InteractionRoutes) private readonly routes: InteractionRoutes) {}
+
+  @Post(":interactionId\\:respond")
+  @HttpCode(200)
+  @TrustedOrigin("This origin cannot answer an interaction.")
+  respond(
+    @Req() request: IncomingMessage,
+    @Param("interactionId") interactionId: string,
+  ) {
+    return this.routes.respondToInteraction(request, interactionId);
+  }
+
+  @Post(":interactionId\\:select-file")
+  @HttpCode(200)
+  @TrustedOrigin("This origin cannot select a file.")
+  selectFile(
+    @Req() request: IncomingMessage,
+    @Res({ passthrough: true }) response: ServerResponse,
+    @Param("interactionId") interactionId: string,
+  ) {
+    return this.routes.selectFileForInteraction(request, response, interactionId);
+  }
+
+  @All([":interactionId\\:respond", ":interactionId\\:select-file"])
+  rejectMethod() {
+    throw new MethodNotAllowed("POST, OPTIONS");
+  }
+}

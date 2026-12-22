@@ -8,8 +8,7 @@ import { ConversationService } from "../src/application/conversation-service.js"
 import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
-import { AgentController } from "../src/http/agent-controller.js";
-import { createAgentServer } from "../src/server.js";
+import { createTestServer } from "./support/http-server.js";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import {
   ConversationArchivedError,
@@ -365,13 +364,12 @@ test("HTTP archive route returns 204, 409, and filters renamed archived conversa
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService: service,
-    conversationRunService: runService,
     registry: new RunRegistry({ runService }),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -536,12 +534,11 @@ test("an archiving root rejects new runs, forks and deletes until the gate is re
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService: service,
-    conversationRunService: runService,
     registry: new RunRegistry({ runService }),
     interactionBroker: new InMemoryInteractionBroker(),
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>

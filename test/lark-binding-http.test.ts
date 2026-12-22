@@ -8,9 +8,7 @@ import { ConversationRunService } from "../src/application/conversation-run-serv
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { LarkBindingTokenStore } from "../src/application/lark-binding-token-store.js";
 import { RunRegistry } from "../src/application/run-registry.js";
-import { AgentController } from "../src/http/agent-controller.js";
-import { LarkBindingRoutes } from "../src/http/lark-binding-routes.js";
-import { createAgentServer } from "../src/server.js";
+import { createTestServer } from "./support/http-server.js";
 import {
   initializeSqliteSchema,
   LarkBindingStore,
@@ -43,20 +41,16 @@ test("lark capability, binding issue/get/unbind round-trip over HTTP", async (t)
       },
     },
   });
-  const controller = new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-    larkBindingRoutes: new LarkBindingRoutes({
+    lark: {
       bindingStore: larkBindingStore,
       tokenStore: new LarkBindingTokenStore(() => 1_700_000_000_000),
-      conversationService,
-      bridgeEnabled: true,
-    }),
-    larkBindingStore,
+      enabled: true,
+    },
   });
-  const server = createAgentServer(controller);
   t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); database.close(); }));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const { port } = server.address() as AddressInfo;
@@ -140,21 +134,17 @@ test("trusted Lark binding routes honor the configured allowedOrigin", async (t)
       },
     },
   });
-  const controller = new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-    larkBindingRoutes: new LarkBindingRoutes({
+    allowedOrigin: "http://localhost:5173",
+    lark: {
       bindingStore: larkBindingStore,
       tokenStore: new LarkBindingTokenStore(),
-      conversationService,
-      bridgeEnabled: true,
-      allowedOrigin: "http://localhost:5173",
-    }),
-    larkBindingStore,
+      enabled: true,
+    },
   });
-  const server = createAgentServer(controller);
   t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); database.close(); }));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
@@ -226,20 +216,16 @@ test("rename response keeps the larkBound decoration in sync with the binding", 
       },
     },
   });
-  const controller = new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-    larkBindingRoutes: new LarkBindingRoutes({
+    lark: {
       bindingStore: larkBindingStore,
       tokenStore: new LarkBindingTokenStore(),
-      conversationService,
-      bridgeEnabled: true,
-    }),
-    larkBindingStore,
+      enabled: true,
+    },
   });
-  const server = createAgentServer(controller);
   t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); database.close(); }));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
@@ -311,20 +297,16 @@ test("lark binding codes require a root and closed child routes answer 410", asy
       },
     },
   });
-  const controller = new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-    larkBindingRoutes: new LarkBindingRoutes({
+    lark: {
       bindingStore: larkBindingStore,
       tokenStore: new LarkBindingTokenStore(() => 1_700_000_000_000),
-      conversationService,
-      bridgeEnabled: true,
-    }),
-    larkBindingStore,
+      enabled: true,
+    },
   });
-  const server = createAgentServer(controller);
   t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); database.close(); }));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;

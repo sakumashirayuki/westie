@@ -1,25 +1,23 @@
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage } from "node:http";
 
+import { All, Controller, Get, HttpCode, Inject, NotFoundException, Post, Put, Req } from "@nestjs/common";
 import { z } from "zod";
 
+import {
+  userMcpConfigStore,
+  type UserMcpConfigStore,
+} from "../infrastructure/mcp-config-store.js";
 import {
   expandVariables,
   type McpServerDraft,
   type WorkspaceMcpServerConfig,
 } from "../infrastructure/workspace-mcp-config.js";
-import {
-  userMcpConfigStore,
-  type UserMcpConfigStore,
-} from "../infrastructure/mcp-config-store.js";
 import type { McpProbeResult } from "../mcp/probe.js";
-import {
-  isTrustedHostActionOrigin,
-} from "./origin-policy.js";
-import {
-  writeHttpError,
-  writeJson,
-} from "./http-response.js";
+
+import { ApiException, MethodNotAllowed } from "./http-response.js";
+import { FULL_ACCESS_AVAILABLE, MCP_CONFIG } from "./http.tokens.js";
 import { parseJsonRequest } from "./request-json.js";
+import { TrustedOrigin } from "./trusted-origin.guard.js";
 
 const serverNamePattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -43,36 +41,31 @@ const probeRequestSchema = z.strictObject({
   config: serverConfigSchema,
 });
 
-export interface McpConfigRoutesOptions {
+export interface McpConfigOptions {
   readonly homeDir: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly store?: UserMcpConfigStore;
   readonly probe?: (config: WorkspaceMcpServerConfig) => Promise<McpProbeResult>;
-  readonly allowedOrigin?: string;
-  readonly fullAccessAvailable?: boolean;
 }
 
-/**
- * 用户级 `~/.agents/mcp.json` 的管理端点。全部要求受信任的宿主动作 Origin；
- * 写回（PUT）还会要求服务绑定 loopback。读/写复用同一个校验与 `${VAR}` 展开。
- */
-export class McpConfigRoutes {
-  readonly #options: McpConfigRoutesOptions;
+const configPath = "mcp-config";
+const probePath = "mcp-config\\:probe";
+const denyMessage = "This origin cannot manage MCP config.";
 
-  constructor(options: McpConfigRoutesOptions) {
-    this.#options = options;
-  }
+@Controller("v1/agent")
+export class McpConfigController {
+  constructor(
+    @Inject(MCP_CONFIG) private readonly options: McpConfigOptions | undefined,
+    @Inject(FULL_ACCESS_AVAILABLE) private readonly fullAccessAvailable: boolean,
+  ) {}
 
-  async getConfig(
-    request: IncomingMessage,
-    response: ServerResponse,
-  ): Promise<void> {
-    // 方法校验与 Allow 头由挂载处的 defineRoute 负责。
-    if (!this.#trusted(request, response)) return;
-
+  @Get(configPath)
+  @TrustedOrigin(denyMessage)
+  async getConfig() {
+    if (!this.options) throw new NotFoundException();
     const store = this.#store();
-    const config = await store.read(this.#options.homeDir);
-    writeJson(response, 200, {
+    const config = await store.read(this.options.homeDir);
+    return {
       servers: config.servers,
       diagnostics: config.diagnostics.map(({ code, server, path, message }) => ({
         code,
@@ -80,106 +73,83 @@ export class McpConfigRoutes {
         path,
         message,
       })),
-    });
+    };
   }
 
-  async saveConfig(
-    request: IncomingMessage,
-    response: ServerResponse,
-  ): Promise<void> {
-    // 方法校验与 Allow 头由挂载处的 defineRoute 负责。
-    if (!this.#trusted(request, response)) return;
-    if (this.#options.fullAccessAvailable !== true) {
-      writeHttpError(response, {
+  @Put(configPath)
+  @TrustedOrigin(denyMessage)
+  async saveConfig(@Req() request: IncomingMessage) {
+    if (!this.options) throw new NotFoundException();
+    if (!this.fullAccessAvailable) {
+      throw new ApiException({
         status: 403,
         code: "MCP_CONFIG_REQUIRES_LOOPBACK",
         message: "MCP config can be edited only on a loopback-bound server.",
       });
-      return;
     }
 
     const parsed = await parseJsonRequest(request, saveRequestSchema, {
       code: "INVALID_MCP_CONFIG",
       message: "Request body does not match the MCP config schema.",
     });
-    if (!parsed.ok) {
-      writeHttpError(response, parsed.error);
-      return;
-    }
+    if (!parsed.ok) throw new ApiException(parsed.error);
 
     const build = this.#buildDrafts(parsed.data.servers);
     if (!build.ok) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 422,
         code: "INVALID_MCP_CONFIG",
         message: build.message,
       });
-      return;
     }
 
     const store = this.#store();
-    await store.write(this.#options.homeDir, build.servers);
-    const config = await store.read(this.#options.homeDir);
-    writeJson(response, 200, {
-      servers: config.servers,
-      diagnostics: config.diagnostics.map(({ code, server, path, message }) => ({
-        code,
-        ...(server === undefined ? {} : { server }),
-        path,
-        message,
-      })),
-    });
+    await store.write(this.options.homeDir, build.servers);
+    return this.getConfig();
   }
 
-  async probeServer(
-    request: IncomingMessage,
-    response: ServerResponse,
-  ): Promise<void> {
-    // 方法校验与 Allow 头由挂载处的 defineRoute 负责。
-    if (!this.#trusted(request, response)) return;
+  @Post(probePath)
+  @HttpCode(200)
+  @TrustedOrigin(denyMessage)
+  async probeServer(@Req() request: IncomingMessage) {
+    if (!this.options) throw new NotFoundException();
 
     const parsed = await parseJsonRequest(request, probeRequestSchema, {
       code: "INVALID_MCP_SERVER",
       message: "Request body does not match the MCP server schema.",
     });
-    if (!parsed.ok) {
-      writeHttpError(response, parsed.error);
-      return;
-    }
+    if (!parsed.ok) throw new ApiException(parsed.error);
 
     const draft = this.#buildDraft(parsed.data.name, parsed.data.config);
     if (!draft.ok) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 422,
         code: "INVALID_MCP_SERVER",
         message: draft.message,
       });
-      return;
     }
 
-    const probe = this.#options.probe ?? (() =>
+    const probe = this.options.probe ?? (() =>
       Promise.resolve({
         ok: false as const,
         message: "MCP probing is unavailable.",
       }));
     // 探测用展开后的值；落盘的 server.config 保留 ${VAR} 原串。
-    writeJson(response, 200, await probe(draft.probeConfig));
+    return probe(draft.probeConfig);
   }
 
-  #trusted(request: IncomingMessage, response: ServerResponse): boolean {
-    if (isTrustedHostActionOrigin(request, this.#options.allowedOrigin)) {
-      return true;
-    }
-    writeHttpError(response, {
-      status: 403,
-      code: "UNTRUSTED_ORIGIN",
-      message: "This origin cannot manage MCP config.",
-    });
-    return false;
+  @All(configPath)
+  rejectConfigMethod() {
+    throw new MethodNotAllowed("GET, HEAD, OPTIONS");
+  }
+
+  @All(probePath)
+  rejectProbeMethod() {
+    throw new MethodNotAllowed("POST, OPTIONS");
   }
 
   #store(): UserMcpConfigStore {
-    return this.#options.store ?? userMcpConfigStore;
+    return this.options?.store ?? userMcpConfigStore;
   }
 
   #buildDrafts(
@@ -219,7 +189,7 @@ export class McpConfigRoutes {
           "server name must be 1-32 lowercase letters, digits, or single hyphens",
       };
     }
-    const env = this.#options.env ?? process.env;
+    const env = this.options?.env ?? process.env;
 
     let expandedEnv: Record<string, string> | undefined;
     if (raw.env !== undefined) {

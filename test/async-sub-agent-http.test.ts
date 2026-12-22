@@ -113,6 +113,7 @@ test("HTTP steering, child approval cancellation and snapshot reconnect share on
   assert.equal(unknownChild.status, 404);
   const cancel = await post(`${base}/runs/${runId}/sub-agents/${childId}:cancel`);
   assert.equal(cancel.status, 202);
+  assert.deepEqual(await cancel.json(), { runId: childId, status: "stopping" });
   const cancelled = await until(snapshotStream, (event) => event.runId === childId && event.type === "run.cancelled");
   assert.ok(cancelled.some((event) => event.type === "subagent.stopping"));
   const lateApproval = await post(`/v1/agent/interactions/${approval.interactionId}:respond`, { response: { decision: "approve" } });
@@ -122,6 +123,7 @@ test("HTTP steering, child approval cancellation and snapshot reconnect share on
   assert.ok(fixture.store.getConversation(conversation.id).turns[0]!.runs[0]!.subAgentRuns.some((child) => child.id === childId && child.status === "cancelled"));
   const again = await post(`${base}/runs/${runId}/sub-agents/${childId}:cancel`);
   assert.equal(again.status, 200);
+  assert.deepEqual(await again.json(), { runId: childId, status: "cancelled" });
 
   fixture.release();
   const end = await until(snapshotStream, (event) => event.type === "run.completed" && event.subAgent === undefined);
@@ -147,4 +149,5 @@ test("HTTP steering, child approval cancellation and snapshot reconnect share on
   assert.equal(fixture.registry.get(runId), undefined);
   const historicalCancel = await post(`${base}/runs/${runId}/sub-agents/${childId}:cancel`);
   assert.equal(historicalCancel.status, 200);
+  assert.deepEqual(await historicalCancel.json(), { runId: childId, status: "cancelled" });
 });

@@ -15,13 +15,12 @@ import {
 } from "../src/application/conversation-service.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
-import { AgentController } from "../src/http/agent-controller.js";
+import { createTestServer } from "./support/http-server.js";
 import {
   initializeSqliteSchema,
   openSqliteDatabase,
   SQLiteConversationStore,
 } from "../src/infrastructure/sqlite/index.js";
-import { createAgentServer } from "../src/server.js";
 import type { ConversationSummaryView } from "../src/domain/conversation.js";
 
 test("lists lightweight conversation summaries in recently-updated order", async (t) => {
@@ -194,12 +193,11 @@ test("GET conversations validates query parameters", async (t) => {
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -213,6 +211,10 @@ test("GET conversations validates query parameters", async (t) => {
     `${origin}/v1/agent/conversations?limit=1`,
   );
   assert.equal(firstResponse.status, 200);
+  const head = await fetch(`${origin}/v1/agent/conversations?limit=1`, { method: "HEAD" });
+  assert.equal(head.status, firstResponse.status);
+  assert.equal(head.headers.get("content-type"), firstResponse.headers.get("content-type"));
+  assert.equal(await head.text(), "");
   const firstPage = await firstResponse.json() as {
     items: {
       id: string;
@@ -224,6 +226,10 @@ test("GET conversations validates query parameters", async (t) => {
     }[];
     nextCursor: string | null;
   };
+  assert.deepEqual(Object.keys(firstPage.items[0]!).sort(), [
+    "archived", "createdAt", "executionMode", "id", "larkBound", "project",
+    "revision", "title", "updatedAt", "workspace", "workspaceKind",
+  ]);
   assert.deepEqual(firstPage.items.map(omitStatus), [{
     id: newer.id,
     revision: 0,
@@ -283,7 +289,7 @@ test("GET conversations validates query parameters", async (t) => {
   assert.equal(methodNotAllowed.status, 405);
   assert.equal(
     methodNotAllowed.headers.get("allow"),
-    "GET, OPTIONS",
+    "GET, HEAD, OPTIONS",
   );
 });
 
@@ -305,13 +311,12 @@ test("DELETE conversation enforces deletion, busy, origin, and method contracts"
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -372,7 +377,7 @@ test("DELETE conversation enforces deletion, busy, origin, and method contracts"
   assert.equal(methodNotAllowed.status, 405);
   assert.equal(
     methodNotAllowed.headers.get("allow"),
-    "GET, PATCH, DELETE, OPTIONS",
+    "GET, HEAD, PATCH, DELETE, OPTIONS",
   );
 
   const options = await fetch(
@@ -404,13 +409,12 @@ test("OPTIONS preflight advertises PATCH for the conversation path", async (t) =
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -442,9 +446,7 @@ test("OPTIONS preflight advertises PATCH for the conversation path", async (t) =
   );
 });
 
-test("the conversation item path rejects unsupported methods with a correct Allow header", async (t) => {
-  // PUT /v1/agent/conversations/:id 曾落进"兜底分支"，返回 200 会话详情。
-  // 现在方法校验归路由，未知方法统一 405，Allow 由支持的方法生成。
+test("the conversation item path supports HEAD and advertises allowed methods", async (t) => {
   const { store } = await createStore(t);
   const conversationService = new ConversationService(store);
   const conversationRunService = new ConversationRunService({
@@ -462,12 +464,11 @@ test("the conversation item path rejects unsupported methods with a correct Allo
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
@@ -479,20 +480,25 @@ test("the conversation item path rejects unsupported methods with a correct Allo
   const conversation = store.createConversation("/workspace/item", "workspace_sandbox");
   const url = `${base}/v1/agent/conversations/${conversation.id}`;
 
-  for (const method of ["PUT", "POST", "HEAD"]) {
+  for (const method of ["PUT", "POST"]) {
     const rejected = await fetch(url, { method });
     assert.equal(rejected.status, 405, `${method} should be 405`);
     assert.equal(
       rejected.headers.get("allow"),
-      "GET, PATCH, DELETE, OPTIONS",
+      "GET, HEAD, PATCH, DELETE, OPTIONS",
       `${method} should advertise the methods actually supported`,
     );
   }
 
-  // 三种受支持的方法都仍然可用。
   const read = await fetch(url);
   assert.equal(read.status, 200);
   assert.equal((await read.json() as { id: string }).id, conversation.id);
+  const head = await fetch(url, { method: "HEAD" });
+  assert.equal(head.status, read.status);
+  assert.equal(head.headers.get("content-type"), read.headers.get("content-type"));
+  assert.equal(await head.text(), "");
+  const denied = await fetch(url, { method: "HEAD", headers: { Origin: "https://untrusted.example" } });
+  assert.equal(denied.status, 403);
 
   const renamed = await fetch(url, {
     method: "PATCH",
@@ -524,13 +530,12 @@ test("PATCH conversation renames, clears, and enforces its contracts", async (t)
       },
     },
   });
-  const server = createAgentServer(new AgentController({
+  const server = await createTestServer({
     conversationService,
-    conversationRunService,
     registry: new RunRegistry({ runService: conversationRunService }),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
-  }));
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() =>
     new Promise<void>((resolve, reject) =>
