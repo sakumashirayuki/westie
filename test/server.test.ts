@@ -1427,7 +1427,7 @@ test("only GET reads conversation attachments", async (t) => {
   assert.deepEqual(read.mock.calls[0].arguments, ["abc", "img"]);
 });
 
-test("Nest preserves literal actions, raw IDs and method checks before Origin", async (t) => {
+test("Nest preserves literal actions, decodes path IDs and checks methods before Origin", async (t) => {
   const broker = new InMemoryInteractionBroker();
   const resolveInteraction = t.mock.method(broker, "resolve");
   const server = await createAgentServer({
@@ -1461,7 +1461,7 @@ test("Nest preserves literal actions, raw IDs and method checks before Origin", 
   });
   assert.equal(response.status, 404);
   assert.equal(resolveInteraction.mock.callCount(), 1);
-  assert.equal(resolveInteraction.mock.calls[0].arguments[0], "a%2Fb");
+  assert.equal(resolveInteraction.mock.calls[0].arguments[0], "a/b");
 });
 
 test("interaction response route validates requests and reports unknown ids", async () => {

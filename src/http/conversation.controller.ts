@@ -15,7 +15,6 @@ import { ConversationAttachmentRoute } from "./conversation-attachment-route.js"
 import { ConversationListPipe, toConversationListItem } from "./conversation-list.js";
 import { ApiException, MethodNotAllowed } from "./http-response.js";
 import { SUPPORTS_IMAGE_INPUT } from "./http.tokens.js";
-import { RawParam } from "./raw-param.js";
 import { parseJsonRequest } from "./request-json.js";
 import { TrustedOrigin } from "./trusted-origin.guard.js";
 
@@ -68,7 +67,7 @@ export class ConversationController {
 
   @Get(attachmentPath)
   attachment(
-    @RawParam("id") id: string,
+    @Param("id") id: string,
     @Param("attachmentId") attachmentId: string,
     @Res() response: ServerResponse,
   ) {
@@ -167,7 +166,7 @@ export class ConversationController {
 
   @Get(":id")
   @TrustedOrigin(modifyDenied)
-  async detail(@RawParam("id") id: string) {
+  async detail(@Param("id") id: string) {
     const conversation = await this.conversations.getConversation(id);
     return {
       ...conversation,
@@ -178,7 +177,7 @@ export class ConversationController {
 
   @Patch(":id")
   @TrustedOrigin(modifyDenied)
-  async rename(@RawParam("id") id: string, @Req() request: IncomingMessage) {
+  async rename(@Param("id") id: string, @Req() request: IncomingMessage) {
     const parsed = await parseJsonRequest(request, renameSchema, {
       code: "INVALID_REQUEST",
       message: "Request body does not match the rename schema.",
@@ -194,7 +193,7 @@ export class ConversationController {
   @Delete(":id")
   @HttpCode(204)
   @TrustedOrigin(modifyDenied)
-  remove(@RawParam("id") id: string) {
+  remove(@Param("id") id: string) {
     this.conversations.deleteConversation(id);
   }
 

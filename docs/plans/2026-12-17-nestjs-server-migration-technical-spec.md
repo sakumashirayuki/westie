@@ -99,7 +99,7 @@ Westie 已经有共享的路由、校验和响应函数。维护 29 个 HTTP 操
 
 ### 路由和权限如何兼容
 
-- **路径和方法**。普通方法用 `@Get`、`@Post`、`@Patch`、`@Delete`、`@Put`。先注册动作路径再注册通用 ID，装饰器路径里转义字面冒号，例如在前缀为 `v1/agent` 的 Controller 中写 `@Post("conversations/:id\\:archive")`。保留路径参数当前的解码次数。归档等需要解码一次的参数用 `@Param`。详情、Run 和交互等按原文查找的 ID 用 [@RawParam](../../src/http/raw-param.ts) 保留路径中的百分号编码。
+- **路径和方法**。普通方法用 `@Get`、`@Post`、`@Patch`、`@Delete`、`@Put`。先注册动作路径再注册通用 ID，装饰器路径里转义字面冒号，例如在前缀为 `v1/agent` 的 Controller 中写 `@Post("conversations/:id\\:archive")`。路径参数统一使用 `@Param()` 获取，由 NestJS 的 NodeAdapter 解码一次。
 - **方法检查**。受方法限制的路径在具体方法后注册 `@All`，统一对不支持的方法返回 405 和 `Allow` 响应头。普通 `@Get` 接口由 NodeAdapter 自动处理 HEAD，执行相同的来源检查和查询，只返回状态码和响应头。[两个 SSE 订阅接口](../../src/http/run.controller.ts) 用 `@Head` 返回 405，避免建立长连接。[会话附件](../../src/http/conversation.controller.ts)原先只匹配路径，任意方法都能触发读取。迁移后仅 GET 读取附件，OPTIONS 由全局预检处理，其他方法返回 405 和 `Allow: GET, OPTIONS`。[启动 Run](../../src/http/conversation-run-sse-route.ts) 和 [steering](../../src/http/conversation-run-steer-route.ts) 仍用 `@All` 按路径分发。
 - **来源与权限**。可信来源沿用 [isTrustedHostActionOrigin](../../src/http/origin-policy.ts)，允许缺省 Origin、配置明确允许的来源以及本机回环同源。将现有 `defineRoute` 中的可信来源判断迁入对应方法的 Nest Guard，拒绝时抛出携带原文案的 `ForbiddenException`，过滤器将其映射为 403 和 `UNTRUSTED_ORIGIN`，避免被兜底为 500。先判断方法，再判断来源，再按该接口顺序读取请求体。Full Access 依赖执行模式，仍在取得配置或会话后执行 [evaluateFullAccessRequest](../../src/http/origin-policy.ts)。全局 CORS 只设置响应头。
 - **中间件和未匹配请求**。在 `app.init()` 前注册。复用 `applyCors`、`isAgentApiPath` 和预检响应。业务路径进入 Controller。其他 GET 在路由未命中时沿用 [静态文件校验](../../src/http/static-files.ts)，只有非 `/v1/` 且接受 HTML 的未命中请求可返回首页。由过滤器单独处理 Nest 路由未命中的 `NotFoundException`，按原顺序尝试静态资源与页面回退，均未命中时调用 `writeNotFound`。业务 404 沿用各接口错误码。保留 JSON 错误格式和已发头保护。

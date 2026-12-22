@@ -1,11 +1,10 @@
-import { All, Controller, Delete, Get, HttpCode, Inject, Post } from "@nestjs/common";
+import { All, Controller, Delete, Get, HttpCode, Inject, Param, Post } from "@nestjs/common";
 
 import { ConversationService } from "../application/conversation-service.js";
 import type { LarkBridge } from "../lark/lark-bridge.js";
 
 import { ApiException, MethodNotAllowed } from "./http-response.js";
 import { LARK_BINDING } from "./http.tokens.js";
-import { RawParam } from "./raw-param.js";
 import { TrustedOrigin } from "./trusted-origin.guard.js";
 
 const capability = "lark/capability";
@@ -25,7 +24,7 @@ export class LarkBindingController {
   }
 
   @Get(binding)
-  async getBinding(@RawParam("id") id: string) {
+  async getBinding(@Param("id") id: string) {
     if (!this.bridge?.enabled) throw bridgeDisabled();
     await this.conversations.getConversation(id);
     const result = this.bridge.bindingStore.findByConversationId(id);
@@ -36,7 +35,7 @@ export class LarkBindingController {
 
   @Delete(binding)
   @TrustedOrigin("This origin cannot unbind a Lark chat.")
-  async unbind(@RawParam("id") id: string) {
+  async unbind(@Param("id") id: string) {
     if (!this.bridge?.enabled) throw bridgeDisabled();
     await this.conversations.getConversation(id);
     this.bridge.bindingStore.unbindByConversationId(id);
@@ -46,7 +45,7 @@ export class LarkBindingController {
   @Post(code)
   @HttpCode(200)
   @TrustedOrigin("This origin cannot issue a Lark binding code.")
-  async issueCode(@RawParam("id") id: string) {
+  async issueCode(@Param("id") id: string) {
     if (!this.bridge?.enabled) throw bridgeDisabled();
     const conversation = await this.conversations.getConversation(id);
     if (conversation.fork !== null) {

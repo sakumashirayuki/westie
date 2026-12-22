@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { All, Controller, Get, Head, HttpCode, Inject, Post, Req, Res } from "@nestjs/common";
+import { All, Controller, Get, Head, HttpCode, Inject, Param, Post, Req, Res } from "@nestjs/common";
 
 import { ConversationRunCancelRoute } from "./conversation-run-cancel-route.js";
 import { ConversationRunEventsRoute } from "./conversation-run-events-route.js";
@@ -8,7 +8,6 @@ import { ConversationRunSseRoute } from "./conversation-run-sse-route.js";
 import { ConversationRunSteerRoute } from "./conversation-run-steer-route.js";
 import { ConversationSubAgentCancelRoute } from "./conversation-sub-agent-cancel-route.js";
 import { MethodNotAllowed } from "./http-response.js";
-import { RawParam } from "./raw-param.js";
 import { RunActivityRoute } from "./run-activity-route.js";
 import { TrustedOrigin } from "./trusted-origin.guard.js";
 
@@ -42,8 +41,8 @@ export class RunController {
   subscribe(
     @Req() request: IncomingMessage,
     @Res() response: ServerResponse,
-    @RawParam("id") id: string,
-    @RawParam("runId") runId: string,
+    @Param("id") id: string,
+    @Param("runId") runId: string,
   ) {
     return this.events.handle(request, response, id, runId);
   }
@@ -58,9 +57,9 @@ export class RunController {
   async cancelChild(
     @Req() request: IncomingMessage,
     @Res({ passthrough: true }) response: ServerResponse,
-    @RawParam("id") id: string,
-    @RawParam("parentRunId") parentRunId: string,
-    @RawParam("childRunId") childRunId: string,
+    @Param("id") id: string,
+    @Param("parentRunId") parentRunId: string,
+    @Param("childRunId") childRunId: string,
   ) {
     const result = await this.subAgentCancel.handle(request, id, parentRunId, childRunId);
     response.statusCode = result.status === "stopping" ? 202 : 200;
@@ -72,8 +71,8 @@ export class RunController {
   @TrustedOrigin("This origin cannot cancel a run.")
   cancelRun(
     @Req() request: IncomingMessage,
-    @RawParam("id") id: string,
-    @RawParam("runId") runId: string,
+    @Param("id") id: string,
+    @Param("runId") runId: string,
   ) {
     return this.cancel.handle(request, id, runId);
   }
@@ -85,12 +84,12 @@ export class RunController {
 
   @All("conversations/:id/runs\\:steer")
   @HttpCode(202)
-  steerRun(@Req() request: IncomingMessage, @RawParam("id") id: string) {
+  steerRun(@Req() request: IncomingMessage, @Param("id") id: string) {
     return this.steer.handle(request, id);
   }
 
   @All("conversations/:id/runs\\:stream")
-  stream(@Req() request: IncomingMessage, @Res() response: ServerResponse, @RawParam("id") id: string) {
+  stream(@Req() request: IncomingMessage, @Res() response: ServerResponse, @Param("id") id: string) {
     return this.sse.handle(request, response, id);
   }
 }
