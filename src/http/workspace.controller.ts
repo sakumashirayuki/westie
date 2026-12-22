@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { All, Controller, Get, Head, Inject, Param, Post, Req, Res } from "@nestjs/common";
+import { All, Controller, Get, Inject, Param, Post, Req, Res } from "@nestjs/common";
 
 import { ConversationOpenService } from "../application/conversation-open-service.js";
 
@@ -46,11 +46,6 @@ export class WorkspaceController {
     writeMethodNotAllowed(response, "POST, OPTIONS");
   }
 
-  @Head(projectReads)
-  rejectHead(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
-  }
-
   @Get("projects/worktrees")
   @TrustedOrigin("This origin cannot list project worktrees.")
   worktrees(@Req() request: IncomingMessage, @Res() response: ServerResponse) {
@@ -73,6 +68,6 @@ export class WorkspaceController {
 
   @All(projectReads)
   rejectWrite(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
+    writeMethodNotAllowed(response, "GET, HEAD, OPTIONS");
   }
 }

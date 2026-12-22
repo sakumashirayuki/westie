@@ -1448,9 +1448,11 @@ test("Nest preserves literal actions, raw IDs and method checks before Origin", 
     assert.equal(denied.status, 403);
     assert.equal((await denied.json() as { error: { code: string } }).error.code, "UNTRUSTED_ORIGIN");
   }
-  const head = await fetch(api + "/runs:watch", { method: "HEAD", signal: AbortSignal.timeout(3000) });
-  assert.equal(head.status, 405);
-  assert.equal(head.headers.get("allow"), "GET, OPTIONS");
+  for (const path of ["/runs:watch", "/conversations/abc/runs/def/events"]) {
+    const head = await fetch(api + path, { method: "HEAD", signal: AbortSignal.timeout(3000) });
+    assert.equal(head.status, 405);
+    assert.equal(head.headers.get("allow"), "GET, OPTIONS");
+  }
   assert.equal((await fetch(api + "/conversations/")).status, 404);
   const response = await fetch(api + "/interactions/a%2Fb:respond", {
     method: "POST",

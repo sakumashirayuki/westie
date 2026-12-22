@@ -45,11 +45,6 @@ export class ConversationController {
     @Inject(ConversationAttachmentRoute) private readonly attachments: ConversationAttachmentRoute,
   ) {}
 
-  @Head()
-  rejectListHead(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
-  }
-
   @Get()
   async list(@Query(ConversationListPipe) query: ListConversationsOptions, @Res() response: ServerResponse) {
     const page = await this.conversations.listConversations(query);
@@ -63,7 +58,7 @@ export class ConversationController {
 
   @All()
   rejectListMethod(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
+    writeMethodNotAllowed(response, "GET, HEAD, OPTIONS");
   }
 
   @Head(attachmentPath)
@@ -165,11 +160,6 @@ export class ConversationController {
     writeMethodNotAllowed(response, "POST, OPTIONS");
   }
 
-  @Head(":id")
-  rejectItemHead(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, PATCH, DELETE, OPTIONS");
-  }
-
   @Get(":id")
   @TrustedOrigin(modifyDenied)
   async detail(@RawParam("id") id: string, @Res() response: ServerResponse) {
@@ -206,6 +196,6 @@ export class ConversationController {
 
   @All(":id")
   rejectItemMethod(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, PATCH, DELETE, OPTIONS");
+    writeMethodNotAllowed(response, "GET, HEAD, PATCH, DELETE, OPTIONS");
   }
 }

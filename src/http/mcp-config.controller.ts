@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { All, Controller, Get, Head, Inject, Post, Put, Req, Res } from "@nestjs/common";
+import { All, Controller, Get, Inject, Post, Put, Req, Res } from "@nestjs/common";
 import { z } from "zod";
 
 import {
@@ -63,11 +63,6 @@ export class McpConfigController {
     @Inject(MCP_CONFIG) private readonly options: McpConfigOptions | undefined,
     @Inject(FULL_ACCESS_AVAILABLE) private readonly fullAccessAvailable: boolean,
   ) {}
-
-  @Head(configPath)
-  rejectHead(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
-  }
 
   @Get(configPath)
   @TrustedOrigin(denyMessage)
@@ -164,7 +159,7 @@ export class McpConfigController {
 
   @All(configPath)
   rejectConfigMethod(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
+    writeMethodNotAllowed(response, "GET, HEAD, OPTIONS");
   }
 
   @All(probePath)

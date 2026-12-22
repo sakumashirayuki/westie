@@ -1,6 +1,6 @@
 import type { ServerResponse } from "node:http";
 
-import { All, Controller, Delete, Get, Head, Inject, Post, Res } from "@nestjs/common";
+import { All, Controller, Delete, Get, Inject, Post, Res } from "@nestjs/common";
 
 import { ConversationService } from "../application/conversation-service.js";
 import type { LarkBridge } from "../lark/lark-bridge.js";
@@ -20,11 +20,6 @@ export class LarkBindingController {
     @Inject(ConversationService) private readonly conversations: ConversationService,
     @Inject(LARK_BINDING) private readonly bridge: Pick<LarkBridge, "bindingStore" | "tokenStore" | "enabled"> | undefined,
   ) {}
-
-  @Head([capability, binding])
-  rejectHead(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
-  }
 
   @Get(capability)
   capability(@Res() response: ServerResponse) {
@@ -68,7 +63,7 @@ export class LarkBindingController {
 
   @All([capability, binding])
   rejectReadMethod(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
+    writeMethodNotAllowed(response, "GET, HEAD, OPTIONS");
   }
 
   @All(code)

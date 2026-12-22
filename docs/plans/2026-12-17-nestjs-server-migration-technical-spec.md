@@ -100,7 +100,7 @@ Westie 已经有共享的路由、校验和响应函数。维护 29 个 HTTP 操
 ### 路由和权限如何兼容
 
 - **路径和方法**。普通方法用 `@Get`、`@Post`、`@Patch`、`@Delete`、`@Put`。先注册动作路径再注册通用 ID，装饰器路径里转义字面冒号，例如在前缀为 `v1/agent` 的 Controller 中写 `@Post("conversations/:id\\:archive")`。保留路径参数当前的解码次数。归档等需要解码一次的参数用 `@Param`。详情、Run 和交互等按原文查找的 ID 用 [@RawParam](../../src/http/raw-param.ts) 保留路径中的百分号编码。
-- **方法检查**。受方法限制的路径在具体方法后注册 `@All`，统一对不支持的方法返回 405 和 `Allow` 响应头。GET 路径用 `@Head` 显式拒绝 HEAD。[会话附件](../../src/http/conversation.controller.ts)原先只匹配路径，任意方法都能触发读取。迁移后仅 GET 读取附件，OPTIONS 由全局预检处理，其他方法返回 405 和 `Allow: GET, OPTIONS`。[启动 Run](../../src/http/conversation-run-sse-route.ts) 和 [steering](../../src/http/conversation-run-steer-route.ts) 仍用 `@All` 按路径分发。
+- **方法检查**。受方法限制的路径在具体方法后注册 `@All`，统一对不支持的方法返回 405 和 `Allow` 响应头。普通 `@Get` 接口由 NodeAdapter 自动处理 HEAD，执行相同的来源检查和查询，只返回状态码和响应头。[两个 SSE 订阅接口](../../src/http/run.controller.ts) 用 `@Head` 返回 405，避免建立长连接。[会话附件](../../src/http/conversation.controller.ts)原先只匹配路径，任意方法都能触发读取。迁移后仅 GET 读取附件，OPTIONS 由全局预检处理，其他方法返回 405 和 `Allow: GET, OPTIONS`。[启动 Run](../../src/http/conversation-run-sse-route.ts) 和 [steering](../../src/http/conversation-run-steer-route.ts) 仍用 `@All` 按路径分发。
 - **来源与权限**。可信来源沿用 [isTrustedHostActionOrigin](../../src/http/origin-policy.ts)，允许缺省 Origin、配置明确允许的来源以及本机回环同源。将现有 `defineRoute` 中的可信来源判断迁入对应方法的 Nest Guard，拒绝时抛出携带原文案的 `ForbiddenException`，过滤器将其映射为 403 和 `UNTRUSTED_ORIGIN`，避免被兜底为 500。先判断方法，再判断来源，再按该接口顺序读取请求体。Full Access 依赖执行模式，仍在取得配置或会话后执行 [evaluateFullAccessRequest](../../src/http/origin-policy.ts)。全局 CORS 只设置响应头。
 - **中间件和未匹配请求**。在 `app.init()` 前注册。复用 `applyCors`、`isAgentApiPath` 和预检响应。业务路径进入 Controller。其他 GET 在路由未命中时沿用 [静态文件校验](../../src/http/static-files.ts)，只有非 `/v1/` 且接受 HTML 的未命中请求可返回首页。由过滤器单独处理 Nest 路由未命中的 `NotFoundException`，按原顺序尝试静态资源与页面回退，均未命中时调用 `writeNotFound`。业务 404 沿用各接口错误码。保留 JSON 错误格式和已发头保护。
 
@@ -281,7 +281,7 @@ Nest 在现有 Node 服务进程内运行。桌面主进程通过 IPC 等待 `re
 | 覆盖范围 | 回归要求 |
 | --- | --- |
 | 列表参数 | 复用[列表测试](../../test/conversation-list.test.ts)和[归档测试](../../test/conversation-archive.test.ts)。非法 `limit`、重复参数、空游标、未知参数、无效归档值仍返回 422，错误码为 `INVALID_REQUEST`，消息为 `Conversation list pagination parameters are invalid.` |
-| HTTP 方法与来源 | 沿用现有 HEAD、405、`Allow`、OPTIONS 和跨域响应头断言。[桌面端](../../desktop/main.mjs)从后端地址加载，[开发环境](../../web/vite.config.ts)通过同源代理请求 `/v1`。跨域预检由 HTTP 测试覆盖 |
+| HTTP 方法与来源 | 普通查询的 HEAD 与 GET 状态码一致且无响应体，两个 SSE 订阅接口的 HEAD 返回 405。验证 `Allow`、OPTIONS 和跨域响应头。[桌面端](../../desktop/main.mjs)从后端地址加载，[开发环境](../../web/vite.config.ts)通过同源代理请求 `/v1`。跨域预检由 HTTP 测试覆盖 |
 | 权限与资源边界 | 验证方法或来源被拒绝时不会触发宿主弹窗或写入。保留[来源策略](../../test/origin-policy.test.ts)、Full Access、非回环地址保存 MCP 配置、附件归属和静态文件越界测试。页面未提供对应操作时，服务端仍执行权限检查 |
 | 附件下载 | 对照原始字节、媒体类型、长度和禁止缓存响应头，验证附件缺失时返回 404 |
 | 续传请求头 | [订阅函数](../../web/src/run-client.ts)支持 `Last-Event-ID`，当前页面调用时使用 `after` 或 `snapshot=1`。请求头兼容性沿用[服务端续传测试](../../test/server.test.ts) |
@@ -302,7 +302,7 @@ Nest 在现有 Node 服务进程内运行。桌面主进程通过 IPC 等待 `re
 
 ### 迁移验证记录
 
-- 附件接口限定为 GET 前，对照基线和新版的生产启动入口。两版使用独立临时库，按 25 个路径、7 种 HTTP 方法和 2 种来源发送 350 组请求。状态码、选定响应头及响应体一致。写接口使用空请求体验证路由和拒绝行为，成功写入由集成测试和浏览器流程覆盖。
+- 附件接口限定为 GET 前，对照基线和新版的生产启动入口。两版使用独立临时库，按 25 个路径、7 种 HTTP 方法和 2 种来源发送 350 组请求。8 条普通查询路径的 HEAD 由 405 改为复用 GET，相关 405 响应的 `Allow` 增加 HEAD。其余状态码、选定响应头及响应体一致。写接口使用空请求体验证路由和拒绝行为，成功写入由集成测试和浏览器流程覆盖。
 - [附件方法测试](../../test/server.test.ts)验证仅 GET 读取附件，OPTIONS 返回 204，HEAD、POST、PUT、PATCH 和 DELETE 返回 405 且不读取存储。
 - 使用同一个临时 SQLite 库依次启动旧版、新版、旧版，每次确认前一个服务已关闭。用 51 条会话验证双向游标翻页，回退后可读取新版创建的会话。另用包含历史对话、归档记录、子会话、飞书绑定和 PNG 附件的测试库验证读取、附件字节和响应头，回退后保留新版改动的标题。
 - [生命周期测试](../../test/server-lifecycle.test.ts)覆盖动态端口、重复关闭、监听失败、Nest 初始化失败、关闭失败和活动 Run 取消落库。
