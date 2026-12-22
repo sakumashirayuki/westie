@@ -57,7 +57,7 @@ const toolResultSchema: z.ZodType<ToolResult> = z.discriminatedUnion("status", [
   }),
 ]);
 
-const nativeToolCallSchema = z.strictObject({
+export const nativeToolCallSchema = z.strictObject({
   callId: z.string().min(1),
   name: z.string().min(1),
   arguments: z.string(),
@@ -81,13 +81,20 @@ const toolCallsSchema = z.array(nativeToolCallSchema).min(1).superRefine(
   },
 );
 
-const toolResultEntrySchema = z.strictObject({
+export const toolResultEntrySchema = z.strictObject({
   toolCallId: z.string().min(1),
   result: toolResultSchema,
 });
 
 export interface ToolResultEntry {
   readonly toolCallId: string;
+  readonly result: ToolResult;
+}
+
+/** 尚未结束的工具批次里，一个已经返回的调用。position 是模型指定的顺序。 */
+export interface PendingToolResult {
+  readonly position: number;
+  readonly call: NativeToolCall;
   readonly result: ToolResult;
 }
 

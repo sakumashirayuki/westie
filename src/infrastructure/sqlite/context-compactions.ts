@@ -1,4 +1,4 @@
-// conversation_context_compactions 表：Run 结束时随 transcript 一起落库的压缩摘要。
+// conversation_context_compactions 表：已采用的压缩摘要，按会话连续编号。
 
 import type { DatabaseSync } from "node:sqlite";
 
@@ -43,7 +43,7 @@ export function validateRunContextCompactions(
   });
 }
 
-/** 每个 Run 的压缩记录从 0 编号，落库时接续当前会话已有的记录（含继承摘要）。 */
+/** 每次追加的压缩记录从 0 编号，落库时接续当前会话已有的记录（含继承摘要）。 */
 export function insertContextCompactions(
   database: DatabaseSync,
   conversationId: string,

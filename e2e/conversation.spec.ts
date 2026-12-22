@@ -559,3 +559,29 @@ test("opens inherited images and inspects tool arguments and results", async ({ 
   await page.getByRole("button", { name: "丢弃子会话" }).click();
   await expect(page).toHaveURL(parentUrl);
 });
+
+test("refreshing an active run replays an applied steering message only once", async ({ page, testSession }) => {
+  const { url, conversationId, resumeResponse } = await testSession.prepare({
+    responses: [
+      { type: "text", chunks: ["初步", "答复"], pauseAfterFirst: true },
+      { type: "text", chunks: ["最终", "结论"], pauseAfterFirst: true },
+    ],
+  });
+  await page.goto(`${url}/conversations/${conversationId}`);
+  await page.locator("#task").fill("检查代码");
+  await page.getByRole("button", { name: "发送" }).click();
+  const turn = page.getByRole("article");
+  await expect(turn).toContainText("初步");
+  await page.locator("#task").fill("先看测试");
+  const accepted = page.waitForResponse((response) => response.url().endsWith(":steer"));
+  await page.getByRole("button", { name: "插话" }).click();
+  expect((await accepted).ok()).toBeTruthy();
+  resumeResponse();
+  await expect(turn).toContainText("最终");
+  await page.reload();
+  await expect(turn).toContainText("已在 STEP 2 生效");
+  await expect(turn.getByText("先看测试", { exact: true })).toHaveCount(1);
+  resumeResponse();
+  await expect(turn).toContainText("已完成");
+  await expect(turn.getByText("先看测试", { exact: true })).toHaveCount(1);
+});

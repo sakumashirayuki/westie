@@ -482,6 +482,30 @@ describe("runReducer", () => {
     });
   });
 
+  it("replays applied steering by run sequence without duplicating detail messages", () => {
+    let state = runReducer(
+      {
+        ...initialRunState,
+        steeringMessages: [
+          { seq: 3, content: "先看测试", status: "applied" },
+          { seq: 4, content: "先看测试", status: "applied" },
+          { seq: 2, content: "待生效", status: "queued" },
+        ],
+      },
+      { type: "event", event: event({ type: "run.started", data: {} }) },
+    );
+    for (const messageSeq of [0, 1]) {
+      state = runReducer(state, { type: "event", event: event({
+        type: "steering.applied", step: 2, data: { messageSeq, content: "先看测试" },
+      }) });
+    }
+    expect(state.steeringMessages).toEqual([
+      { seq: 0, content: "先看测试", status: "applied", step: 2 },
+      { seq: 1, content: "先看测试", status: "applied", step: 2 },
+      { seq: 2, content: "待生效", status: "queued" },
+    ]);
+  });
+
   it("records steering messages with the step they were applied to", () => {
     let state = runReducer(initialRunState, { type: "start" });
     state = runReducer(state, { type: "event", event: event({

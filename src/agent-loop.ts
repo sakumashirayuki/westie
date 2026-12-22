@@ -26,7 +26,7 @@ import {
   ToolRegistry,
   type Tool,
 } from "./tools.js";
-import type { TranscriptMessage } from "./transcript.js";
+import type { PendingToolResult, TranscriptMessage } from "./transcript.js";
 import type { StopHook } from "./stop-hook.js";
 import { runStopHookCheck } from "./application/stop-hook-session.js";
 import {
@@ -111,6 +111,8 @@ export interface AgentToolEnvironment {
 }
 
 export interface AgentRunLifecycle {
+  /** 完整消息与批次中刚返回的单条结果分开保存。 */
+  onProgress?(transcript: readonly TranscriptMessage[], pending?: PendingToolResult): void;
   beforeCompleted?(result: CompletedAgentRun): void | Promise<void>;
   beforeFailed?(result: FailedAgentRun): void | Promise<void>;
 }
@@ -161,6 +163,7 @@ interface AgentLoopOptions {
   readonly toolPermissionContext: ToolPermissionContext;
   readonly runStartedData?: RunStartedData;
   readonly subAgents?: SubAgentRunControl;
+  readonly onProgress?: AgentRunLifecycle["onProgress"];
   readonly beforeRunCompleted?: (
     result: CompletedAgentRun,
   ) => void | Promise<void>;
@@ -217,6 +220,7 @@ function prepareAgentRun(options: RunAgentOptions): {
     eventFactory,
     usageLog,
     signal: options.signal,
+    onProgress: options.lifecycle?.onProgress,
     beforeRunCompleted: options.lifecycle?.beforeCompleted,
     subAgents: options.subAgents,
     steeringSource: options.steeringSource,
@@ -312,6 +316,7 @@ async function* runEventLoop(
       subAgents?.throwIfFailed();
     }
     applyReadySubAgentResults(transcript, subAgents);
+    options.onProgress?.(transcript);
     if (!forcesFinalAnswer) yield* applySteering(transcript, options, stepNumber);
 
     const { turn, usage, stagedText } = yield* runProviderAttempts(
@@ -368,6 +373,7 @@ async function* applySteering(
   if (steering === undefined) return;
   for (const message of steering) {
     transcript.push({ role: "user", content: message.content });
+    options.onProgress?.(transcript);
     yield options.eventFactory.steeringApplied(
       stepNumber,
       message.seq,
@@ -511,17 +517,23 @@ async function* runToolStep(
     yield eventFactory.answerDelta(stepNumber, stagedText);
     signal?.throwIfAborted();
   }
-  transcript.push({
-    role: "assistant",
-    content: null,
-    toolCalls: [...calls],
-  });
+  const assistant = { role: "assistant", content: null, toolCalls: calls } as const;
   let results: readonly AgentToolBatchResult[];
   try {
     yield eventFactory.stepCompleted(stepNumber, "tool", usage);
     signal?.throwIfAborted();
     results = yield* executeAgentToolBatch({
       calls,
+      onResult: (position, result) => {
+        if (options.onProgress === undefined) return;
+        if (calls.length === 1) {
+          options.onProgress([...transcript, assistant, {
+            role: "tool", results: [{ toolCallId: calls[0]!.callId, result }],
+          }]);
+        } else {
+          options.onProgress(transcript, { position, call: calls[position]!, result });
+        }
+      },
       stepNumber,
       registry: options.registry,
       eventFactory,
@@ -530,7 +542,7 @@ async function* runToolStep(
       toolPermissionContext: options.toolPermissionContext,
     });
   } catch (error) {
-    transcript.push({
+    transcript.push(assistant, {
       role: "tool",
       results: error instanceof ToolBatchInterruptedError
         ? [...error.results]
@@ -545,8 +557,9 @@ async function* runToolStep(
     });
     throw error instanceof ToolBatchInterruptedError ? error.cause : error;
   }
-  transcript.push({
+  transcript.push(assistant, {
     role: "tool",
-    results: [...results],
+    results,
   });
+  if (calls.length > 1) options.onProgress?.(transcript);
 }

@@ -5,7 +5,7 @@ import type {
   RunStopReason,
 } from "./agent-events.js";
 import type { SteeringSource } from "./agent-loop.js";
-import { serializeSubAgentReport } from "./sub-agent-report.js";
+import { subAgentReportMessage } from "./sub-agent-report.js";
 import type { TranscriptMessage } from "./transcript.js";
 
 /**
@@ -64,12 +64,7 @@ export function applyReadySubAgentResults(
 ): void {
   const ready = subAgents?.takeReady() ?? [];
   for (const result of ready) {
-    transcript.push({
-      role: "user",
-      content: serializeSubAgentReport(result),
-      source: "sub_agent",
-      subAgentRunId: result.runId,
-    });
+    transcript.push(subAgentReportMessage(result));
   }
 }
 

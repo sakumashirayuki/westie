@@ -58,9 +58,36 @@
 - 表级约束：`CHECK (child_id <> parent_id)` 禁止自指；`CHECK ((state = 'returned' AND return_summary IS NOT NULL AND length(trim(return_summary)) > 0) OR (state IN ('open', 'discarded') AND return_summary IS NULL AND return_seq IS NULL))` 保证回传有文本、开放与丢弃不带回传值。
 - 索引：`conversation_forks_open_idx` 是 `ON conversation_forks(parent_id) WHERE state = 'open'` 的局部唯一索引，限制同一父会话只有一个开放子节点；`conversation_forks_return_idx` 是 `ON conversation_forks(parent_id, return_seq) WHERE return_seq IS NOT NULL` 的局部唯一索引，保证同一父会话的回传序号不重复；`conversation_forks_parent_idx` 是普通索引 `ON conversation_forks(parent_id, id)`，用于按父节点按创建顺序读取后代。
 - 文本类型：`return_summary` 保存用户确认的普通文本，数据库不校验 JSON，只按 CHECK 约束校验非空白。序号分为两种用途：`fork_seq` 记录父会话可见历史中已有的消息序号，作为子会话可见段的下界；`return_seq` 与父会话自己的 `transcript_messages.seq` 同处一个序号空间，由写事务内的 `nextConversationSeq` 统一分配，数据库不校验两者的互斥。
-- 新库：`schema.ts` 的建表脚本直接包含该表与 3 个索引，并写入 `user_version = 10`。
+- 版本 10 的新库直接创建该表与 3 个索引，并写入 `user_version = 10`。
 - 9 → 10：迁移只执行上述 `CREATE TABLE IF NOT EXISTS` 与 `CREATE ... INDEX IF NOT EXISTS`，不读写既有行。存量会话没有对应的子行，因此全部是根会话，历史消息、附件和压缩记录原样保留。
 - 旧代码遇到 v10 库：`LATEST_SCHEMA_VERSION = 9` 的版本在 `initializeSqliteSchema` 读取 `PRAGMA user_version` 后抛 `SchemaVersionError` 拒绝启动。降级路径不存在，升级前的备份由使用者自行负责。
+
+## 版本 11　多工具批次的暂存结果
+
+例如模型依次请求读取 A、B、C，B 先完成，服务就先为 B 写入一行，`position = 1`。随后 A 完成，服务为 A 写入另一行，`position = 0`。若此时进程退出，重启时按 A、B 的顺序合并成一对 assistant 和 tool 消息。完整批次或恢复结果写入 `transcript_messages` 与清除本批暂存行在同一事务中完成。
+
+版本 11 新增 `pending_tool_results`，从 0 列变为 4 个物理列。其余表的列、约束和索引保持不变。
+
+| 新增列 | 类型 | 含义 |
+| --- | --- | --- |
+| `run_id` | TEXT | 主 Run ID，同一 Run 同时只执行一个工具批次 |
+| `position` | INTEGER | 调用在模型返回数组中的下标，从 0 开始 |
+| `call_json` | TEXT | 单个工具调用的 JSON 文本，包含调用 ID、工具名和参数 |
+| `result_json` | TEXT | 对应结果的 JSON 文本，包含调用 ID 和执行结果 |
+
+四列均为 `NOT NULL`。联合主键为 `(run_id, position)`，使用 SQLite 自动创建的唯一索引，无额外索引或 UNIQUE 约束。外键 `run_id` 引用 `runs.id`，删除 Run 时级联删除。CHECK 要求下标非负，两个 JSON 文本均为合法对象。
+
+```sql
+CREATE TABLE IF NOT EXISTS pending_tool_results (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL CHECK (position >= 0),
+  call_json TEXT NOT NULL CHECK (json_valid(call_json) AND json_type(call_json) = 'object'),
+  result_json TEXT NOT NULL CHECK (json_valid(result_json) AND json_type(result_json) = 'object'),
+  PRIMARY KEY (run_id, position)
+) STRICT;
+```
+
+存量库从版本 10 升级时在迁移事务内执行以上 DDL，将 `user_version` 更新为 11。新表初始为空，原有会话、工具结果和摘要保留原值。版本 10 的代码打开版本 11 的数据库时会抛出 `SchemaVersionError`，拒绝启动。
 
 ## 验证
 

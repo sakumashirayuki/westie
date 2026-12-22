@@ -44,6 +44,7 @@ export interface ContextBuilderOptions {
   readonly runId?: string;
   /** 该会话已采用的压缩记录，作为 ContextCompactor 的初始 #adopted。 */
   readonly initialCompactions?: readonly RunContextCompaction[];
+  readonly onCompaction?: (record: RunContextCompaction) => void;
   readonly onRequestEstimate?: (report: RequestEstimateReport) => void;
   readonly usageLog?: RunUsageLog;
   /** 按附件 ID 加载图片字节；缺省时带图片的转录在投影后按读取失败处理。 */
@@ -83,6 +84,7 @@ export class ContextBuilder implements AgentContextBuilder {
   readonly #compactor: ContextCompactor;
   readonly #usageLog?: RunUsageLog;
   readonly #runId?: string;
+  readonly #onCompaction?: ContextBuilderOptions["onCompaction"];
   readonly #onRequestEstimate?: (report: RequestEstimateReport) => void;
   readonly #loadAttachment: NonNullable<ContextBuilderOptions["loadAttachment"]>;
   readonly #loadAttachmentSize: NonNullable<ContextBuilderOptions["loadAttachmentSize"]>;
@@ -109,6 +111,7 @@ export class ContextBuilder implements AgentContextBuilder {
       observations: 0,
     };
     this.#usageLog = options.usageLog;
+    this.#onCompaction = options.onCompaction;
     if (options.runId !== undefined) this.#runId = options.runId;
     if (options.onRequestEstimate !== undefined) {
       this.#onRequestEstimate = options.onRequestEstimate;
@@ -274,7 +277,8 @@ export class ContextBuilder implements AgentContextBuilder {
     ) {
       throw new ContextLimitExceededError();
     }
-    this.#compactor.adopt(candidate);
+    const record = this.#compactor.adopt(candidate);
+    this.#onCompaction?.(record);
     return candidate.transcript;
   }
 

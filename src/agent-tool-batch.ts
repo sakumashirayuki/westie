@@ -20,6 +20,8 @@ const PARALLEL_SAFE_TOOL_NAMES = new Set<string>(PARALLEL_TOOL_NAMES);
 export interface ExecuteAgentToolBatchOptions
   extends Omit<ExecuteAgentToolCallOptions, "call"> {
   readonly calls: readonly NativeToolCall[];
+  /** 发布 tool.completed 前通知本次完成的调用及其在批次中的位置。 */
+  readonly onResult?: (index: number, result: ToolResult) => void;
 }
 
 export interface AgentToolBatchResult {
@@ -72,6 +74,7 @@ export async function* executeAgentToolBatch(
       prepared.push(call);
       if (call.type === "complete") {
         results[index] = call.result;
+        options.onResult?.(index, call.result);
         yield options.eventFactory.toolCompleted(
           options.stepNumber,
           call.call.callId,
@@ -83,7 +86,8 @@ export async function* executeAgentToolBatch(
 
     // 等待工具独占一个批次：它挂起时会阻塞同批其他调用，因此混用或重复调用直接
     // 按无效输入拒绝；其他调用沿用现有规则继续执行。
-    for (const rejection of rejectSharedWaitAgentCalls(options, results)) {
+    const rejections = rejectSharedWaitAgentCalls(options, results);
+    for (const rejection of rejections) {
       yield rejection;
     }
 
@@ -171,6 +175,7 @@ function rejectSharedWaitAgentCalls(
   ].join(" ");
   const rejections: AgentEvent[] = [];
   for (const index of waitIndexes) {
+    if (results[index] !== undefined) continue;
     const call = options.calls[index]!;
     results[index] = {
       type: "tool_result",
@@ -178,6 +183,7 @@ function rejectSharedWaitAgentCalls(
       status: "error",
       error: { code: "INVALID_TOOL_INPUT", message },
     };
+    options.onResult?.(index, results[index]!);
     rejections.push(
       options.eventFactory.toolCompleted(
         options.stepNumber,
@@ -247,6 +253,7 @@ async function* executeReadyCalls(
       // 3. 处理刚结束的调用。
       running.delete(wakeup.index);
       results[wakeup.index] = wakeup.executed.result;
+      options.onResult?.(wakeup.index, wakeup.executed.result);
       yield completedEvent(options, wakeup.executed);
     }
   } catch (error) {

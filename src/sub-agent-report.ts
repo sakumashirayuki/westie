@@ -1,6 +1,7 @@
 // 子任务报告的序列化与交付大小限制。
 
 import type { RunStopReason } from "./agent-events.js";
+import type { TranscriptMessage } from "./transcript.js";
 import type { SubAgentStatus } from "./sub-agent-runner.js";
 
 /** 单条报告序列化后的字节上限，与普通工具输出同口径。 */
@@ -39,4 +40,13 @@ export function serializeSubAgentReport(result: SubAgentReport): string {
         "treating this notice as the report.",
     },
   } satisfies SubAgentReport);
+}
+
+export function subAgentReportMessage(result: SubAgentReport): TranscriptMessage {
+  return {
+    role: "user",
+    content: serializeSubAgentReport(result),
+    source: "sub_agent",
+    subAgentRunId: result.runId,
+  };
 }

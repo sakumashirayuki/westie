@@ -31,7 +31,11 @@ curl -N \
 
 系统目录选择器完成后，服务先执行 `realpath`、目录校验并返回短期 `selectionToken`；前端再调用 `conversations:open`，服务校验令牌、预热对应模式 Runtime 后创建 Conversation。每个 Conversation 保存不可变的 workspace 与 `executionMode`；`read/write/edit`、Bash cwd、权限审计和 Seatbelt profile 都从这一来源装配。同一 canonical path 的两种模式使用不同 Runtime。旧的 `POST /v1/agent/conversations` 已删除。
 
-`Conversation`、`Turn`、`Run`、每个 Run 实际使用的 system prompt、完整 canonical transcript、已采用的上下文压缩记录、历史 Run 摘要和子 Run 的记录持久化到本地 SQLite，默认文件为 `.data/agent-harness.sqlite`。压缩记录只描述 Provider 输入投影及其覆盖终点，不替换或删除 canonical transcript。启动时先初始化当前 schema，再把上次进程中断留下的 running Run/Turn 标记为 failed，完成后才监听 HTTP。同一 Conversation 同时只允许一个活跃 Run；并发请求会在建立 SSE 前收到 HTTP 409。失败或取消的 Turn 仍可查询，其部分 transcript 仅供本地诊断，不会被发给模型。
+`Conversation`、`Turn`、`Run`、每个 Run 实际使用的 system prompt、完整 canonical transcript、已采用的上下文压缩记录、历史 Run 摘要和子 Run 的记录持久化到本地 SQLite，默认文件为 `.data/agent-harness.sqlite`。压缩记录只描述 Provider 输入投影及其覆盖终点，不替换或删除 canonical transcript。启动时先初始化当前 schema，再把上次进程中断留下的 running Run/Turn 标记为 failed，完成后才监听 HTTP。同一 Conversation 同时只允许一个活跃 Run；并发请求会在建立 SSE 前收到 HTTP 409。
+
+主 Run 在发布 `tool.completed` 前将调用与结果成对写入 SQLite。单工具批次直接写入会话历史。多工具批次按调用暂存，整批结束时在同一事务内按模型调用顺序写入历史并清除暂存记录。上下文摘要一经采用就写入数据库。已应用的 steering 和子 Agent 报告在下一次模型请求前写入。
+
+服务重启时，系统先将未结束批次里已返回的调用与结果按原顺序合并，再按 `subAgentRunId` 补入尚未交付的子 Agent 报告，包含成功、失败和取消三种终态。报告超出主 Run 剩余存储空间时，子任务记录仍保留完整内容。下一轮模型请求沿用已保存的摘要和后续消息。中断时尚未返回结果的工具可能已产生副作用，服务不会自动重跑。
 
 ## 会话诊断
 

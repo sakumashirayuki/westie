@@ -36,7 +36,6 @@ import { createSkillTool } from "../tools/skill.js";
 import { createSubAgentTools } from "../tools/sub-agents.js";
 import type { Tool } from "../tools.js";
 import type { RunContextCompaction } from "./conversation-store.js";
-import type { TranscriptMessage } from "../transcript.js";
 import { createCommandStopHook } from "./command-stop-hook.js";
 import type { StopHook } from "../stop-hook.js";
 import type { RunStartedData } from "../agent-events.js";
@@ -269,6 +268,13 @@ export class ConversationRunService {
         usageLog,
         this.options.conversationStore
           .loadConversationCompactions(begunRun.conversationId),
+        (record) => {
+          // 摘要覆盖的工具对已经落库，每次只提交新采用的这一条。
+          this.options.conversationStore.appendRunMessages(
+            begunRun.conversationId, begunRun.turnId, begunRun.runId, [],
+            { status: "running", contextCompactions: [{ ...record, position: 0 }] },
+          );
+        },
       );
       const baseTools = [...runtime.tools];
       if (workspaceSkills !== undefined && workspaceSkills.skills.length > 0) {
@@ -349,6 +355,7 @@ export class ConversationRunService {
             steeringSource?.onEnqueued?.(listener) ?? (() => {}),
         }),
       ];
+      let savedLength = initialTranscript.length;
       const events = streamAgentRun({
         transcript: initialTranscript,
         systemPrompt,
@@ -367,16 +374,26 @@ export class ConversationRunService {
         subAgents: coordinator,
         contextBuilder,
         lifecycle: {
+          onProgress: (transcript, pendingToolResult) => {
+            if (transcript.length === savedLength && pendingToolResult === undefined) return;
+            this.options.conversationStore.appendRunMessages(
+              begunRun.conversationId,
+              begunRun.turnId,
+              begunRun.runId,
+              transcript.slice(savedLength),
+              { status: "running", pendingToolResult },
+            );
+            savedLength = transcript.length;
+          },
           beforeCompleted: ({ answer, transcript }) => {
             this.options.conversationStore.appendRunMessages(
               begunRun.conversationId,
               begunRun.turnId,
               begunRun.runId,
-              appendedMessages(initialTranscript, transcript),
+              transcript.slice(savedLength),
               {
                 status: "completed",
                 finalAnswer: answer,
-                contextCompactions: contextBuilder.compactions,
                 modelCalls: usageLog.calls,
               },
             );
@@ -387,7 +404,7 @@ export class ConversationRunService {
               begunRun.conversationId,
               begunRun.turnId,
               begunRun.runId,
-              appendedMessages(initialTranscript, transcript),
+              transcript.slice(savedLength),
               {
                 status: cancelled ? "cancelled" : "failed",
                 ...(error === undefined
@@ -397,7 +414,6 @@ export class ConversationRunService {
                       errorMessage: error.message,
                     }),
                 internalError,
-                contextCompactions: contextBuilder.compactions,
                 modelCalls: usageLog.calls,
               },
             );
@@ -559,12 +575,14 @@ export class ConversationRunService {
     runId: string,
     usageLog: RunUsageLog,
     initialCompactions: readonly RunContextCompaction[],
+    onCompaction?: (record: RunContextCompaction) => void,
   ): ContextBuilder {
     return new ContextBuilder({
       provider: this.options.provider,
       runId,
       usageLog,
       initialCompactions,
+      onCompaction,
       onRequestEstimate: (report) => {
         process.stderr.write(`${JSON.stringify({
           event: "context.request_estimate",
@@ -624,11 +642,4 @@ function runStartedDataOption(
   memory: RunMemory | undefined,
 ): { readonly runStartedData?: RunStartedData } {
   return memory === undefined ? {} : { runStartedData: { memory: memory.status } };
-}
-
-function appendedMessages(
-  initialTranscript: readonly TranscriptMessage[],
-  finalTranscript: readonly TranscriptMessage[],
-): readonly TranscriptMessage[] {
-  return finalTranscript.slice(initialTranscript.length);
 }
