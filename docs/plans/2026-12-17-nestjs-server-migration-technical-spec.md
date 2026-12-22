@@ -157,14 +157,14 @@ export class ConversationController {
   ) {}
 
   @Get()
-  async list(@Query(ConversationListPipe) query: ListConversationsOptions, @Res() response: ServerResponse) {
+  async list(@Query(ConversationListPipe) query: ListConversationsOptions) {
     const page = await this.conversations.listConversations(query);
     const items = page.items.map(toConversationListItem);
     const boundIds = this.bindings?.findBoundConversationIds(items.map(item => item.id));
-    writeJson(response, 200, {
+    return {
       items: items.map(item => ({ ...item, larkBound: boundIds?.has(item.id) ?? false })),
       nextCursor: page.nextCursor,
-    });
+    };
   }
 }
 ```
@@ -191,7 +191,9 @@ const server = createAgentServer(adapter.getInstance<NodeRouter>());
 | `bodyParser` | 显式设为 `false`，默认启用 | 禁用[自动请求体解析](https://docs.nestjs.com/middleware)，保留原路由读取顺序和字节限制 |
 | `abortOnError` | 显式设为 `false`，默认启用 | [创建失败时抛错](https://docs.nestjs.com/first-steps)，由现有启动代码回收资源 |
 
-Nest 路由器返回时，流式响应可能仍在写入。由 Controller 负责结束响应。新增的 `src/http/http-error.filter.ts` 用 `@Catch()` 处理请求异常，将 `InvalidConversationListRequestError` 映射为 422 和 `INVALID_REQUEST`，并按前述规则处理来源拒绝和未命中路由。未处理异常和监听函数同步抛错共用 [http-response.ts](../../src/http/http-response.ts) 中从 `server.ts` 提取的兜底逻辑。响应头已发送时只结束响应，否则返回原有 500 错误体。
+普通 JSON 接口直接返回数据，由 Nest 序列化并发送。需要覆盖默认状态码时使用 `@HttpCode`。需要监听断线或根据子任务取消结果选择 200 或 202 时，使用 `@Res({ passthrough: true })`，响应体仍由 Nest 发送。SSE 和附件下载继续使用 `@Res()` 直接写入事件流和原始字节。
+
+[全局异常过滤器](../../src/http/http-error.filter.ts) 通过 `@Catch()` 处理请求异常。接口抛出的 `ApiException` 保留原有错误体和状态码，`MethodNotAllowed` 同时携带 `Allow` 响应头。过滤器将 `InvalidConversationListRequestError` 映射为 422 和 `INVALID_REQUEST`，并按前述规则处理来源拒绝和未命中路由。未处理异常和监听函数同步抛错共用 [http-response.ts](../../src/http/http-response.ts) 中的兜底逻辑。响应头已发送时只结束响应，否则返回原有 500 错误体。
 
 ### 3. 保持启动、关闭和测试入口一致
 

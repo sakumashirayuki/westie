@@ -83,6 +83,7 @@ test("GET and PUT round-trip the user config", async (t) => {
   const origin = server.origin;
   const getRes = await fetch(`${origin}/v1/agent/mcp-config`);
   assert.equal(getRes.status, 200);
+  assert.equal(getRes.headers.get("content-type"), "application/json; charset=utf-8");
   const getBody = await getRes.json() as { servers: Array<{ name: string }> };
   assert.deepEqual(getBody.servers.map((s) => s.name), ["github"]);
 
@@ -97,6 +98,7 @@ test("GET and PUT round-trip the user config", async (t) => {
     }),
   });
   assert.equal(putRes.status, 200);
+  assert.equal(putRes.headers.get("content-type"), getRes.headers.get("content-type"));
   const putBody = await putRes.json() as { servers: Array<{ name: string }> };
   assert.deepEqual(
     putBody.servers.map((s) => s.name),
@@ -119,6 +121,12 @@ test("PUT rejects invalid config with 422 and missing ${VAR} with 422", async (t
   assert.equal(badName.status, 422);
   const badNameBody = await badName.json() as { error: { code: string } };
   assert.equal(badNameBody.error.code, "INVALID_MCP_CONFIG");
+  assert.deepEqual(badNameBody, {
+    error: {
+      code: "INVALID_MCP_CONFIG",
+      message: "Bad Name: server name must be 1-32 lowercase letters, digits, or single hyphens",
+    },
+  });
 
   const missingVar = await fetch(`${origin}/v1/agent/mcp-config`, {
     method: "PUT",

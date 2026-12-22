@@ -30,8 +30,7 @@ export class ConversationRunEventsRoute {
     conversationId: string,
     runId: string,
   ): Promise<void> {
-    const conversation = await this.access.getConversation(request, response, conversationId);
-    if (conversation === undefined) return;
+    const conversation = await this.access.getConversation(request, conversationId);
 
     const active = this.registry.getByConversation(
       conversationId,

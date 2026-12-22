@@ -1,6 +1,6 @@
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage } from "node:http";
 
-import { All, Controller, Get, Inject, Post, Put, Req, Res } from "@nestjs/common";
+import { All, Controller, Get, HttpCode, Inject, NotFoundException, Post, Put, Req } from "@nestjs/common";
 import { z } from "zod";
 
 import {
@@ -14,12 +14,7 @@ import {
 } from "../infrastructure/workspace-mcp-config.js";
 import type { McpProbeResult } from "../mcp/probe.js";
 
-import {
-  writeHttpError,
-  writeJson,
-  writeMethodNotAllowed,
-  writeNotFound,
-} from "./http-response.js";
+import { ApiException, MethodNotAllowed } from "./http-response.js";
 import { FULL_ACCESS_AVAILABLE, MCP_CONFIG } from "./http.tokens.js";
 import { parseJsonRequest } from "./request-json.js";
 import { TrustedOrigin } from "./trusted-origin.guard.js";
@@ -66,11 +61,11 @@ export class McpConfigController {
 
   @Get(configPath)
   @TrustedOrigin(denyMessage)
-  async getConfig(@Res() response: ServerResponse): Promise<void> {
-    if (!this.options) return writeNotFound(response);
+  async getConfig() {
+    if (!this.options) throw new NotFoundException();
     const store = this.#store();
     const config = await store.read(this.options.homeDir);
-    writeJson(response, 200, {
+    return {
       servers: config.servers,
       diagnostics: config.diagnostics.map(({ code, server, path, message }) => ({
         code,
@@ -78,74 +73,60 @@ export class McpConfigController {
         path,
         message,
       })),
-    });
+    };
   }
 
   @Put(configPath)
   @TrustedOrigin(denyMessage)
-  async saveConfig(
-    @Req() request: IncomingMessage,
-    @Res() response: ServerResponse,
-  ): Promise<void> {
-    if (!this.options) return writeNotFound(response);
+  async saveConfig(@Req() request: IncomingMessage) {
+    if (!this.options) throw new NotFoundException();
     if (!this.fullAccessAvailable) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 403,
         code: "MCP_CONFIG_REQUIRES_LOOPBACK",
         message: "MCP config can be edited only on a loopback-bound server.",
       });
-      return;
     }
 
     const parsed = await parseJsonRequest(request, saveRequestSchema, {
       code: "INVALID_MCP_CONFIG",
       message: "Request body does not match the MCP config schema.",
     });
-    if (!parsed.ok) {
-      writeHttpError(response, parsed.error);
-      return;
-    }
+    if (!parsed.ok) throw new ApiException(parsed.error);
 
     const build = this.#buildDrafts(parsed.data.servers);
     if (!build.ok) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 422,
         code: "INVALID_MCP_CONFIG",
         message: build.message,
       });
-      return;
     }
 
     const store = this.#store();
     await store.write(this.options.homeDir, build.servers);
-    await this.getConfig(response);
+    return this.getConfig();
   }
 
   @Post(probePath)
+  @HttpCode(200)
   @TrustedOrigin(denyMessage)
-  async probeServer(
-    @Req() request: IncomingMessage,
-    @Res() response: ServerResponse,
-  ): Promise<void> {
-    if (!this.options) return writeNotFound(response);
+  async probeServer(@Req() request: IncomingMessage) {
+    if (!this.options) throw new NotFoundException();
 
     const parsed = await parseJsonRequest(request, probeRequestSchema, {
       code: "INVALID_MCP_SERVER",
       message: "Request body does not match the MCP server schema.",
     });
-    if (!parsed.ok) {
-      writeHttpError(response, parsed.error);
-      return;
-    }
+    if (!parsed.ok) throw new ApiException(parsed.error);
 
     const draft = this.#buildDraft(parsed.data.name, parsed.data.config);
     if (!draft.ok) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 422,
         code: "INVALID_MCP_SERVER",
         message: draft.message,
       });
-      return;
     }
 
     const probe = this.options.probe ?? (() =>
@@ -154,17 +135,17 @@ export class McpConfigController {
         message: "MCP probing is unavailable.",
       }));
     // 探测用展开后的值；落盘的 server.config 保留 ${VAR} 原串。
-    writeJson(response, 200, await probe(draft.probeConfig));
+    return probe(draft.probeConfig);
   }
 
   @All(configPath)
-  rejectConfigMethod(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, HEAD, OPTIONS");
+  rejectConfigMethod() {
+    throw new MethodNotAllowed("GET, HEAD, OPTIONS");
   }
 
   @All(probePath)
-  rejectProbeMethod(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "POST, OPTIONS");
+  rejectProbeMethod() {
+    throw new MethodNotAllowed("POST, OPTIONS");
   }
 
   #store(): UserMcpConfigStore {

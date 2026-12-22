@@ -1,13 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { All, Controller, Get, Head, Inject, Post, Req, Res } from "@nestjs/common";
+import { All, Controller, Get, Head, HttpCode, Inject, Post, Req, Res } from "@nestjs/common";
 
 import { ConversationRunCancelRoute } from "./conversation-run-cancel-route.js";
 import { ConversationRunEventsRoute } from "./conversation-run-events-route.js";
 import { ConversationRunSseRoute } from "./conversation-run-sse-route.js";
 import { ConversationRunSteerRoute } from "./conversation-run-steer-route.js";
 import { ConversationSubAgentCancelRoute } from "./conversation-sub-agent-cancel-route.js";
-import { writeMethodNotAllowed } from "./http-response.js";
+import { MethodNotAllowed } from "./http-response.js";
 import { RawParam } from "./raw-param.js";
 import { RunActivityRoute } from "./run-activity-route.js";
 import { TrustedOrigin } from "./trusted-origin.guard.js";
@@ -29,8 +29,8 @@ export class RunController {
   ) {}
 
   @Head([watchPath, eventsPath])
-  rejectHead(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
+  rejectHead() {
+    throw new MethodNotAllowed("GET, OPTIONS");
   }
 
   @Get(watchPath)
@@ -49,41 +49,44 @@ export class RunController {
   }
 
   @All([watchPath, eventsPath])
-  rejectWrite(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "GET, OPTIONS");
+  rejectWrite() {
+    throw new MethodNotAllowed("GET, OPTIONS");
   }
 
   @Post(cancelChildPath)
   @TrustedOrigin("This origin cannot stop a sub agent.")
-  cancelChild(
+  async cancelChild(
     @Req() request: IncomingMessage,
-    @Res() response: ServerResponse,
+    @Res({ passthrough: true }) response: ServerResponse,
     @RawParam("id") id: string,
     @RawParam("parentRunId") parentRunId: string,
     @RawParam("childRunId") childRunId: string,
   ) {
-    return this.subAgentCancel.handle(request, response, id, parentRunId, childRunId);
+    const result = await this.subAgentCancel.handle(request, id, parentRunId, childRunId);
+    response.statusCode = result.status === "stopping" ? 202 : 200;
+    return result;
   }
 
   @Post(cancelPath)
+  @HttpCode(202)
   @TrustedOrigin("This origin cannot cancel a run.")
   cancelRun(
     @Req() request: IncomingMessage,
-    @Res() response: ServerResponse,
     @RawParam("id") id: string,
     @RawParam("runId") runId: string,
   ) {
-    return this.cancel.handle(request, response, id, runId);
+    return this.cancel.handle(request, id, runId);
   }
 
   @All([cancelChildPath, cancelPath])
-  rejectCancelMethod(@Res() response: ServerResponse) {
-    writeMethodNotAllowed(response, "POST, OPTIONS");
+  rejectCancelMethod() {
+    throw new MethodNotAllowed("POST, OPTIONS");
   }
 
   @All("conversations/:id/runs\\:steer")
-  steerRun(@Req() request: IncomingMessage, @Res() response: ServerResponse, @RawParam("id") id: string) {
-    return this.steer.handle(request, response, id);
+  @HttpCode(202)
+  steerRun(@Req() request: IncomingMessage, @RawParam("id") id: string) {
+    return this.steer.handle(request, id);
   }
 
   @All("conversations/:id/runs\\:stream")

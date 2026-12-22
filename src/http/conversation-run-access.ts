@@ -1,11 +1,11 @@
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage } from "node:http";
 
 import { Inject, Injectable } from "@nestjs/common";
 
 import { ConversationService } from "../application/conversation-service.js";
 import type { ConversationView } from "../domain/conversation.js";
 
-import { writeFullAccessRequiresLoopback, writeUntrustedFullAccessOrigin } from "./http-response.js";
+import { fullAccessRequiresLoopback, untrustedFullAccessOrigin } from "./http-response.js";
 import { ALLOWED_ORIGIN, FULL_ACCESS_AVAILABLE } from "./http.tokens.js";
 import { evaluateFullAccessRequest } from "./origin-policy.js";
 
@@ -20,9 +20,8 @@ export class ConversationRunAccess {
 
   async getConversation(
     request: IncomingMessage,
-    response: ServerResponse,
     conversationId: string,
-  ): Promise<ConversationView | undefined> {
+  ): Promise<ConversationView> {
     const conversation = await this.conversations.getConversation(conversationId);
     const decision = evaluateFullAccessRequest(
       conversation.executionMode,
@@ -31,12 +30,10 @@ export class ConversationRunAccess {
       this.allowedOrigin,
     );
     if (decision === "requires_loopback") {
-      writeFullAccessRequiresLoopback(response);
-      return;
+      throw fullAccessRequiresLoopback();
     }
     if (decision === "untrusted_origin") {
-      writeUntrustedFullAccessOrigin(response);
-      return;
+      throw untrustedFullAccessOrigin();
     }
     return conversation;
   }

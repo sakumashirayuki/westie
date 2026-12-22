@@ -835,6 +835,14 @@ test("restart recovery turns unfinished operations into needs_inspection", async
     (retried.body.error as { code: string }).code,
     "WORKTREE_NEEDS_INSPECTION",
   );
+  assert.equal((retried.body.error as { retryable: boolean }).retryable, false);
+  assert.deepEqual(retried.body.operation, {
+    operationId,
+    status: "needs_inspection",
+    targetPath,
+    branch: "feat/interrupted",
+    reason: "上一次创建没有完成，请检查目标目录与分支。",
+  });
   // 中断的创建不会产生会话；登记项目的那条会话仍然可见。
   assert.equal((await api.service.listConversations()).items.length, 1);
 });

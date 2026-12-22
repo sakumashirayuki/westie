@@ -95,7 +95,7 @@ export class ConversationRunSseRoute {
       return;
     }
 
-    if (!await this.access.getConversation(request, response, conversationId)) return;
+    await this.access.getConversation(request, conversationId);
 
     if (body.idempotencyKey !== undefined) {
       const existing = this.conversationStore?.findIdempotentRun(

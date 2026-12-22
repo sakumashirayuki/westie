@@ -1,5 +1,7 @@
 import type { ServerResponse } from "node:http";
 
+import { HttpException } from "@nestjs/common";
+
 export interface HttpError {
   readonly status: number;
   readonly code: string;
@@ -18,59 +20,47 @@ export function writeJson(
   response.end(JSON.stringify(body));
 }
 
-export function writeHttpError(
-  response: ServerResponse,
-  error: HttpError,
-): void {
-  writeJson(response, error.status, {
-    error: {
-      code: error.code,
-      message: error.message,
-      ...(error.retryable === undefined
-        ? {}
-        : { retryable: error.retryable }),
-    },
-  });
+function errorBody({ code, message, retryable }: HttpError) {
+  return { error: { code, message, retryable } };
 }
 
-export function writeRetryableSelectionError(
-  response: ServerResponse,
-  code: string,
-  message: string,
-): void {
-  writeHttpError(response, { status: 409, code, message, retryable: true });
+export class ApiException extends HttpException {
+  constructor(error: HttpError, extra?: Record<string, unknown>) {
+    super({ ...errorBody(error), ...extra }, error.status);
+  }
 }
 
-export function writeFullAccessRequiresLoopback(
-  response: ServerResponse,
-): void {
-  writeHttpError(response, {
+export class MethodNotAllowed extends ApiException {
+  constructor(readonly allow: string) {
+    super({ status: 405, code: "METHOD_NOT_ALLOWED", message: "Method not allowed." });
+  }
+}
+
+export function retryableSelectionError(code: string, message: string): ApiException {
+  return new ApiException({ status: 409, code, message, retryable: true });
+}
+
+export function fullAccessRequiresLoopback(): ApiException {
+  return new ApiException({
     status: 403,
     code: "FULL_ACCESS_REQUIRES_LOOPBACK",
     message: "Full Access is available only on a loopback-bound server.",
   });
 }
 
-export function writeUntrustedFullAccessOrigin(
-  response: ServerResponse,
-): void {
-  writeHttpError(response, {
+export function untrustedFullAccessOrigin(): ApiException {
+  return new ApiException({
     status: 403,
     code: "UNTRUSTED_ORIGIN",
     message: "This origin cannot use Full Access.",
   });
 }
 
-export function writeMethodNotAllowed(
+export function writeHttpError(
   response: ServerResponse,
-  allow: string,
+  error: HttpError,
 ): void {
-  response.setHeader("Allow", allow);
-  writeHttpError(response, {
-    status: 405,
-    code: "METHOD_NOT_ALLOWED",
-    message: "Method not allowed.",
-  });
+  writeJson(response, error.status, errorBody(error));
 }
 
 export function writeConversationNotFound(response: ServerResponse): void {

@@ -8,11 +8,7 @@ import type { InteractionBroker } from "../application/interaction-broker.js";
 import type { HostFilePicker } from "../infrastructure/host-file-picker.js";
 
 import { watchClientDisconnect } from "./client-disconnect.js";
-import {
-  writeHttpError,
-  writeJson,
-  writeRetryableSelectionError,
-} from "./http-response.js";
+import { ApiException, retryableSelectionError } from "./http-response.js";
 import { INTERACTION_BROKER, HOST_FILE_PICKER } from "./http.tokens.js";
 import { parseJsonRequest } from "./request-json.js";
 
@@ -31,9 +27,8 @@ export class InteractionRoutes {
 
   async respondToInteraction(
     request: IncomingMessage,
-    response: ServerResponse,
     interactionId: string,
-  ): Promise<void> {
+  ): Promise<{ interactionId: string; status: "accepted" | "idempotent" }> {
     const parsed = await parseJsonRequest(
       request,
       interactionResponseSchema,
@@ -44,8 +39,7 @@ export class InteractionRoutes {
       },
     );
     if (!parsed.ok) {
-      writeHttpError(response, parsed.error);
-      return;
+      throw new ApiException(parsed.error);
     }
 
     const result = this.interactionBroker.resolve(
@@ -55,34 +49,30 @@ export class InteractionRoutes {
     switch (result.status) {
       case "accepted":
       case "idempotent":
-        writeJson(response, 200, {
+        return {
           interactionId,
           status: result.status,
-        });
-        return;
+        };
       case "conflict":
-        writeHttpError(response, {
+        throw new ApiException({
           status: 409,
           code: "INTERACTION_RESPONSE_CONFLICT",
           message: "Interaction was already resolved with another response.",
         });
-        return;
       case "gone":
-        writeHttpError(response, {
+        throw new ApiException({
           status: 410,
           code: "INTERACTION_GONE",
           message: "Interaction expired or its run has ended.",
         });
-        return;
       case "not_found":
-        writeHttpError(response, {
+        throw new ApiException({
           status: 404,
           code: "INTERACTION_NOT_FOUND",
           message: "Interaction was not found.",
         });
-        return;
       case "invalid_response":
-        writeHttpError(response, {
+        throw new ApiException({
           status: 422,
           code: "INVALID_INTERACTION_RESPONSE",
           message: "This interaction cannot be approved by this endpoint.",
@@ -94,40 +84,36 @@ export class InteractionRoutes {
     request: IncomingMessage,
     response: ServerResponse,
     interactionId: string,
-  ): Promise<void> {
+  ): Promise<{ interactionId: string; status: "accepted" | "idempotent" } | undefined> {
     if (this.hostFilePicker === undefined) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 501,
         code: "HOST_FILE_PICKER_UNAVAILABLE",
         message: "The host file picker is unavailable.",
       });
-      return;
     }
 
     const inspected = this.interactionBroker.inspect(interactionId);
     if (inspected.status === "not_found") {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 404,
         code: "INTERACTION_NOT_FOUND",
         message: "Interaction was not found.",
       });
-      return;
     }
     if (inspected.status === "gone") {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 410,
         code: "INTERACTION_GONE",
         message: "Interaction expired or its run has ended.",
       });
-      return;
     }
     if (inspected.interaction.kind !== "workspace_grant") {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 409,
         code: "INTERACTION_KIND_MISMATCH",
         message: "This interaction does not request file access.",
       });
-      return;
     }
 
     const watcher = watchClientDisconnect(request, response);
@@ -136,42 +122,26 @@ export class InteractionRoutes {
         watcher.signal,
       );
       if (selection.status === "cancelled") {
-        writeRetryableSelectionError(
-          response,
-          "HOST_FILE_PICKER_CANCELLED",
-          "File selection was cancelled.",
-        );
-        return;
+        throw retryableSelectionError("HOST_FILE_PICKER_CANCELLED", "File selection was cancelled.");
       }
 
       let selectedPath: string;
+      let isFile: boolean;
       try {
         selectedPath = await realpath(selection.path);
-        const selectedStats = await stat(selectedPath);
-        if (!selectedStats.isFile()) {
-          writeRetryableSelectionError(
-            response,
-            "WORKSPACE_GRANT_SELECTION_INVALID",
-            "Selected path is not a regular file.",
-          );
-          return;
-        }
+        isFile = (await stat(selectedPath)).isFile();
       } catch {
-        writeRetryableSelectionError(
-          response,
-          "WORKSPACE_GRANT_SELECTION_INVALID",
-          "Selected file is unavailable.",
-        );
-        return;
+        throw retryableSelectionError("WORKSPACE_GRANT_SELECTION_INVALID", "Selected file is unavailable.");
       }
 
+      if (!isFile) {
+        throw retryableSelectionError("WORKSPACE_GRANT_SELECTION_INVALID", "Selected path is not a regular file.");
+      }
       if (selectedPath !== inspected.interaction.canonicalPath) {
-        writeRetryableSelectionError(
-          response,
+        throw retryableSelectionError(
           "WORKSPACE_GRANT_SELECTION_MISMATCH",
           "Selected file does not match the requested file.",
         );
-        return;
       }
 
       const result = this.interactionBroker.resolve(interactionId, {
@@ -179,28 +149,27 @@ export class InteractionRoutes {
         selectedPath,
       });
       if (result.status === "accepted" || result.status === "idempotent") {
-        writeJson(response, 200, {
+        return {
           interactionId,
           status: result.status,
-        });
-        return;
+        };
       }
       if (result.status === "gone") {
-        writeHttpError(response, {
+        throw new ApiException({
           status: 410,
           code: "INTERACTION_GONE",
           message: "Interaction expired or its run has ended.",
         });
-        return;
       }
-      writeHttpError(response, {
+      throw new ApiException({
         status: 409,
         code: "INTERACTION_RESPONSE_CONFLICT",
         message: "Interaction could not be resolved.",
       });
-    } catch {
+    } catch (error) {
       if (watcher.signal.aborted) return;
-      writeHttpError(response, {
+      if (error instanceof ApiException) throw error;
+      throw new ApiException({
         status: 500,
         code: "HOST_FILE_PICKER_FAILED",
         message: "Could not open the host file picker.",

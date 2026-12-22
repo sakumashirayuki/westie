@@ -5,7 +5,6 @@ import { z } from "zod";
 
 import {
   ConversationOpenService,
-  type OpenConversationError,
   type OpenWorkspaceRequest as WorkspaceRequest,
 } from "../application/conversation-open-service.js";
 import { GitRepositoryError } from "../application/git-project-service.js";
@@ -16,11 +15,7 @@ import type { HostDirectoryPicker } from "../infrastructure/host-file-picker.js"
 
 import { watchClientDisconnect } from "./client-disconnect.js";
 import {
-  writeFullAccessRequiresLoopback,
-  writeHttpError,
-  writeJson,
-  writeRetryableSelectionError,
-  writeUntrustedFullAccessOrigin,
+  ApiException, fullAccessRequiresLoopback, retryableSelectionError, untrustedFullAccessOrigin,
 } from "./http-response.js";
 import { ALLOWED_ORIGIN, FULL_ACCESS_AVAILABLE, WORKSPACE_SELECTION } from "./http.tokens.js";
 import { evaluateFullAccessRequest } from "./origin-policy.js";
@@ -83,15 +78,14 @@ export class WorkspaceProjectsRoutes {
     request: IncomingMessage,
     body: unknown,
     response: ServerResponse,
-  ): Promise<void> {
+  ) {
     const parsed = inspectSchema.safeParse(body);
     if (!parsed.success) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 422,
         code: "INVALID_REQUEST",
         message: "Request body does not match the schema.",
       });
-      return;
     }
     const { hostDirectoryPicker, projectInspection, selectionTokens } =
       this.selection ?? {};
@@ -100,12 +94,11 @@ export class WorkspaceProjectsRoutes {
       projectInspection === undefined ||
       selectionTokens === undefined
     ) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 501,
         code: "HOST_DIRECTORY_PICKER_UNAVAILABLE",
         message: "The host directory picker is unavailable.",
       });
-      return;
     }
 
     // 关闭页面、刷新或断网时中止目录选择器与随后的 Git 识别。
@@ -113,12 +106,10 @@ export class WorkspaceProjectsRoutes {
     try {
       const selection = await hostDirectoryPicker.pickDirectory(watcher.signal);
       if (selection.status === "cancelled") {
-        writeRetryableSelectionError(
-          response,
+        throw retryableSelectionError(
           "HOST_DIRECTORY_PICKER_CANCELLED",
           "Directory selection was cancelled.",
         );
-        return;
       }
       const identity = await projectInspection.inspectSelectedDirectory(
         selection.path,
@@ -129,7 +120,7 @@ export class WorkspaceProjectsRoutes {
         selectedPath: identity.selectedPath,
         checkout: identity.checkout,
       });
-      writeJson(response, 200, {
+      return {
         projectKey: identity.assignment?.projectKey ?? null,
         projectType: identity.checkout === null
           ? identity.assignment === null
@@ -144,27 +135,25 @@ export class WorkspaceProjectsRoutes {
         ...(identity.failureReason === null
           ? {}
           : { unavailableReason: identity.failureReason }),
-      });
+      };
     } catch (error) {
       if (watcher.signal.aborted) return;
+      if (error instanceof ApiException) throw error;
       if (error instanceof ProjectDirectoryUnavailableError) {
-        writeRetryableSelectionError(
-          response,
+        throw retryableSelectionError(
           "WORKSPACE_SELECTION_INVALID",
           "Selected directory is unavailable.",
         );
-        return;
       }
       if (error instanceof GitRepositoryError) {
-        writeHttpError(response, {
+        throw new ApiException({
           status: 503,
           code: "PROJECT_INSPECTION_UNAVAILABLE",
           message: error.message,
           retryable: true,
         });
-        return;
       }
-      writeHttpError(response, {
+      throw new ApiException({
         status: 500,
         code: "HOST_DIRECTORY_PICKER_FAILED",
         message: "Could not open the host directory picker.",
@@ -174,17 +163,20 @@ export class WorkspaceProjectsRoutes {
     }
   }
 
-  async openConversation(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const body = await readStrictJson(request, response, openSchema);
-    if (body === undefined) return;
+  async openConversation(request: IncomingMessage, response: ServerResponse) {
+    const parsed = await parseJsonRequest(request, openSchema, {
+      code: "INVALID_REQUEST",
+      message: "Request body does not match the schema.",
+    });
+    if (!parsed.ok) throw new ApiException(parsed.error);
+    const body = parsed.data;
     const service = this.openService;
     if (service === undefined) {
-      writeHttpError(response, {
+      throw new ApiException({
         status: 501,
         code: "WORKSPACE_SELECTION_UNAVAILABLE",
         message: "Opening a conversation is unavailable.",
       });
-      return;
     }
 
     // 与旧的选择接口一致：Full Access 要求可用且来源可信，再解析项目。
@@ -195,12 +187,10 @@ export class WorkspaceProjectsRoutes {
       this.allowedOrigin,
     );
     if (accessDecision === "requires_loopback") {
-      writeFullAccessRequiresLoopback(response);
-      return;
+      throw fullAccessRequiresLoopback();
     }
     if (accessDecision === "untrusted_origin") {
-      writeUntrustedFullAccessOrigin(response);
-      return;
+      throw untrustedFullAccessOrigin();
     }
     const openRequest = {
       executionMode: body.executionMode,
@@ -216,24 +206,22 @@ export class WorkspaceProjectsRoutes {
     try {
       const result = await service.open(openRequest, watcher.signal);
       if (result.kind === "conversation") {
-        writeJson(response, 201, result.conversation);
-        return;
+        return result.conversation;
       }
       if (result.kind === "in_progress") {
-        writeHttpError(response, {
+        throw new ApiException({
           status: 409,
           code: "WORKTREE_OPERATION_IN_PROGRESS",
           message: "该 worktree 正在创建中，请稍后查询结果。",
           retryable: true,
         });
-        return;
       }
-      writeJson(response, 500, {
-        error: {
-          code: "WORKTREE_NEEDS_INSPECTION",
-          message: "worktree 创建没有完成，请检查目标目录与分支。",
-          retryable: false,
-        },
+      throw new ApiException({
+        status: 500,
+        code: "WORKTREE_NEEDS_INSPECTION",
+        message: "worktree 创建没有完成，请检查目标目录与分支。",
+        retryable: false,
+      }, {
         operation: {
           operationId: result.operationId,
           status: result.status,
@@ -244,17 +232,7 @@ export class WorkspaceProjectsRoutes {
       });
     } catch (error) {
       if (watcher.signal.aborted) return;
-      const openError = error as OpenConversationError;
-      const status = typeof openError?.status === "number"
-        ? openError.status
-        : undefined;
-      if (status === undefined) throw error;
-      writeHttpError(response, {
-        status,
-        code: openError.code,
-        message: openError.message,
-        ...(openError.retryable ? { retryable: true } : {}),
-      });
+      throw error;
     } finally {
       watcher.release();
     }
@@ -289,20 +267,4 @@ function withBaseRefKind(
     ...workspace,
     baseRefKind: workspace.baseRefKind ?? "local",
   };
-}
-
-async function readStrictJson<T>(
-  request: IncomingMessage,
-  response: ServerResponse,
-  schema: z.ZodType<T>,
-): Promise<T | undefined> {
-  const parsed = await parseJsonRequest(request, schema, {
-    code: "INVALID_REQUEST",
-    message: "Request body does not match the schema.",
-  });
-  if (!parsed.ok) {
-    writeHttpError(response, parsed.error);
-    return undefined;
-  }
-  return parsed.data;
 }

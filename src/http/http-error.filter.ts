@@ -5,13 +5,16 @@ import {
   type ArgumentsHost, type ExceptionFilter,
 } from "@nestjs/common";
 
+import { OpenConversationError } from "../application/conversation-open-service.js";
 import {
   InvalidConversationListRequestError, InvalidConversationTitleError,
 } from "../application/conversation-service.js";
 import { ConversationWorkspaceSharedError } from "../domain/conversation.js";
 
 import { writeConversationError } from "./conversation-errors.js";
-import { writeHttpError, writeInternalError, writeNotFound } from "./http-response.js";
+import {
+  ApiException, MethodNotAllowed, writeHttpError, writeInternalError, writeJson, writeNotFound,
+} from "./http-response.js";
 import { serveSpaEntry, serveStaticFile } from "./static-files.js";
 
 @Catch()
@@ -25,6 +28,11 @@ export class HttpErrorFilter implements ExceptionFilter {
       response.end();
       return;
     }
+    if (error instanceof ApiException) {
+      if (error instanceof MethodNotAllowed) response.setHeader("Allow", error.allow);
+      writeJson(response, error.getStatus(), error.getResponse());
+      return;
+    }
     if (error instanceof ForbiddenException) {
       writeHttpError(response, { status: 403, code: "UNTRUSTED_ORIGIN", message: error.message });
       return;
@@ -32,6 +40,15 @@ export class HttpErrorFilter implements ExceptionFilter {
     if (error instanceof InvalidConversationListRequestError ||
         error instanceof InvalidConversationTitleError) {
       writeHttpError(response, { status: 422, code: "INVALID_REQUEST", message: error.message });
+      return;
+    }
+    if (error instanceof OpenConversationError) {
+      writeHttpError(response, {
+        status: error.status,
+        code: error.code,
+        message: error.message,
+        retryable: error.retryable || undefined,
+      });
       return;
     }
     if (error instanceof ConversationWorkspaceSharedError) {
