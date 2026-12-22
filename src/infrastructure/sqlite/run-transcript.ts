@@ -106,7 +106,10 @@ export function finishToolBatch(
   runId: string,
   messages: readonly TranscriptMessage[],
 ): readonly TranscriptMessage[] {
-  const batch = messages.length > 0 ? messages : readPendingToolBatch(database, runId);
+  let batch = messages;
+  if (messages.length === 0) {
+    batch = readPendingToolBatch(database, runId);
+  }
   database.prepare("DELETE FROM pending_tool_results WHERE run_id = ?").run(runId);
   return batch;
 }

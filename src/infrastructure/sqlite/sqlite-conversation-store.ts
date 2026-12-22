@@ -1113,11 +1113,17 @@ export class SQLiteConversationStore implements ConversationStore {
       this.assertActiveRun(conversationId, turnId, runId);
       const now = new Date().toISOString();
 
-      const pending = outcome.pendingToolResult;
-      const finishesBatch = status !== "running" || messages.some((message) => message.role === "tool");
-      const suffix = finishesBatch ? finishToolBatch(this.database, runId, messages) : messages;
-      const nextSeq = writeRunMessages(this.database, conversationId, runId, suffix);
-      const pendingBytes = pending === undefined ? 0 : savePendingToolResult(this.database, runId, pending);
+      let messagesToWrite = messages;
+      if (status !== "running" || messages.some((message) => message.role === "tool")) {
+        // 工具批次完成或 Run 结束时，清理暂存结果并确定要写入的消息。
+        messagesToWrite = finishToolBatch(this.database, runId, messages);
+      }
+      const nextSeq = writeRunMessages(this.database, conversationId, runId, messagesToWrite);
+
+      let pendingBytes = 0;
+      if (outcome.pendingToolResult !== undefined) {
+        pendingBytes = savePendingToolResult(this.database, runId, outcome.pendingToolResult);
+      }
       const stats = runTranscriptStats(this.database, conversationId, turnId, runId);
       if (stats.bytes + pendingBytes > MAX_SQLITE_RUN_TRANSCRIPT_BYTES) {
         throw new Error(
