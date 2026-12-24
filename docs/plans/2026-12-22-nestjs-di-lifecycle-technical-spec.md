@@ -2,25 +2,33 @@
 
 2026-12-22 · 基线 `67ad64e` · [第一阶段方案](2026-12-17-nestjs-server-migration-technical-spec.md) · [PR #14](https://github.com/sakumashirayuki/westie/pull/14)
 
-本次重构将业务服务的创建、共享和启停交给 NestJS。业务类保留普通 TypeScript 构造函数。HTTP 层删除七个 Route 类，Controller 和 SSE handler 直接调用应用服务。
+NestJS 统一管理应用服务的创建、共享和启停。HTTP 层删除七个 Route 类，保留三个处理长连接的 SSE handler。
+
+除职责迁移外，本次还补全启停失败时的资源清理，并修复两处竞态。文件授权提交前检查客户端是否断连（§4.1），启动 Run 前检查服务是否正在关闭（§5.3）。
 
 ## 1. 当前实现
 
 ### 1.1 服务装配与共享
 
-[`server-bootstrap.ts`](../../src/server-bootstrap.ts) 手动创建数据库、运行时、会话服务、Run 服务和飞书桥，再通过 [`HttpModule.register()`](../../src/http/http.module.ts) 的 `useValue` 交给 Nest。Nest 已负责 HTTP 路由、Controller、Guard、Pipe、Filter 和 HTTP 层依赖注入。
+[`server-bootstrap.ts`](../../src/server-bootstrap.ts) 手工创建服务，用 [`HttpModule.register()`](../../src/http/http.module.ts) 的 `useValue` 将 HTTP 所需实例交给 Nest。当前的装配关系如下，箭头表示传入现成的依赖。
+
+```text
+server-bootstrap.ts
+  ├─→ createAgentHttp → HttpModule.register → Controller / Route
+  └─→ createLarkBridge → 飞书消息处理
+```
+
+Nest 负责 HTTP 路由、Controller、Guard、Pipe、Filter 和 HTTP 层依赖注入。
+
+[新建会话](../../web/src/hooks/useProjectOpen.ts)时，用户选中 Git 目录后，网页用返回的 `selectionToken` 并行查询分支和 worktree。用户可以直接关闭弹窗，只有提交后才创建会话。从侧栏已登记项目进入时，网页直接用 `projectKey` 查询。
 
 网页发消息时，`runs:stream` 通过 RunRegistry 启动 ConversationRunService，后者在 SQLite 创建 Run、加载工作区工具并调用模型。网页通过 SSE 接收事件。飞书也能开轮，两端运行中追加的消息（steering）进入同一个 RunSteeringQueue。
 
-每个应用实例内需要共享以下对象。
+以下行为依赖同一应用内的共享实例。
 
-| 对象 | 使用方 / 作用 |
-| --- | --- |
-| ConversationService、ConversationStore | HTTP、飞书、会话打开和 Run 使用同一会话数据 |
-| RunRegistry、RunSteeringQueue | 网页能查看和取消飞书启动的 Run，两端都能追加消息 |
-| ConversationArchiveGate | 会话服务和 Run 服务通过同一实例保证归档与开轮互斥 |
-| InMemoryInteractionBroker、两类 grant store | 工具执行与 HTTP 审批共享待处理交互和授权 |
-| 模型、workspace runtime | Run 与回传草稿复用模型和预算配置，工作区工具复用 runtime 缓存 |
+- HTTP 和飞书共用会话服务、存储与 RunRegistry，网页可以查看和取消飞书启动的 Run。
+- 会话和 Run 服务共用 ConversationArchiveGate，保证归档与开轮互斥。
+- 工具执行和 HTTP 审批共用 InMemoryInteractionBroker 和两类授权存储。
 
 ### 1.2 启停与资源归属
 
@@ -28,6 +36,7 @@
 
 - 启动时，宿主迁移 SQLite、恢复 worktree 和中断 Run，初始化持久进程管理器，创建业务服务和飞书桥，再初始化 Nest、启动飞书、监听 HTTP。
 - 关闭时，宿主停止接收连接，依次处理飞书入站、Run 取消、飞书出站、残余连接，再关闭 Nest、持久进程、SQLite 和 MCP。
+- [现有清理逻辑](../../src/server-bootstrap.ts) 用连续的 `.finally()` 保证 Nest、持久进程管理器或数据库关闭失败后仍继续清理。启动失败时，宿主尝试释放已取得的资源，记录清理错误并抛回原启动错误。
 
 [`server.ts`](../../src/server.ts) 用 Nest 的 NodeRouter 创建实际监听的 HTTP Server。NodeAdapter 的内部 Server 从未监听，`app.close()` 只负责后者。
 
@@ -35,9 +44,10 @@
 
 | 当前问题 | 目标做法与取舍 |
 | --- | --- |
-| bootstrap 逐层传参，HTTP 与飞书靠手工传递共享实例 | 每个共享 Provider 只在所属模块注册一次，通过 imports/exports 共享。业务类用 `useFactory` 保留现有 options 和独立测试，模块负责参数映射 |
+| bootstrap 手工传递实例，服务依赖和配置混在同一个 options 里 | 共享 Provider 在所属模块注册一次。服务通过构造函数声明依赖，模块导出供其他模块使用的 Provider |
 | 业务装配与启停交错，飞书桥构造时就清理数据、创建定时器和 SDK client | 两个生命周期 Provider 分别负责基础设施和应用启停。Nest 创建失败时宿主拿不到 app，因此宿主与钩子共用一份清理记录 |
-| Controller 经六个 JSON Route 转发，业务判断散落在 Route 和 SSE 中 | 将目录选择并入 ConversationOpenService（下称 OpenService），新增 Run 控制与文件授权服务。HTTP 保留校验、响应和连接管理 |
+| 目录选择写在 HTTP Route 中，项目查询和会话创建混在 ConversationOpenService 中 | WorkspaceService 负责选目录和查项目。ConversationOpenService 负责打开会话和检查 worktree 创建操作 |
+| Controller 经六个 JSON Route 转发，业务判断散落在 Route 和 SSE 中 | 新增 Run 控制与文件授权服务。HTTP 保留校验、响应和连接管理 |
 
 模块划分参考 Nest [Modules](https://docs.nestjs.com/modules)、[Custom providers](https://docs.nestjs.com/fundamentals/custom-providers) 和 Vendure [ServiceModule](https://github.com/vendure-ecommerce/vendure/blob/master/packages/core/src/service/service.module.ts) 的业务与 API 分离方式。资源工厂和释放参考 [TypeOrmCoreModule](https://github.com/nestjs/typeorm/blob/master/lib/typeorm-core.module.ts)，沿用 `node:sqlite` 和项目迁移机制。
 
@@ -45,162 +55,309 @@
 
 ### 3.1 模块划分
 
-模块都在同一后端进程中，箭头表示 Nest 的 imports 关系。
+所有模块都在同一后端进程中。宿主调用 `AppModule.register(config, options, cleanup)`。AppModule 通过 `ServerContextModule.forRoot` 注册这三个宿主输入，并直接导入图中的五个模块。仅 HttpModule 为已有模块。
+
+**箭头指向直接导入的模块。** 组间箭头代表组内每个模块的共同依赖。HTTP 和飞书都导入 RunModule、ConversationModule，这四个模块都导入 InfrastructureModule。
 
 ```mermaid
-flowchart TD
-  App["新增 AppModule"] --> Context["新增 ServerContextModule.forRoot"]
-  App --> Infra["新增 InfrastructureModule"]
-  App --> Conv["新增 ConversationModule"]
-  App --> Run["新增 RunModule"]
-  App --> Lark["新增 LarkModule"]
-  App --> HTTP["修改 HttpModule"]
-  HTTP --> Infra
-  HTTP --> Conv
-  HTTP --> Run
-  HTTP --> Lark
-  Lark --> Infra
-  Lark --> Conv
-  Lark --> Run
-  Run --> Infra
-  Run --> Conv
-  Conv --> Infra
-  classDef added fill:#e6f4ea,stroke:#348555,color:#163d25
-  classDef changed fill:#e8f0fe,stroke:#4169a1,color:#17385f
-  class App,Context,Infra,Conv,Run,Lark added
-  class HTTP changed
+flowchart LR
+  subgraph Channels["接入层"]
+    direction TB
+    HTTP["HttpModule<br/>路由与 SSE"] -->|绑定查询| Lark["LarkModule<br/>飞书桥与绑定"]
+  end
+  subgraph Services["应用层"]
+    direction TB
+    Run["RunModule<br/>Run 执行、控制与审批"] -->|归档控制与记忆| Conv["ConversationModule<br/>会话与工作区"]
+  end
+  Infra["InfrastructureModule<br/>SQLite · 模型 · MCP"]
+  Channels --> Services
+  Services --> Infra
+  Channels --> Infra
+  style Channels fill:#eff6ff,stroke:#93b7e6,color:#194376
+  style Services fill:#effaf5,stroke:#86c9ac,color:#175844
+  classDef channel fill:#fff,stroke:#4677b5,color:#194376
+  classDef service fill:#fff,stroke:#339273,color:#175844
+  class HTTP,Lark channel
+  class Run,Conv service
+  style Infra fill:#f1f3f7,stroke:#75849a,color:#263650
 ```
 
-| Module | Provider / 职责 | exports |
+| Module | 内部职责与私有 Provider | 对外导出 |
 | --- | --- | --- |
-| ServerContextModule | 宿主配置、启动选项、ServerResourceCleanup，唯一的 global 模块 | SERVER_CONFIG、SERVER_OPTIONS、ServerResourceCleanup |
-| InfrastructureModule | SQLite/stores、grants、模型、MCP、runtime、两类 picker、InfrastructureLifecycle | 基础能力及 SUPPORTS_IMAGE_INPUT，Lifecycle 保持私有 |
-| ConversationModule | ProjectServices、archive gate、ContextBudget、会话服务、OpenService、MemoryRuntime | ConversationService、OpenService、gate、MEMORY_RUNTIME |
-| RunModule | broker、audit sink、executor、queue、RunService、Registry、两个新增应用服务 | broker、queue、Registry、两个新增服务 |
-| LarkModule | 一份 LarkBridge，绑定视图和绑定 store 从桥取得 | LARK_BRIDGE、LARK_BINDING、LarkBindingStore |
+| ServerContextModule | 注册宿主输入，唯一的全局模块 | SERVER_CONFIG、SERVER_OPTIONS、ServerResourceCleanup |
+| InfrastructureModule | InfrastructureLifecycle 管理基础设施启停 | 数据库、存储、授权、模型、MCP、工作区 runtime、两类 picker、SUPPORTS_IMAGE_INPUT |
+| ConversationModule | 组装 ProjectServices 和回传草稿的 ContextBudget | ConversationService、WorkspaceService、ConversationOpenService、ConversationArchiveGate、MEMORY_RUNTIME |
+| RunModule | audit sink、executor、RunExecutionService、RUN_OPTIONS | INTERACTION_BROKER、RunSteeringQueue、RunRegistry、RunControlService、WorkspaceGrantInteractionService |
+| LarkModule | 创建一份飞书桥 | LARK_BRIDGE、LARK_BINDING、LarkBindingStore |
 | HttpModule | Controller、三个 SSE handler、ConversationRunAccess、HTTP 配置 | 无 |
-| AppModule | 组合模块，注册 ApplicationLifecycle | 无 |
+| AppModule | 组合模块并注册 ApplicationLifecycle | 无 |
 
-宿主调用 `AppModule.register(config, options, cleanup)`，每个 app 只调用一次 `ServerContextModule.forRoot`。配置、选项和清理记录用 `useValue` 注册，仅在该 app 内共享。
+默认单例在每个 app 内共享。工作区 runtime 复用缓存，AbortController、事件日志和子 Agent coordinator 仍按 Run 创建。
 
-### 3.2 Provider 与 token
+### 3.2 Provider 注册方式
 
-例如 RunModule 注入 `CONVERSATION_STORE` 时，得到 InfrastructureModule 创建的 SQLiteConversationStore。类直接作注入标识（token），接口用共享的 Symbol。跨模块 token 定义在 `src/nest/tokens.ts`，HTTP 专用 token 留在 `http.tokens.ts`。
+原 `ConversationRunService` 更名为 `RunExecutionService`。Nest 将 RunExecutionService 注入 RunRegistry，HTTP 和飞书共享 RunModule 导出的 RunRegistry。
 
-- 业务服务使用默认单例作用域。AbortController、事件日志和子 Agent coordinator 仍按 Run 创建。
-- [`tsconfig.json`](../../tsconfig.json) 未启用 `emitDecoratorMetadata`。Controller 用 `@Controller`，生命周期适配器用 `@Injectable`，构造参数显式写 `@Inject`，工厂写 `inject` 数组。
-- [ProjectServices](../../src/application/project-services.ts) 先提供项目能力供 ConversationService 使用，再由 `createOpenService(conversationService)` 创建 OpenService。目录选择、查询与打开会话复用 ProjectServices 中的项目识别和选择令牌存储，删除 `WORKSPACE_SELECTION`。
-- LarkBridge 工厂只组装对象。`LARK_BINDING` 用 `useExisting: LARK_BRIDGE`，LarkBindingStore 工厂返回 `bridge.bindingStore`，关闭飞书时仍可查询绑定。
+| 注册方式 | 使用场景 | 本次用途 |
+| --- | --- | --- |
+| 直接注册类 | Nest 解析构造参数并实例化 | 应用服务、RunRegistry、生命周期适配器 |
+| `useFactory` | 创建资源、调用已有工厂或组合配置与回调，依赖列在 `inject` 中 | SQLite、模型、MCP、runtime、ProjectServices、Run 配置和飞书桥 |
+| `useValue` | 直接使用宿主提供的值 | 配置、启动选项和 ServerResourceCleanup |
 
-| 配置 / token | 来源、必填性与含义 |
-| --- | --- |
-| SERVER_CONFIG | 宿主 loadAgentServerConfig 的必填结果，保持现有校验和默认值 |
-| SERVER_OPTIONS | 宿主可选输入，默认 `{}`，字段见下表 |
-| SQLITE_DATABASE / CONVERSATION_STORE | Infrastructure 必填输出，分别是迁移就绪的数据库与会话存储 |
-| LLM_PROVIDER / PROJECT_SERVICES / MEMORY_RUNTIME | 必填的现有模型、项目能力、记忆运行时 |
-| INTERACTION_BROKER | RunModule 必填输出，共享审批状态 |
-| HOST_DIRECTORY_PICKER / HOST_FILE_PICKER | 生产必填。目录选择器用工厂接受宿主覆盖，文件选择器用 `useClass: MacOsHostFilePicker`。测试可提供 `undefined` 验证 501 |
-| LARK_BRIDGE / LARK_BINDING | 必填，分别供生命周期和 HTTP 使用 |
-| ALLOWED_ORIGIN / FULL_ACCESS_AVAILABLE | HttpModule 由配置提供 allowedOrigin（可缺省）和 isLoopbackBindHost(host)（必填） |
-| SUPPORTS_IMAGE_INPUT | 必填，取 `resolveSupportsImageInput(provider)` 的结果，供会话详情与开轮校验共用 |
-| MCP_CONFIG | 生产必填，HttpModule 提供 `{ homeDir: homedir(), probe: probeMcpServer }` |
+在 [`tsconfig.json`](../../tsconfig.json) 中开启 `emitDecoratorMetadata`，保留 `experimentalDecorators` 和 [服务入口](../../src/server.ts) 的 `reflect-metadata` 导入。应用服务和生命周期适配器标记 `@Injectable()`，Controller 保留 `@Controller()`。
 
-| 启动选项 | 必填性 / 默认值与用途 |
-| --- | --- |
-| port | 可选，默认 config.port，传 `0` 时由系统分配端口 |
-| hostDirectoryPicker | 可选，默认 MacOsHostDirectoryPicker |
-| sandboxRunnerFactory | 可选，默认现有 executionMode 对应实现 |
-| gitExecutable | 可选，默认 PATH 中的 git |
-| worktreeRoot | 可选，默认 `~/.westie/worktrees` |
-| serviceLauncher | 可选，默认 MacOsServiceSandboxLauncher |
-
-### 3.3 以 RunRegistry 为例
-
-将 [server-bootstrap.ts](../../src/server-bootstrap.ts) 中的实例创建移到 RunModule 的 providers，导出 RunRegistry，删除 [HttpModule](../../src/http/http.module.ts) 中的 `{ provide: RunRegistry, useValue: options.registry }`。
+以 [ConversationRunAccess](../../src/http/conversation-run-access.ts) 为例，Nest 从构造参数的类型元数据中取得按值导入的 `ConversationService`。两个配置值仍用 `@Inject` 指定注入标识（token）。
 
 ```diff
--    const runRegistry = new RunRegistry({
--      runService: conversationRunService,
--    });
-+    {
-+      provide: RunRegistry,
-+      inject: [ConversationRunService],
-+      useFactory: (runService: ConversationRunService) =>
-+        new RunRegistry({ runService }),
-+    },
+-    @Inject(ConversationService) private readonly conversations: ConversationService,
++    private readonly conversations: ConversationService,
+     @Inject(ALLOWED_ORIGIN) private readonly allowedOrigin: string | undefined,
+     @Inject(FULL_ACCESS_AVAILABLE) private readonly fullAccessAvailable: boolean,
 ```
 
-会话工厂和 RunService 工厂注入同一份 gate、模型与预算配置。前者为回传草稿注入 ContextBudget，后者保留 runtime、executor 和现有的指令、Stop Hook、技能、附件、记忆、MCP、steering 回调。
+接口、联合类型和配置值保留 `@Inject(token)`。共享 Symbol 定义在 `src/nest/tokens.ts`，HTTP 专用 token 留在 `http.tokens.ts`。
+
+- WorkspaceService 和 ConversationOpenService 注入同一份 `CONVERSATION_STORE` 和 `PROJECT_SERVICES`，共用 GitProjectService、ProjectInspection 和 SelectionTokenStore。前者另注入目录选择器，后者另注入 ConversationService 和 `WORKSPACE_RUNTIME_PROVIDER`。
+- ConversationService 和 RunExecutionService 共享 store、归档门闩、模型与预算配置。前者另注入项目能力、工具授权存储和 ContextBudget，后者另注入 runtime、executor 和 `RUN_OPTIONS`。
+
+宿主配置和启动选项分别注册为 `SERVER_CONFIG`、`SERVER_OPTIONS`，沿用 [StartAgentServerOptions](../../src/server-bootstrap.ts) 的默认值和覆盖规则。
+
+| 模块 | 装配规则 |
+| --- | --- |
+| InfrastructureModule | 数据库迁移完成后再提供 `SQLITE_DATABASE` 和 `CONVERSATION_STORE`。由 `LLM_PROVIDER` 推导 `SUPPORTS_IMAGE_INPUT`，供会话详情和开轮校验共用。`HOST_DIRECTORY_PICKER` 支持宿主覆盖，`HOST_FILE_PICKER` 使用 MacOsHostFilePicker |
+| ConversationModule | `PROJECT_SERVICES` 和 `MEMORY_RUNTIME` 复用现有工厂 |
+| RunModule | `RUN_OPTIONS` 只保留预算参数和[现有回调](../../src/server-bootstrap.ts)。`INTERACTION_BROKER` 由工具执行和审批共用 |
+| LarkModule | `LARK_BINDING` 通过 `useExisting: LARK_BRIDGE` 复用同一实例。LarkBindingStore 取自 `bridge.bindingStore`，禁用飞书时仍可查绑定 |
+| HttpModule | 保留 `ALLOWED_ORIGIN`、`FULL_ACCESS_AVAILABLE` 和 `MCP_CONFIG` 的[现有取值](../../src/server-bootstrap.ts) |
+
+### 3.3 RunRegistry 的构造函数改造
+
+[RunRegistry](../../src/application/run-registry.ts) 只调用 `startRun`。将 `RunRegistryDeps["runService"]` 提取为 `RunStarter` 接口，用于构造参数和 `#runService` 字段，保留必传的取消信号。生产用 `@Inject(RunExecutionService)` 指定实现，单测只需提供 `startRun`。
+
+```diff
++@Injectable()
+ export class RunRegistry {
+@@
+-  constructor(deps: RunRegistryDeps) {
+-    this.#runService = deps.runService;
+-    this.#retentionMs = deps.retentionMs ?? 60_000;
+-    this.#now = deps.now ?? (() => Date.now());
+-    this.#eventLogMaxBytes = deps.eventLogMaxBytes;
++  constructor(
++    @Inject(RunExecutionService) runService: RunStarter,
++    @Optional() @Inject(RUN_REGISTRY_OPTIONS) options: RunRegistryOptions = {},
++  ) {
++    this.#runService = runService;
++    this.#retentionMs = options.retentionMs ?? 60_000;
++    this.#now = options.now ?? (() => Date.now());
++    this.#eventLogMaxBytes = options.eventLogMaxBytes;
+   }
+```
+
+将 `eventLogMaxBytes` 并入 `RunRegistryOptions`，删除 `RunRegistryDeps`。Nest 也会解析带默认值的参数，`@Optional()` 允许生产省略配置，日志容量沿用 [RunEventLog](../../src/application/run-event-log.ts) 的默认值。单测仍可直接构造 `new RunRegistry(fakeRunExecutionService, { retentionMs: 100 })`。
 
 ## 4. HTTP 与应用服务分工
 
-### 4.1 职责迁移
+### 4.1 HTTP 入口与职责迁移
 
-以取消 Run 为例，`RunController` 校验来源和会话访问权限，再调用 `control.cancel(conversation, runId)`。应用服务检查 Run 归属和状态，发起取消。Controller 返回 `202 { runId, status: "cancelling" }`。
+以取消 Run 为例，RunController 校验来源和会话访问权限，调用 `RunControlService.cancel(conversation, runId)`。服务检查归属和状态并发起取消，Controller 返回 `202 { runId, status: "cancelling" }`。
 
-| 当前组件 | 目标处理 |
-| --- | --- |
-| [WorkspaceProjectsRoutes](../../src/http/workspace-projects-route.ts) | 删除。Controller 保留 schema、来源检查、断连和响应映射，选择目录交给 OpenService.selectWorkspace |
-| [ProjectWorkspaceRoutes](../../src/http/project-workspace-routes.ts) | 删除。Controller 校验 projectKey 与 selectionToken 二选一，调用 OpenService.describeProject，按 branches/worktrees 裁剪结果，普通目录保留空列表 |
-| [RunCancelRoute](../../src/http/conversation-run-cancel-route.ts)、[SubAgentCancelRoute](../../src/http/conversation-sub-agent-cancel-route.ts)、[RunSteerRoute](../../src/http/conversation-run-steer-route.ts) | 删除。ConversationRunControlService 承接取消、子 Run 取消和 steering |
-| [InteractionRoutes](../../src/http/interaction-routes.ts) | 删除。普通 respond 直接调用 broker.resolve，选择文件授权交给 WorkspaceGrantInteractionService |
-| [AttachmentRoute](../../src/http/conversation-attachment-route.ts) | 删除。ConversationController 直接调用 store.readAttachment，保留归属检查及二进制 headers |
-| [RunSseRoute](../../src/http/conversation-run-sse-route.ts)、[RunEventsRoute](../../src/http/conversation-run-events-route.ts) | 改为 handler。控制服务判断开轮与历史状态，handler 负责 SSE 响应头、订阅、背压和断连 |
-| [RunActivityRoute](../../src/http/run-activity-route.ts) | 改名 handler，继续使用 Registry 活动事件 API |
-| [ConversationRunAccess](../../src/http/conversation-run-access.ts) | 保留 HTTP 访问检查，返回已读取 ConversationView，findRunStatus 移入控制服务 |
+删除以下七个 Route 类。Controller 负责请求校验，只向服务传递业务参数和可选的 `AbortSignal`。新增业务错误携带 `code` 和可选的 `reason`，由 [HTTP 层](../../src/http/http-error.filter.ts) 映射状态码和文案。
 
-应用服务只接收业务参数和可选的 AbortSignal。普通 JSON 由 Nest 序列化，固定状态用 `@HttpCode`，动态状态和断连监听用 `@Res({ passthrough: true })`。SSE 和附件用 `@Res()`。
+| 原 Route | 接管入口 | 调用对象 |
+| --- | --- | --- |
+| [WorkspaceProjectsRoutes](../../src/http/workspace-projects-route.ts)、[ProjectWorkspaceRoutes](../../src/http/project-workspace-routes.ts) | [WorkspaceController](../../src/http/workspace.controller.ts) | 选目录和查项目调用 WorkspaceService，打开会话和查询创建操作调用 ConversationOpenService |
+| [RunCancelRoute](../../src/http/conversation-run-cancel-route.ts)、[SubAgentCancelRoute](../../src/http/conversation-sub-agent-cancel-route.ts)、[RunSteerRoute](../../src/http/conversation-run-steer-route.ts) | RunController | RunControlService |
+| [InteractionRoutes](../../src/http/interaction-routes.ts) | InteractionController | 普通响应调用 `broker.resolve`，文件授权调用 WorkspaceGrantInteractionService |
+| [AttachmentRoute](../../src/http/conversation-attachment-route.ts) | ConversationController | 直接调用 `store.readAttachment`，保留归属检查及二进制响应头 |
 
-### 4.2 应用接口
+普通 JSON 由 Nest 序列化，附件和 SSE 用 `@Res()` 直接写响应。三个 SSE handler 负责响应头、订阅、背压和断连。
 
-RunRegistry 已依赖 ConversationRunService，故由独立的 ConversationRunControlService（`control`）组合 Registry、store 和 queue。WorkspaceGrantInteractionService（`grants`）负责选择文件和路径校验，broker 专注审批状态。
+| 用户操作 | 原 Route → 目标 handler | 事件来源 |
+| --- | --- | --- |
+| 发消息 | [RunSseRoute](../../src/http/conversation-run-sse-route.ts) → RunStreamHandler | `RunControlService.start` 返回 runId 后，从头订阅该 Run 的事件 |
+| 刷新、重连或切回会话 | [RunEventsRoute](../../src/http/conversation-run-events-route.ts) → RunEventsHandler | `RunControlService.inspectReplay` 通过后，按游标续传或获取快照，再接收实时事件 |
+| 查看侧栏 | [RunActivityRoute](../../src/http/run-activity-route.ts) → RunActivityHandler | 先发送 Registry 的活跃 Run 快照，再推送各会话的 `run.state` |
+
+**断连处理的职责迁移。** SSE 断连仍只取消订阅，Run 继续执行。选目录和文件授权的断连监听从 Route 移到 Controller，由 Controller 将[断连信号](../../src/http/client-disconnect.ts)传给服务，在 `finally` 中释放监听。WorkspaceService 沿用原逻辑，将信号传给目录选择器和 Git，签发令牌前再次检查信号。
+
+**新增断连检查。** 当前实现中，用户选完文件后若在 [realpath/stat](../../src/http/interaction-routes.ts) 等待期间断连，路径校验通过后仍可能提交批准。改造后，WorkspaceGrantInteractionService 在提交前执行 `signal?.throwIfAborted()`，通过后立即同步调用 `broker.resolve`。已提交的结果保留。
+
+### 4.2 应用服务接口
+
+#### WorkspaceService
 
 ```ts
-await control.start(conversation, { input: "解释这个仓库", maxSteps: 8 });
-// { runId: "run-1" }
-control.steer(conversation, { runId: "run-1", input: "先解释，再修改" });
-// { runId: "run-1", seq: 0, status: "queued" }
-await grants.selectFile("interaction-1", signal);
-// { interactionId: "interaction-1", status: "accepted" }
+type DirectoryIdentity = Awaited<ReturnType<ProjectInspection["inspectSelectedDirectory"]>>;
+
+declare class WorkspaceService {
+  selectWorkspace(signal?: AbortSignal): Promise<{ identity: DirectoryIdentity; selectionToken: string }>;
+  describeProject(target: ProjectQueryTarget, signal?: AbortSignal): Promise<ProjectDescription | null>;
+}
 ```
 
-| 方法 | 输入来源 / 必填性 | 结果与责任 |
-| --- | --- | --- |
-| OpenService.selectWorkspace(signal?) | 可选 HTTP watcher signal，注入共享 picker/ProjectInspection/SelectionTokenStore | 返回 `{ identity, selectionToken }`，缺 picker 返回能力不可用错误 |
-| control.assertSteeringAvailable() | 无参数，检查测试中可能缺省的 store/queue | 保持读取 body 前的 501 次序 |
-| control.start(conversation, command) | 会话与命令必填，字段见下表 | 校验通过后调用 Registry.start，返回 `Promise<{ runId: string }>` |
-| control.cancel(conversation, runId) | 会话与路径 ID 必填 | `{ runId, status: "cancelling" }`，区分缺失、不活跃、已结束 |
-| control.cancelChild(conversation, parentRunId, childRunId) | 会话与两个路径 ID 必填 | `{ runId, status }`，优先 Registry.cancelChild，缺失时查持久历史 |
-| control.steer(conversation, command) | 必填 runId、trim 后 input | 检查归档、活动 Run 和 ID，再 enqueue，活动状态读取至入队之间无 await |
-| control.inspectReplay(conversation, runId) | 会话与路径 ID 必填 | Registry 有记录时由 handler 选择快照或增量订阅，缺记录时按历史区分 404、410 不可回放或已结束 |
-| grants.selectFile(interactionId, signal?) | 路径 ID 必填，watcher signal 可选 | inspect → picker → realpath/stat → 路径匹配 → broker.resolve，结果沿用 accepted/idempotent |
+选目录只做[项目识别](../../src/application/project-inspection.ts)并签发令牌。令牌绑定本次选择的真实路径，可并行查询分支和 worktree。查询不消费令牌，普通目录返回 `null`。
 
-访问检查返回的 ConversationView 作为 `conversation` 传入，会话 ID 只取自该对象。`command` 定义在应用层，HTTP 传入通过 schema 校验的字段。
+#### ConversationOpenService
 
-| start command 字段 | 来源 / 必填性 / 默认值 | 语义 |
-| --- | --- | --- |
-| input | HTTP schema trim 后的 string，必填 | 无附件时须非空的用户输入 |
-| maxSteps | HTTP body，可选 number | 缺省使用 RunService 现有默认值 |
-| idempotencyKey | HTTP body，可选 string，有附件时必填 | 原值传入，在当前会话内查询已接受的 Run |
-| attachments | HTTP body，可选数组，无默认数组 | 每项为 name、mediaType、data，经过 validateAttachments 后交给 Registry |
-| attachments[].name | 必填 string | 文件名 |
-| attachments[].mediaType | 必填 string | 声明的图片 MIME 类型，与内容一同校验 |
-| attachments[].data | 必填 string | Base64 编码的图片数据 |
+```ts
+declare class ConversationOpenService {
+  open(request: OpenConversationRequest, signal?: AbortSignal): Promise<OpenConversationResult>;
+  inspectOperation(operationId: string): Promise<WorktreeOperationView | undefined>;
+}
+```
 
-新增业务错误包含 `code` 和可选的 `reason`，如 `RUN_NOT_ACTIVE` 的 `inactive` 或 `ended`。HTTP 负责映射状态码和文案，沿用已有的幂等、附件、队列异常及 OpenConversationError。
+沿用[现有请求和结果类型](../../src/application/conversation-open-service.ts)。`open` 重新校验项目和工作目录，按需创建 worktree，仅在返回 `kind: "conversation"` 时消费本次令牌。创建响应丢失时，`inspectOperation` 读取操作日志，必要时核对 Git 登记。
 
-### 4.3 关闭与断连
+#### RunControlService
 
-**关闭期间开轮。** 当 [cancelAll](../../src/application/run-registry.ts) 开始取消会话 A 时，会话 B 的请求可能仍在等目录探测或图片校验。此时 B 还没有 Run，停止监听无法阻止它稍后开轮。
+网页发消息时，调用顺序为 `RunControlService.start → RunRegistry.start → RunExecutionService.startRun`。RunControlService 协调 Registry、store 和 queue，执行服务无需反向依赖 Registry。
 
-RunModule 工厂给 `control` 传入 `isClosing: () => cleanup.isClosing`，与 HTTP 入口共用状态。`control.start` 在会话访问完成后、查幂等键前检查一次，若异步校验了附件则在校验后再检查。最后一次检查与 `Registry.start` 之间没有 `await`。若已开始关闭，应用服务抛出 `SERVER_SHUTTING_DOWN`，不创建 Run。连接可写时，HTTP 返回 503 和 `{ error: { code: "SERVER_SHUTTING_DOWN", message: "Agent service is shutting down." } }`，不发送 SSE 响应头。正常服务时幂等命中仍返回 `409 RUN_ALREADY_ACCEPTED` 和原 Run ID。
+```ts
+declare class RunControlService {
+  start(conversation: ConversationView, command: StartRunInput): Promise<{ runId: string }>;
+  cancel(conversation: ConversationView, runId: string): { runId: string; status: "cancelling" };
+  cancelChild(conversation: ConversationView, parentRunId: string, childRunId: string):
+    { runId: string; status: string };
+  assertSteeringAvailable(): void;
+  steer(conversation: ConversationView, command: { runId: string; input: string }):
+    { runId: string; seq: number; status: "queued" };
+  inspectReplay(conversation: ConversationView, runId: string): void;
+}
+```
 
-**选择器断连。** Controller 将[断连信号](../../src/http/client-disconnect.ts)传给应用服务，在 `finally` 释放监听。Controller 捕获断连引起的中止，结束请求并保留已提交的操作。
+- `start` 接收通过[请求校验](../../src/http/conversation-run-sse-route.ts)的输入，从 [ConversationRunAccess](../../src/http/conversation-run-access.ts) 返回的 `ConversationView` 取会话 ID，依次检查幂等键、[校验附件](../../src/attachments.ts)，再组装 [StartRunCommand](../../src/application/run-registry.ts) 交给 RunRegistry。
+- `cancel` 和 `inspectReplay` 先按会话与 Run ID 查 Registry，未命中时调用 `findRunStatus` 查询会话历史。该函数从 ConversationRunAccess 迁入。
+- `cancelChild` 先核对父 Run 归属，Registry 未命中时只查该父 Run 的子任务历史。
+- `assertSteeringAvailable` 检查 store 和 queue 是否可用。`steer` 检查归档状态和活动 Run ID，从读取 ID 到入队之间没有 `await`。
 
-- 目录选择将信号传到 picker 和 Git，签发令牌前检查信号。
-- 文件选择器返回后，[realpath/stat](../../src/http/interaction-routes.ts) 仍可能在等待。确认是普通文件且路径等于 `canonicalPath` 后，执行 `signal?.throwIfAborted()`，随即同步调用 `broker.resolve`。断连时跳过审批提交，过期或并发提交由 broker 裁决。
+#### WorkspaceGrantInteractionService
 
-### 4.4 目录与协议
+```ts
+declare class WorkspaceGrantInteractionService {
+  selectFile(interactionId: string, signal?: AbortSignal):
+    Promise<{ interactionId: string; status: "accepted" | "idempotent" }>;
+}
+```
+
+`selectFile` 先确认交互是待处理的文件授权，再打开选择器。只有选中的普通文件真实路径与 `canonicalPath` 一致，才向 broker 提交批准。过期和并发提交由 broker 裁决。
+
+## 5. 生命周期
+
+### 5.1 启动
+
+宿主按 [Nest 生命周期](https://docs.nestjs.com/fundamentals/lifecycle-events) 完成初始化并开始监听后，返回 `{ url, close }`。
+
+| 阶段 | 责任与顺序 |
+| --- | --- |
+| 宿主 | 校验配置，创建 ServerResourceCleanup 和 NodeAdapter，登记 adapter 原始 close |
+| NestFactory.create | SQLite 工厂打开库后立即登记关闭，完成迁移才返回。依赖数据库的 Provider 此后才能读表。连接、定时器和子进程延迟到初始化或首次使用 |
+| app.init 前 | 配置 CORS 和 Filter，创建实际 listener 并交给 ApplicationLifecycle，暂不监听 |
+| InfrastructureLifecycle.onModuleInit | 标记中断的 worktree 操作，调用 recoverStaleRuns，再[初始化持久进程管理器](../../src/service-process-bootstrap.ts)。初始化失败时沿用记录日志、保留普通 Run 的策略，新增对已创建管理器的清理 |
+| ApplicationLifecycle.onApplicationBootstrap | 将过期入站记录清理、定时器和 LarkClient 创建从飞书桥构造阶段移到 [bridge.start](../../src/lark/lark-bridge.ts)。仅启用飞书时创建 client 并连接。清理或构造失败则启动失败，WS 连接失败仅记录日志 |
+| 宿主 listen | 返回实际 URL，桌面后端发送 ready |
+
+[`NestFactory.create`](../../src/server.ts) 沿用 `bodyParser: false`、`abortOnError: false` 和 `logger: ["error"]`。HTTP 层继续自行读取请求体，Provider 创建失败时由宿主接管清理。
+
+runtime 工厂注入 InfrastructureLifecycle，首次创建工作区 runtime 时才读取 manager。InfrastructureLifecycle 只依赖数据库、store、配置、选项和清理记录。飞书出站也在发送时读取 client，避免捕获初始化前的空值。
+
+飞书桥新增启停保护，`start` 和 `shutdown` 各缓存首次 Promise，部分启动也能关闭，关闭后禁止重启。
+
+### 5.2 新增共享清理记录
+
+[Nest 12.7.2](../../package.json) 创建失败时不会自动回滚资源，关闭钩子的错误也可能只写日志。宿主和生命周期钩子共用一份 ServerResourceCleanup。例如迁移失败时，数据库工厂调用 `void cleanup.run("database").catch(() => {})` 后抛回迁移错误，宿主随后等待同一 Promise 并读取清理错误。
+
+```ts
+declare class ServerResourceCleanup {
+  assertAcquiring(): void;
+  register(key: CleanupKey, release: () => void | Promise<void>): void;
+  beginClosing(): void;
+  readonly isClosing: boolean;
+  run(key: CleanupKey): Promise<void>;
+  readonly errors: readonly { key: CleanupKey; error: unknown }[];
+}
+```
+
+`CleanupKey` 取 §5.3 流程图中编号 ①–⑥ 对应的六个名称。资源工厂在获取资源前调用 `assertAcquiring()`，关闭开始后拒绝获取。每个 key 只登记一次。`beginClosing()` 同步、幂等地标记关闭。
+
+宿主和数据库工厂按 §5.1 的时机登记 `adapter` 和 `database`。ApplicationLifecycle 和 InfrastructureLifecycle 在构造时分别登记 `drain` 和 `services`。实际 HTTP Server 交给 ApplicationLifecycle 时登记 `listener`，创建 MCP 连接池时登记 `mcp`。
+
+`run` 立即执行已登记的释放动作，缓存首次 Promise，记录同步和异步错误。未登记时直接完成且不占用 key。相同错误对象只记录一次。
+
+### 5.3 关闭顺序与失败处理
+
+**已有行为。** [桌面后端](../../desktop/backend-entry.mjs) 收到退出消息或独立服务收到退出信号时，都调用 [宿主的 `close()`](../../src/server-bootstrap.ts)。重复调用返回同一个 Promise，包括失败结果。正常关闭仍先停止接收任务，再取消 Run、等待落库和飞书出站收尾，最后释放连接和底层资源。
+
+#### 架构迁移 · 由 Nest 生命周期钩子协调关闭
+
+当前宿主在 `app.close()` 前处理飞书、Run 和 HTTP 连接，在其后释放持久进程、SQLite 和 MCP。改造后，宿主仍发起关闭，AppModule 的 ApplicationLifecycle 在两个钩子中按图中编号逐项 `await cleanup.run(key)`，每步失败都记录错误并继续。第 ③ 步仍由 Nest 内部的 `dispose()` 执行。
+
+```mermaid
+flowchart TB
+  Host["宿主调用 close()<br/>标记关闭，停止接收新连接"]
+  Destroy["onModuleDestroy()<br/>本方案无清理任务"]
+  subgraph Before["beforeApplicationShutdown()"]
+    direction LR
+    D["① drain<br/>停止飞书入站，取消 Run<br/>等待落库和飞书出站收尾"]
+    L["② listener<br/>关闭残余 SSE 连接<br/>等待 HTTP Server 关闭"]
+    D --> L
+  end
+  Adapter["Nest 内部 dispose()<br/>③ adapter<br/>关闭 NodeAdapter"]
+  subgraph After["onApplicationShutdown()"]
+    direction LR
+    S["④ services<br/>停止持久服务进程"]
+    DB["⑤ database<br/>关闭 SQLite"]
+    M["⑥ mcp<br/>关闭 MCP 连接池"]
+    S --> DB --> M
+  end
+  F["宿主 finally 兜底<br/>按序补做未执行的步骤"]
+  Host -->|"app.close()"| Destroy
+  Destroy --> Before --> Adapter --> After --> F
+  classDef host fill:#eff6ff,stroke:#4677b5,color:#194376
+  classDef hook fill:#fff,stroke:#339273,color:#175844
+  classDef nest fill:#f1f3f7,stroke:#75849a,color:#263650
+  class Host,F host
+  class D,L,S,DB,M hook
+  class Destroy,Adapter nest
+  style Before fill:#effaf5,stroke:#86c9ac,color:#175844
+  style After fill:#effaf5,stroke:#86c9ac,color:#175844
+```
+
+**① 飞书与 Run。** ApplicationLifecycle 调用 LarkModule 的 `bridge.shutdown(cancelRuns)`。飞书桥停掉定时器和 client，在宽限期结束后丢弃积压，再通过 `cancelRuns` 调用 RunModule 的 `RunRegistry.cancelAll()`。
+
+**② 实际监听端口的 HTTP Server。** 宿主在调用 `app.close()` 前同步执行 `beginClosing()` 和 `ApplicationLifecycle.stopAccepting()`。后者只调用一次 `server.close()`，立即为回调 Promise 注册错误处理。等到第 ② 步调用 `closeAllConnections()` 后才等待该 Promise，避免 SSE 长连接阻塞第 ① 步的 Run 取消。
+
+**③ Nest 的 NodeAdapter。** 宿主提供的 NodeAdapter 内部 Server 从未监听。Nest 调用 `adapter.close()`，通过 `cleanup.run("adapter")` 执行原始关闭方法。
+
+**④–⑥ InfrastructureModule。** 若持久服务进程管理器已初始化，先执行 InfrastructureLifecycle 登记的 `manager.shutdown()`，等管理器写完最终状态后再关库。最后关闭 [McpServerPool](../../src/mcp/server-pool.ts)，等待在途连接并释放 transport。
+
+#### 新增机制 · 宿主按步骤兜底并汇总错误
+
+现有 `closeResources()` 已通过 `.finally()` 继续清理底层资源。迁移后，`prepareClose` 或 `dispose` 抛错可能跳过后续钩子。宿主在 `finally` 中按 ① → ⑥ 逐项调用 `cleanup.run(key)`，复用已执行步骤的 Promise，补做未执行的步骤。每步独立捕获失败，继续下一步。
+
+例如，第 ③ 步 `adapter.close()` 抛错时，宿主复用前 3 步的结果，继续执行第 ④–⑥ 步。若 Nest 正常完成全部步骤，宿主只读取结果，数据库只关闭一次。
+
+**启动失败。** 保留原启动错误，清理错误单独记录。宿主先标记关闭、停止已创建的 listener，有 app 就尝试 `app.close()`，随后清理所有已登记的资源。
+
+- [数据库打开函数](../../src/infrastructure/sqlite/database.ts) 在返回前执行 PRAGMA。此时宿主尚未拿到数据库实例，因此改由打开函数在 PRAGMA 失败时立即关库。
+- 当前监听失败时，宿主给 `bridge.shutdown` 传入空的取消回调。改造后即使端口占用，也会取消飞书已启动的 Run。仅在未监听或监听失败时忽略 `ERR_SERVER_NOT_RUNNING`。
+
+**关闭失败。** 飞书桥改为分阶段处理错误。入站清理失败仍取消 Run，取消失败仍停止出站并等待 runBridge 收尾。宿主合并 `app.close()` 抛出的错误与 `cleanup.errors`，展开本应用产生的汇总错误，按对象身份去重。单个错误原样抛出，多个错误用 `AggregateError`。
+
+#### 新增行为 · 关闭期间拒绝启动新 Run
+
+**当前实现。** 用户发送带图消息后，服务可能在图片校验期间开始关闭。停止监听只能阻止新连接，[RunRegistry.cancelAll()](../../src/application/run-registry.ts) 只能取消已登记的 Run。已接收的请求仍可能在图片校验结束后启动 Run，错过这次取消。
+
+**本次改动。** `beginClosing()` 设置 ServerResourceCleanup 的 `isClosing` 标记，HTTP 入口和 RunControlService 共同读取它。
+
+- **新请求**由 HTTP 入口直接拒绝。
+- **已接收的请求**由 `RunControlService.start` 在会话访问检查完成后、查询幂等键前检查关闭标记。若还要异步校验附件，校验完成后再检查一次。最后一次检查通过后同步调用 `RunRegistry.start`，中间没有 `await`。
+
+任一检查发现服务正在关闭，就不创建 Run。连接可写时返回 503 和 `{ error: { code: "SERVER_SHUTTING_DOWN", message: "Agent service is shutting down." } }`，不发送 SSE 响应头。
+
+## 6. 文件改动
+
+HTTP 保留单一 HttpModule，按业务目录组织 Controller 和 handler，shared 只放 HTTP 辅助逻辑。
 
 ```text
 src/http/
@@ -218,125 +375,36 @@ src/http/
                    trusted-origin.guard.ts
 ```
 
-保留单一 HttpModule。schema 和响应映射放在对应的 Controller，shared 只放 HTTP 辅助逻辑。各入口保留原校验顺序，确保多个条件同时不满足时返回相同的首个错误。
-
-| 入口 | 校验顺序 |
-| --- | --- |
-| steer | 能力 → schema 和字节限制 → 会话访问 → 运行状态 |
-| stream | schema 和大小 → 会话访问 → 幂等 → 图片能力与附件 |
-| open | JSON 和 schema → 能力 → Full Access → 项目解析 |
-| select-file | picker 能力 → 交互状态与类型 → 文件选择和路径校验 |
-
-stream/steer 继续使用 `@All`。普通 JSON GET 保留默认 HEAD。两个 SSE GET 和附件显式拒绝 HEAD，附件仅 GET，拒绝响应保持 `Allow: GET, OPTIONS`。URL、转义冒号、`@Param` 解码、code/message/retryable、X-Run-Id、Last-Event-ID 均不变。
-
-| 限制对象 | 单位 | 现有上限 / 默认值 | 处理 |
-| --- | --- | --- | --- |
-| 选择令牌 TTL | ms | 300,000 | 过期按原规则拒绝，成功 open 后消费 |
-| steering / 待处理队列 | UTF-8 bytes / 条 | 16 × 1024 / 4 | 保留原 422 / 409，应用层继续执行字节与队列约束 |
-| Run JSON / 仅 input 和 maxSteps 的序列化结果 | bytes | 27 MiB / 64 KiB | HTTP 保留 413 |
-| maxSteps | 步 | 提供时为 1–512 的整数 | 原 schema 校验，缺省交给 RunService |
-| idempotencyKey | JS 字符串长度 | 1–128，且非全空白 | 原 schema 校验，保留原值 |
-| attachments | 张 / decoded bytes | 1–4 张，每张 5 MiB | 数量由 schema 校验，文件名、JPEG/PNG 内容及像素限制继续复用 validateAttachments |
-| runs:watch 心跳 | ms | 30,000 | 连接释放时清 timer |
-
-## 5. 生命周期
-
-### 5.1 启动
-
-以 `startAgentServer({ port: 0 })` 为例，宿主在初始化和监听都成功后返回 `{ url: "http://127.0.0.1:49152", close }`。端口由操作系统分配。按 [Nest 生命周期](https://docs.nestjs.com/fundamentals/lifecycle-events)，Provider 通过依赖关系确定创建顺序，所有模块初始化后才启动飞书。
-
-| 阶段 | 责任与顺序 |
-| --- | --- |
-| 宿主 | 校验配置，创建 ServerResourceCleanup 和 NodeAdapter，登记 adapter 原始 close |
-| NestFactory.create | SQLite 工厂打开库、登记关闭、完成迁移后才返回。其他工厂同步装配对象，连接、定时器与子进程延迟到初始化或首次使用 |
-| app.init 前 | 配置 CORS 和 Filter，创建实际 listener 并交给 ApplicationLifecycle，暂不监听 |
-| InfrastructureLifecycle.onModuleInit | 标记中断的 worktree 操作，调用 recoverStaleRuns，再[初始化持久进程管理器](../../src/service-process-bootstrap.ts)。管理器初始化失败时清理已取得的实例，记录日志，保留普通 Run |
-| ApplicationLifecycle.onApplicationBootstrap | 调用 [bridge.start](../../src/lark/lark-bridge.ts) 清理过期入站记录并启动定时器。启用飞书时再构造 LarkClient 并连接。清理或构造失败则启动失败，WS 连接失败仅记录日志 |
-| 宿主 listen | 返回实际 URL，桌面后端发送 ready |
-
-[`NestFactory.create` 的三个选项](../../src/server.ts)沿用现有配置。
-
-| 参数 | 显式取值 | 作用 |
-| --- | --- | --- |
-| bodyParser | `false` | HTTP 层自行读取请求体，保留校验顺序和字节限制 |
-| abortOnError | `false` | Provider 创建失败时抛给宿主，由宿主清理 |
-| logger | `["error"]` | 沿用现有日志级别 |
-
-runtime 工厂注入同模块的 InfrastructureLifecycle，在创建工作区 runtime 时读取可选的 manager。InfrastructureLifecycle 只依赖数据库、store、配置、选项和清理记录。飞书 outbound 也在发送时读取 client，避免捕获初始化前的空值。
-
-### 5.2 清理记录
-
-[Nest 12.7.2](../../package.json) 创建失败时不会自动回滚资源，关闭钩子的错误也可能只写日志。宿主与生命周期钩子通过 ServerResourceCleanup 共享释放动作和错误。例如迁移失败时，数据库工厂立即执行 `void cleanup.run("database").catch(() => {})` 并抛回迁移错误，宿主随后等待同一个 Promise 并读取清理错误。
-
-| cleanup 接口 | 契约 |
-| --- | --- |
-| assertAcquiring() | 资源工厂在副作用前调用，关闭已开始则拒绝获取 |
-| register(key, release) | 固定 key 只注册一次，release 为 `() => void \| Promise<void>` |
-| beginClosing() / isClosing | 同步、幂等地标记关闭，listener 和 control.start 读取同一状态 |
-| run(key) | 首次立即执行并捕获同步/异步失败，永久缓存 Promise，未登记项完成且不占用 key |
-| errors | 保存原错误及 key，相同错误对象只记录一次 |
-
-### 5.3 关闭顺序与失败处理
-
-宿主统一处理信号和 IPC。`close()` 使用普通方法，永久缓存第一次返回的 Promise，包括失败结果。
-
-1. 同步调用 `beginClosing()` 和 `ApplicationLifecycle.stopAccepting()`。后者幂等调用实际 listener 的 `server.close`，立即为回调 Promise 注册错误处理，暂不等待。此后到达入口的请求与在途开轮共用 §4.3 的 503 响应。
-2. 调用 `app.close()`。ApplicationLifecycle 在 `beforeApplicationShutdown` 排空请求，在 `onApplicationShutdown` 释放底层资源。
-3. 宿主在 `finally` 中按下表顺序逐项调用 `cleanup.run(key)`。钩子和宿主复用同一 Promise，每步独立捕获失败并继续。
-
-| key | 登记时机 | 正常释放位置与操作 |
-| --- | --- | --- |
-| drain | ApplicationLifecycle 构造时 | `beforeApplicationShutdown` 确保入口已关闭，调用 `bridge.shutdown(cancelRuns)`，等待 Run 终态落库和飞书出站收尾 |
-| listener | listener 交给 ApplicationLifecycle 时 | 同一钩子在 drain 后调用 `closeAllConnections()` 关闭残余 SSE，再等 server.close 回调 |
-| adapter | 创建 NodeAdapter 时 | 将 adapter.close 包装为 `cleanup.run("adapter")`，Nest dispose 执行原始 close |
-| services | InfrastructureLifecycle 构造时 | `onApplicationShutdown` 读取已初始化的 manager，等待 shutdown 完成 |
-| database | 打开 SQLite 后、迁移前 | 同一钩子在 manager 收尾后关闭共享数据库 |
-| mcp | 创建 McpServerPool 时 | 同一钩子最后关闭 [pool](../../src/mcp/server-pool.ts)，等待在途连接并释放 transport |
-
-飞书桥清除定时器、停 client、等待入站宽限并丢弃积压，再由 `cancelRuns` 调用 `Registry.cancelAll`。入站失败仍取消 Run，取消失败仍停 outbound 并等待 runBridge。start 和 shutdown 各缓存一次 Promise，部分启动也能关闭，关闭后禁止重启。
-
-- **启动失败**时先标记关闭，已创建的 listener 停接连接，有 app 则尝试关闭，再按表清理。PRAGMA 在数据库返回前失败，由打开函数局部关库。仅未监听或监听失败时忽略 `ERR_SERVER_NOT_RUNNING`。端口占用时也要取消飞书已启动的 Run。清理错误单独记录，始终抛出原启动错误。
-- **关闭失败**时，即使 prepareClose 或 dispose 阻断后续钩子，宿主仍尝试全部清理。合并 `app.close()` 和 `cleanup.errors`，展开本应用产生的汇总错误，按对象身份去重。单个错误原样抛出，多个错误用 AggregateError。
-
-### 5.4 时间限制
-
-| 对象 | 单位 | 当前上限 | 超限行为 |
-| --- | --- | --- | --- |
-| 飞书入站 / 出站泵 | ms | 3,000 / 5,000 | 丢弃排队事件 / 放弃等待剩余泵 |
-| Run 取消等待 | ms | 10,000 | 继续清理，不保证不响应取消的 Run 已结束 |
-| 持久服务优雅停止 / manager budget | ms | 5,000 / 10,000 | 强制终止，后续强杀和指纹清理可能额外耗时 |
-| MCP stdio | ms | 关闭 stdin 后 2,000，再 SIGTERM 后 2,000 | 仍存活则 SIGKILL，pool 另需等待在途连接 |
-| 桌面 ready / 退出等待 | ms | 30,000 / 20,000 | 宿主杀进程并报告失败 |
-| Registry 终态保留 | ms | 60,000 | 删除进程内日志和映射，timer unref |
-
-飞书 pendingCount 只统计排队事件。各阶段独立计时，总耗时可能超过桌面退出预算，强制退出后的中断状态由下次启动恢复。
-
-## 6. 文件改动
-
 | 路径 | 改动 |
 | --- | --- |
+| [`tsconfig.json`](../../tsconfig.json) | 在 `compilerOptions` 中设置 `"emitDecoratorMetadata": true` |
 | `src/nest/{app,server-context,infrastructure,conversation,run,lark}.module.ts` | 新增 6 个 Module |
 | `src/nest/tokens.ts` | 新增共享 token |
 | `src/nest/{infrastructure-lifecycle,application-lifecycle,server-resource-cleanup}.ts` | 新增 3 个启停与清理文件 |
-| `src/application/{conversation-run-control-service,workspace-grant-interaction-service}.ts` | 新增 2 个应用服务 |
-| [`conversation-open-service.ts`](../../src/application/conversation-open-service.ts)、[`project-services.ts`](../../src/application/project-services.ts) | 扩展目录选择和 picker 透传 |
-| [`server-bootstrap.ts`](../../src/server-bootstrap.ts)、[`server.ts`](../../src/server.ts) | 移除手工业务装配，建立 AppModule、HTTP 配置和宿主兜底 |
-| `src/http/` 的 29 个文件 | 移动 20 个（含三个 handler 改名），删除 7 个，修改 module/tokens |
+| `src/application/{conversation-service,run-registry}.ts` | 改用构造函数注入，分离服务依赖和配置 |
+| [`conversation-run-service.ts`](../../src/application/conversation-run-service.ts) → `src/application/run-execution-service.ts` | 类名改为 RunExecutionService，配置类型改为 RunExecutionServiceOptions，改用构造函数注入，同步更新引用和测试文件名 |
+| [`project-services.ts`](../../src/application/project-services.ts) | 移除 createOpenService 及仅供它使用的 conversationStore、workspaceRuntimeProvider 入参 |
+| `src/application/workspace-service.ts` | 新增 WorkspaceService，迁入选目录、describeProject、项目查询逻辑和 ProjectQueryTarget、ProjectDescription |
+| [`conversation-open-service.ts`](../../src/application/conversation-open-service.ts) | 改用构造函数注入，与 WorkspaceService 复用 ConversationStore.findConversationProject 和 GitProjectService.verifyProject |
+| `src/application/{run-control-service,workspace-grant-interaction-service}.ts` | 新增 RunControlService 和 WorkspaceGrantInteractionService |
+| [`server-bootstrap.ts`](../../src/server-bootstrap.ts) | 用 AppModule 创建 Nest 应用，移除手工业务装配。在 `app.init()` 前将 listener 交给 ApplicationLifecycle，初始化成功后开始监听，负责关闭和失败兜底 |
+| [`server.ts`](../../src/server.ts) | 将 `createAgentHttp` 改为生产和测试共用的 `configureAgentHttp(app, adapter, httpOptions, isClosing)`，配置 CORS 和 Filter，返回尚未监听的 listener |
+| `src/http/` | 移动 20 个文件（含三个 handler 改名），删除七个 Route。移除可由类型推断的 `@Inject` |
+| [`http.module.ts`](../../src/http/http.module.ts)、[`http.tokens.ts`](../../src/http/http.tokens.ts) | 移除 HttpDependencies、HttpModule.register 和 WORKSPACE_SELECTION。HttpModule 移除 RunRegistry 的本地注册，改用 RunModule 导出的实例 |
 | [`lark-bridge.ts`](../../src/lark/lark-bridge.ts) | 资源延迟到 start、启停幂等、分阶段清理 |
 | [`database.ts`](../../src/infrastructure/sqlite/database.ts)、[`service-process-bootstrap.ts`](../../src/service-process-bootstrap.ts) | 资源取得后初始化失败的局部回滚 |
-| [`test/support/http-server.ts`](../../test/support/http-server.ts)、受影响测试、package.json/lock | 测试替换模块和路径，新增锁定 12.7.2 的 @nestjs/testing |
-
-生产和测试共用 `configureAgentHttp(app, adapter, httpOptions, isClosing)`，返回尚未监听的 listener。移除生产代码中的 HttpDependencies 和 HttpModule.register，测试夹具留在 test/support，关闭 listener 后仍需关闭测试 app。
+| [`test/support/http-server.ts`](../../test/support/http-server.ts) | 在测试夹具中创建测试应用，调用 `configureAgentHttp`。关闭 listener 后仍需关闭测试应用 |
+| 受影响的测试 | 迁移构造函数和 `createOpenService` 调用，更新测试模块与导入路径 |
+| [`package.json`](../../package.json)、[`package-lock.json`](../../package-lock.json) | 新增开发依赖 `@nestjs/testing`，锁定版本 12.7.2 |
 
 ## 7. 保持不变
 
-- 除 §4.3 的关闭与断连处理外，保留 HTTP 协议、CORS、Origin、静态页面和前端操作。断开 SSE 只取消订阅。
-- 保留 Agent 执行、子 Agent、工具权限、审批、取消、steering、归档互斥、回传草稿、附件及飞书绑定、去重和回复策略。
+- HTTP 行为变化限于文件授权提交前的断连检查（§4.1）和服务关闭期间的请求拦截（§5.3）。其他协议、校验顺序、错误映射、CORS、Origin、静态页面和前端操作保持不变。
+- [Agent 执行](../../src/agent-loop.ts)、子 Agent、工具权限、审批、steering、归档互斥、回传草稿及飞书绑定、去重和回复策略保持不变。
 - 保留宿主接口、进程关系和沙箱边界。CLI、runtime、工具和 Agent 核心保持框架独立。
+- 飞书、Run、持久服务、MCP 和[桌面后端](../../desktop/backend-process.mjs)沿用现有超时与强制终止策略。各阶段独立计时，累计清理耗时仍可能超过桌面端 20 秒的退出等待上限。
 
-**SQLite 沿用主干 v11，本次无新增 DDL。** [现有迁移](../../src/infrastructure/sqlite/migrations.ts) 在事务内逐级升级旧库，v10 → v11 创建 `pending_tool_results`。[初始化](../../src/infrastructure/sqlite/schema.ts) 拒绝高于 v11 的库。
-
-启动时，[recoverStaleRuns](../../src/infrastructure/sqlite/sqlite-conversation-store.ts) 在同一事务中将中断 Run 标为 `failed`（`RUN_INTERRUPTED`）并[恢复转录](../../src/infrastructure/sqlite/run-transcript.ts)。按调用顺序合入并清除暂存结果，在转录容量内按 `subAgentRunId` 补齐缺失的子 Agent 报告。
+**SQLite 沿用 v11，无新增 DDL。** 继续使用[现有迁移](../../src/infrastructure/sqlite/migrations.ts)和[版本检查](../../src/infrastructure/sqlite/schema.ts)。启动时，[recoverStaleRuns](../../src/infrastructure/sqlite/sqlite-conversation-store.ts) 在同一事务中将中断 Run 标为 `failed`（`RUN_INTERRUPTED`）并[恢复转录](../../src/infrastructure/sqlite/run-transcript.ts)。
 
 ## 8. 迁移与验收
 
@@ -348,21 +416,24 @@ runtime 工厂注入同模块的 InfrastructureLifecycle，在创建工作区 ru
 
 ### 8.2 自动化与产品验收
 
-HTTP 测试用 `overrideModule` 替换 Infrastructure、Conversation、Run、Lark 四个模块。应用编排测试保留真实服务，替换底层依赖。生产装配测试使用完整 AppModule、临时库、假模型和假 launcher。
+单元测试直接传入替身，测试夹具集中适配新构造函数。应用编排测试保留真实服务，将 picker、store 或 queue 设为 `undefined` 验证能力检查。HTTP 测试用 `overrideModule` 替换 Infrastructure、Conversation、Run、Lark 四个模块，通过替身验证能力缺失时的 501 响应。生产装配测试使用完整 AppModule、临时库、假模型和假 launcher。
 
 | 范围 | 必须证明 |
 | --- | --- |
-| Module 与实例 | 完整 AppModule 可初始化，宿主覆盖选项生效。HTTP 和飞书共用 Registry、queue、会话服务。gate、broker、grants 在应用内唯一，两个 app 彼此隔离 |
+| Module 与实例 | 完整 AppModule 能解析 RunControlService 和 WorkspaceGrantInteractionService，宿主覆盖选项生效。HTTP 和飞书共用 Registry、queue、会话服务。gate、broker、两类授权存储在应用内唯一，两个 app 彼此隔离 |
+| 构造函数注入 | 用 `tsc` 构建后，ConversationRunAccess 自动取得共享的 ConversationService，两个配置 token 分别生效。省略 RUN_REGISTRY_OPTIONS 时 RunRegistry 能启动，调用 RunExecutionService 替身的 startRun 并传入取消信号。直接构造时仍可覆盖保留时间、时钟和日志容量 |
 | [迁移](../../test/sqlite-migrations.test.ts) | 迁移先于业务读表。v10 升至 v11，v11 可重开，v12 被拒绝。用回退构建打开升级后的副本并读取已有会话 |
 | [中断恢复](../../test/run-transcript-recovery.test.ts) | 接收输入前按序合入工具结果、清空暂存表，在容量内补齐缺失的子报告。再次重启无重复 |
-| 正常关闭 | 活动 Run 正常取消落库，SSE/watch 不阻塞，端口释放、数据库实际关闭一次且可重开，到达入口的 keep-alive 新请求返回 503，重复 close 返回同一 Promise |
-| 关闭期间开轮 | A 正在运行，分别暂停 B 的目录探测和附件校验，待 A 收到取消信号后恢复 B。断言 A 落库为 cancelled，B 无新 Run、无 SSE，连接可写时收到 `503 SERVER_SHUTTING_DOWN` |
+| 正常关闭回归 | 活动 Run 正常取消落库，SSE/watch 不阻塞，端口释放、数据库实际关闭一次且可重开，重复 close 返回同一 Promise |
+| 新增关闭保护 | 关闭期间经 keep-alive 到达入口的新请求返回 503。A 正在运行，分别暂停 B 的目录探测和附件校验，待 A 收到取消信号后恢复 B。断言 A 落库为 cancelled，B 无新 Run、无 SSE，连接可写时收到 `503 SERVER_SHUTTING_DOWN` |
 | 失败清理 | create/init/listen、prepareClose、adapter、飞书、manager 失败均尝试后续资源，无 timer/子进程遗留，原启动错误保留，独立清理错误不丢失也不重复 |
-| 飞书启停 | 构造不建定时器和 client，重复 start 只启动一次，启用后能发送。禁用时只清理过期记录，WS 失败仍可用 HTTP。部分启动、取消回调失败及重复关闭均释放资源一次 |
-| HTTP 与应用下沉 | 移除六个 JSON Route 和附件 Route，应用层不依赖 HTTP 或 Nest。正常服务时状态码、参数、HEAD/Allow、错误次序和文案不变 |
-| Run 与 SSE | 取消归属、持久态回退、子 Run 终态、steering 错配/满队列、幂等先于图片校验，失败不新增 Run，重订阅、快照、背压和游标不变 |
-| 目录选择 | 取消或断连不签发令牌。成功 open 后消费令牌，项目查询仍按接口裁剪字段 |
-| 文件授权 | 暂停 stat，等断连信号触发后恢复。无并发操作且未过期时，审批仍 pending，grant store 无读授权。选错可重试，过期和并发提交按 broker 结果响应 |
+| 飞书启停 | 构造不建定时器和 client，重复 start 只启动一次。禁用时仍清理过期记录，不连接飞书。启用后能发送，WS 失败仍可用 HTTP。部分启动、取消回调失败及重复关闭均释放资源一次 |
+| HTTP 兼容性 | 七个 Route 已移除，业务方法不接收 HTTP 对象。验证状态码、请求限制、错误优先级、文案和 HEAD/Allow 保持不变。steering 在读请求体前调用 `assertSteeringAvailable`，能力缺失时返回 501 |
+| Run 与 SSE | 幂等命中优先于图片校验，返回原 Run ID 且不重复开轮。覆盖取消归属、历史回退、子 Run 终态、steering 错配与满队列、断线续传、快照、背压和游标 |
+| [工作区选择与查询](../../test/project-worktree.test.ts) | 取消或断连不签发令牌。同一令牌可并行查询分支和 worktree，响应按接口裁剪，关闭弹窗后无新会话。已登记项目可直接用 projectKey 查询 |
+| 打开会话 | 用查询后的令牌打开会话。创建失败不消费令牌，成功后令牌失效。创建操作仍可按 operationId 查询 |
+| 项目校验 | 同一未登记的 Git 项目 key，查询分支返回 404，打开主工作目录返回 409，错误码均为 `PROJECT_NOT_FOUND` |
+| 新增文件授权断连保护 | 暂停 stat，等断连信号触发后恢复。无并发操作且未过期时，审批仍 pending，grant store 无读授权。选错可重试，过期和并发提交按 broker 结果响应 |
 | 资源与宿主 | MCP 关闭等待在途连接，manager 落库后再关 DB。核对桌面 ready/退出、独立服务信号、评测和 CLI |
 
 产品复验覆盖以下流程。
