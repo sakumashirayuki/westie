@@ -1,3 +1,4 @@
+import { createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -11,8 +12,9 @@ import type {
   LlmProvider,
   ProviderRequest,
 } from "../src/provider-protocol.js";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { ConversationService } from "../src/application/conversation-service.js";
+import { ConversationOpenService } from "../src/application/conversation-open-service.js";
+import { WorkspaceService } from "../src/application/workspace-service.js";
 import { createProjectServices } from "../src/application/project-services.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
@@ -162,7 +164,7 @@ async function createPersistentServer(
       return { workspaceRoot: requestedRoot, executionMode, sandboxRunner: new HostSandboxRunner(), tools: [] };
     },
   };
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     provider,
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
@@ -170,8 +172,6 @@ async function createPersistentServer(
   });
   const worktreeOperations = new SQLiteWorktreeOperationStore(database);
   const projectServices = createProjectServices({
-    conversationStore: store,
-    workspaceRuntimeProvider,
     worktreeOperations,
   });
   const hostDirectoryPicker = {
@@ -179,17 +179,13 @@ async function createPersistentServer(
       return { status: "selected" as const, path: workspaceRoot };
     },
   };
-  const conversationOpenService = projectServices.createOpenService(conversationService);
-  const workspaceSelection = {
-    selectionTokens: projectServices.selectionTokens,
-    projectInspection: projectServices.projectInspection,
-    hostDirectoryPicker,
-  };
+  const conversationOpenService = new ConversationOpenService(store, conversationService, workspaceRuntimeProvider, projectServices);
+  const workspaceService = new WorkspaceService(store, projectServices, hostDirectoryPicker);
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
-    workspaceSelection,
+    workspaceService,
     fullAccessAvailable: true,
     conversationOpenService,
   });

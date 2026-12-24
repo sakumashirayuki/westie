@@ -1,60 +1,18 @@
-import {
-  createDefaultWorkspaceRuntime,
-  createProviderFromEnvironment,
-  type SandboxRunnerFactory,
-} from "./runtime.js";
-import { resolveSupportsImageInput } from "./application/image-input-policy.js";
-import { createAgentHttp } from "./server.js";
-import { initializeServiceProcessManager } from "./service-process-bootstrap.js";
-import {
-  isLoopbackBindHost,
-  loadAgentServerConfig,
-} from "./server-config.js";
-import { ConversationRunService } from "./application/conversation-run-service.js";
-import { ConversationArchiveGate } from "./application/conversation-archive-gate.js";
-import { ConversationService } from "./application/conversation-service.js";
-import { ContextBudget } from "./application/context-budget.js";
-import { InMemoryInteractionBroker } from "./application/interaction-broker.js";
-import { CachedWorkspaceRuntimeProvider } from "./application/workspace-runtime.js";
-import { InMemoryWorkspaceGrantStore } from "./application/workspace-grant-store.js";
-import { InMemoryToolGrantStore } from "./application/tool-grant-store.js";
-import { RunSteeringQueue } from "./application/run-steering-queue.js";
-import { RunRegistry } from "./application/run-registry.js";
-import { createLarkBridge, type LarkBridge } from "./lark/lark-bridge.js";
-import {
-  initializeSqliteSchema,
-  openSqliteDatabase,
-  SQLiteConversationStore,
-} from "./infrastructure/sqlite/index.js";
-import type { ServiceProcessManager } from "./application/service-process-manager.js";
-import {
-  MacOsHostDirectoryPicker,
-  MacOsHostFilePicker,
-  type HostDirectoryPicker,
-} from "./infrastructure/host-file-picker.js";
-import { loadWorkspaceInstructions } from "./infrastructure/workspace-instructions.js";
-import { loadStopHookConfig } from "./infrastructure/workspace-stop-hook-config.js";
-import {
-  discoverWorkspaceSkills,
-  reportWorkspaceSkillDiagnostics,
-} from "./infrastructure/workspace-skills.js";
-import { acquireMcpToolSet } from "./mcp/acquire-tools.js";
-import { McpServerPool } from "./mcp/server-pool.js";
-import { createProjectServices } from "./application/project-services.js";
-import { SQLiteWorktreeOperationStore } from "./infrastructure/sqlite/worktree-operation-store.js";
-import { probeMcpServer } from "./mcp/probe.js";
-import {
-  createMemoryIdentifier,
-  createMemoryRuntime,
-} from "./infrastructure/run-memory.js";
-import { homedir } from "node:os";
+import "reflect-metadata";
 import type { AddressInfo } from "node:net";
-import {
-  AuthorizedToolExecutor,
-  createDefaultToolPermissionPolicy,
-  JsonLineToolAuditSink,
-} from "./tool-permissions.js";
+import type { INestApplication } from "@nestjs/common";
+import { NestFactory } from "@nestjs/core";
+import { NodeAdapter } from "@nestjs/platform-node";
+
+import type { HostDirectoryPicker } from "./infrastructure/host-file-picker.js";
+import { LarkBridgeShutdownError } from "./lark/lark-bridge.js";
+import { AppModule } from "./nest/app.module.js";
+import { ApplicationLifecycle } from "./nest/application-lifecycle.js";
+import { ServerResourceCleanup } from "./nest/server-resource-cleanup.js";
+import type { SandboxRunnerFactory } from "./runtime.js";
 import type { ServiceLauncher } from "./sandbox/service-sandbox-launcher.js";
+import { configureAgentHttp } from "./server.js";
+import { loadAgentServerConfig } from "./server-config.js";
 
 export interface StartAgentServerOptions {
   /** 建会话时的目录来源；缺省弹 macOS 原生选择器。 */
@@ -81,267 +39,64 @@ export interface RunningAgentServer {
 export async function startAgentServer(
   options: StartAgentServerOptions = {},
 ): Promise<RunningAgentServer> {
-  const workspaceRoot = process.cwd();
-  const config = loadAgentServerConfig(process.env, workspaceRoot);
-  const database = openSqliteDatabase(config.databasePath);
-  const conversationStore = new SQLiteConversationStore(database);
-  // 飞书桥在 try 内装配，catch 中需要拿到它做关停，声明提到外层。
-  let larkBridge: LarkBridge | undefined;
-  let http: Awaited<ReturnType<typeof createAgentHttp>> | undefined;
-  const mcpServerPool = new McpServerPool();
+  const config = loadAgentServerConfig(process.env, process.cwd());
+  const cleanup = new ServerResourceCleanup();
+  const adapter = new NodeAdapter();
+  const closeAdapter = adapter.close.bind(adapter);
+  cleanup.register("adapter", async () => { await closeAdapter(); });
+  adapter.close = () => cleanup.run("adapter");
 
-  // 先结束 HTTP 层的生命周期，再释放注入的业务实例。
-  function closeResources(): Promise<void> {
-    return (http?.app.close() ?? Promise.resolve())
-      .finally(() => serviceProcessManager?.shutdown())
-      .finally(() => conversationStore.close())
-      .finally(() => mcpServerPool.close());
+  let app: INestApplication | undefined;
+  let lifecycle: ApplicationLifecycle | undefined;
+  let closing: Promise<void> | undefined;
+
+  async function shutdown(): Promise<void> {
+    cleanup.beginClosing();
+    lifecycle?.stopAccepting();
+    const errors = new Set<unknown>();
+    function collect(error: unknown) {
+      if (error instanceof LarkBridgeShutdownError) error.errors.forEach(cause => errors.add(cause));
+      else errors.add(error);
+    }
+    try {
+      await app?.close();
+    } catch (error) {
+      collect(error);
+    } finally {
+      // create 失败时可能尚无 app，prepareClose 或 dispose 失败也会跳过后续钩子。
+      await cleanup.runAll("drain", "listener", "adapter", "services", "database", "mcp");
+      for (const { error } of cleanup.errors) collect(error);
+    }
+    if (errors.size === 1) throw errors.values().next().value;
+    if (errors.size > 1) throw new AggregateError(errors, "Agent server shutdown failed");
   }
-  // 持久进程管理器在 catch 关停分支同样需要访问，声明提到 try 外层。
-  let serviceProcessManager: ServiceProcessManager | undefined;
 
   try {
-    initializeSqliteSchema(database);
-    const worktreeOperations = new SQLiteWorktreeOperationStore(database);
-    const interruptedOperations = worktreeOperations.markInterruptedOperations();
-    if (interruptedOperations > 0) {
-      console.warn(JSON.stringify({
-        event: "worktree_operation_recovery",
-        reason: "PROCESS_RESTARTED",
-        operations: interruptedOperations,
-      }));
-    }
-    const recoveredConversations = conversationStore.recoverStaleRuns();
-    if (recoveredConversations > 0) {
-      console.warn(JSON.stringify({
-        event: "conversation_recovery",
-        reason: "PROCESS_RESTARTED",
-        conversations: recoveredConversations,
-      }));
-    }
-
-    serviceProcessManager = await initializeServiceProcessManager(
-      database,
-      config.databasePath,
-      options.serviceLauncher,
-    );
-
-    const workspaceGrantStore = new InMemoryWorkspaceGrantStore();
-    const toolGrantStore = new InMemoryToolGrantStore();
-    const steeringQueue = new RunSteeringQueue();
-    const workspaceRuntimeProvider = new CachedWorkspaceRuntimeProvider(
-      (canonicalWorkspaceRoot, executionMode) =>
-        createDefaultWorkspaceRuntime(
-          canonicalWorkspaceRoot,
-          executionMode,
-          {
-            workspaceGrantStore,
-            ...(options.sandboxRunnerFactory === undefined
-              ? {}
-              : { sandboxRunnerFactory: options.sandboxRunnerFactory }),
-            ...(serviceProcessManager === undefined
-              ? {}
-              : { serviceProcessManager }),
-          },
-        ),
-    );
-    const provider = createProviderFromEnvironment({
-      contextWindowTokens: config.modelContextTokens,
-      maxOutputTokens: config.modelMaxOutputTokens,
+    app = await NestFactory.create(AppModule.register(config, options, cleanup), adapter, {
+      bodyParser: false,
+      abortOnError: false,
+      logger: ["error"],
     });
-    const interactionBroker = new InMemoryInteractionBroker();
-    const authorizedToolExecutor = new AuthorizedToolExecutor({
-      policy: createDefaultToolPermissionPolicy({ toolGrantStore }),
-      interactionBroker,
-      auditSink: new JsonLineToolAuditSink(),
-      workspaceGrantStore,
-      toolGrantStore,
-    });
-    // 项目识别、worktree 创建与操作日志；宿主 Git 操作都在服务进程内启动并等待。
-    const projectServices = createProjectServices({
-      conversationStore,
-      workspaceRuntimeProvider,
-      worktreeOperations,
-      ...(options.gitExecutable === undefined
-        ? {}
-        : { gitExecutable: options.gitExecutable }),
-      ...(options.worktreeRoot === undefined
-        ? {}
-        : { worktreeRoot: options.worktreeRoot }),
-    });
-    // 归档门闩由会话服务与 Run 服务共享：归档进行中的根不接受分叉、开轮与删除。
-    const archiveGate = new ConversationArchiveGate();
-    const conversationService = new ConversationService(conversationStore, {
-      archiveGate,
-      toolGrantStore,
-      worktreeOperations,
-      gitRunner: projectServices.gitRunner,
-      statusSource: projectServices.statusDependencies,
-      // 回传草稿使用与 Run 相同的模型和预算口径：草稿只是另一次请求，不改窗口。
-      provider,
-      budget: new ContextBudget({
-        contextWindowTokens: config.modelContextTokens,
-        maxOutputTokens: config.modelMaxOutputTokens,
-        ...(config.bytesPerToken === undefined
-          ? {}
-          : { bytesPerToken: config.bytesPerToken }),
-        ...(config.summaryBudgetRatio === undefined
-          ? {}
-          : { summaryBudgetRatio: config.summaryBudgetRatio }),
-      }),
-    });
-    const conversationOpenService =
-      projectServices.createOpenService(conversationService);
-    // 记忆身份复用项目识别；归属缺失时现场识别，不写数据库。
-    const memoryRuntime = createMemoryRuntime({
-      rootDirectory: config.memoryRoot,
-      identify: createMemoryIdentifier({
-        projectInspection: projectServices.projectInspection,
-      }),
-    });
-    const conversationRunService = new ConversationRunService({
-      archiveGate,
-      provider,
-      conversationStore,
-      authorizedToolExecutor,
-      workspaceRuntimeProvider,
-      loadWorkspaceInstructions,
-      loadStopHookConfig,
-      loadAttachment: (attachmentId) =>
-        conversationStore.loadAttachment(attachmentId),
-      loadAttachmentSize: (attachmentId) =>
-        conversationStore.loadAttachmentSize(attachmentId),
-      async discoverWorkspaceSkills(canonicalWorkspaceRoot) {
-        const registry = await discoverWorkspaceSkills(canonicalWorkspaceRoot, {
-          homeDir: homedir(),
-        });
-        reportWorkspaceSkillDiagnostics(registry.diagnostics);
-        return registry;
-      },
-      bytesPerToken: config.bytesPerToken,
-      summaryBudgetRatio: config.summaryBudgetRatio,
-      compactionRecentPairs: config.compactionRecentPairs,
-      loadMemory: (begunRun, signal) =>
-        memoryRuntime.loadMemory(begunRun, signal),
-      async acquireMcpTools(canonicalWorkspaceRoot) {
-        const tools = await acquireMcpToolSet(
-          mcpServerPool,
-          canonicalWorkspaceRoot,
-        );
-        return tools.length === 0 ? undefined : { tools };
-      },
-      steeringSource: (runId) => ({
-        async take(step) {
-          return steeringQueue.take(runId, step);
-        },
-        hasPending: () => steeringQueue.hasPending(runId),
-        onEnqueued: (listener) => steeringQueue.onEnqueued(runId, listener),
-      }),
-    });
-    const runRegistry = new RunRegistry({
-      runService: conversationRunService,
-    });
-    // 飞书渠道的装配、入站协议解析与启停时序都收敛在 LarkBridge 门面内。
-    const bridge = createLarkBridge({
-      config,
-      database,
-      conversationService,
-      conversationStore,
-      runRegistry,
-      steeringQueue,
-    });
-    larkBridge = bridge;
-    http = await createAgentHttp({
-      conversationService,
-      conversationStore,
-      registry: runRegistry,
-      supportsImageInput: resolveSupportsImageInput(provider),
-      interactionBroker,
-      steeringQueue,
-      hostFilePicker: new MacOsHostFilePicker(),
+    lifecycle = app.get<ApplicationLifecycle>(ApplicationLifecycle);
+    const server = configureAgentHttp(app, adapter, {
       allowedOrigin: config.allowedOrigin,
-      fullAccessAvailable: isLoopbackBindHost(config.host),
       staticDirectory: "web/dist",
-      workspaceSelection: {
-        selectionTokens: projectServices.selectionTokens,
-        projectInspection: projectServices.projectInspection,
-        hostDirectoryPicker:
-          options.hostDirectoryPicker ?? new MacOsHostDirectoryPicker(),
-      },
-      conversationOpenService,
-      mcpConfig: {
-        homeDir: homedir(),
-        probe: probeMcpServer,
-      },
-      lark: bridge,
-    });
-    const { server } = http;
-    await bridge.start();
+    }, () => cleanup.isClosing);
+    lifecycle.attachListener(server);
+    await app.init();
 
-    const listenPort = options.port ?? config.port;
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(listenPort, config.host, () => {
+      server.listen(options.port ?? config.port, config.host, () => {
         server.off("error", reject);
         resolve();
       });
     });
-    const url = `http://${config.host}:${
-      (server.address() as AddressInfo).port
-    }`;
+    const url = `http://${config.host}:${(server.address() as AddressInfo).port}`;
     console.log(`Agent SSE server listening on ${url}`);
-
-    // 幂等关闭：先停接新连接，再由飞书门面停收事件、取消 Run、停出站泵，
-    // 最后关残留连接、关库、等 MCP pool 退出。
-    const shutdown = async (): Promise<void> => {
-      // server.close 只停止接受新连接，已建立的 SSE 连接保留到门面关停结束。
-      const stopped = new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-      try {
-        await bridge.shutdown(() =>
-          // 取消运行中的 Run 并等它们落库（上限 10 秒）；飞书启动的 Run 一并被取消，
-          // 终态事件推动出站泵把取消/结果通知放入出站队列。
-          new Promise<void>((resolve) => {
-            const timeout = setTimeout(resolve, 10_000);
-            timeout.unref();
-            runRegistry.cancelAll("Agent service is shutting down.").then(
-              () => {
-                clearTimeout(timeout);
-                resolve();
-              },
-            );
-          }),
-        );
-      } finally {
-        server.closeAllConnections();
-        await stopped;
-        await closeResources();
-      }
-    };
-
-    let closing: Promise<void> | undefined;
-    return {
-      url,
-      close(): Promise<void> {
-        return closing ??= shutdown();
-      },
-    };
+    return { url, close: () => closing ??= shutdown() };
   } catch (error) {
-    // listen 失败等启动期错误也必须回收飞书桥：长连接与 purge 定时器在装配阶段
-    // 就已建立，不主动关停会在数据库关闭后继续访问，形成资源泄漏与后台报错。
-    if (larkBridge !== undefined) {
-      await larkBridge.shutdown(async () => {}).catch((shutdownError) => {
-        console.error(JSON.stringify({
-          event: "lark.bridge.shutdown_on_startup_failed",
-          message:
-            shutdownError instanceof Error
-              ? shutdownError.message
-              : String(shutdownError),
-        }));
-      });
-    }
-    await closeResources().catch((cleanupError: unknown) => {
+    await shutdown().catch(cleanupError => {
       console.error("Failed to release server resources during startup", cleanupError);
     });
     throw error;

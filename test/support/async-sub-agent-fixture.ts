@@ -1,15 +1,17 @@
+import { createRunExecutionService } from "./services.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { HostSandboxRunner } from "../../src/sandbox/host-sandbox-runner.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { ConversationRunService } from "../../src/application/conversation-run-service.js";
 import { ConversationService } from "../../src/application/conversation-service.js";
 import { InMemoryInteractionBroker } from "../../src/application/interaction-broker.js";
 import { RunRegistry } from "../../src/application/run-registry.js";
 import { RunSteeringQueue } from "../../src/application/run-steering-queue.js";
 import { createTestServer } from "./http-server.js";
 import { initializeSqliteSchema, openSqliteDatabase, SQLiteConversationStore } from "../../src/infrastructure/sqlite/index.js";
+import { ConversationOpenService } from "../../src/application/conversation-open-service.js";
+import { WorkspaceService } from "../../src/application/workspace-service.js";
 import { createProjectServices } from "../../src/application/project-services.js";
 import { SQLiteWorktreeOperationStore } from "../../src/infrastructure/sqlite/worktree-operation-store.js";
 import { AuthorizedToolExecutor } from "../../src/tool-permissions.js";
@@ -90,22 +92,16 @@ export async function createAsyncSubAgentFixture(options: {
   };
   const conversationService = new ConversationService(store);
   const projectServices = createProjectServices({
-    conversationStore: store,
-    workspaceRuntimeProvider,
     worktreeOperations,
   });
-  const conversationOpenService = projectServices.createOpenService(conversationService);
+  const conversationOpenService = new ConversationOpenService(store, conversationService, workspaceRuntimeProvider, projectServices);
   const hostDirectoryPicker = {
     async pickDirectory() {
       return { status: "selected" as const, path: workspaceRoot };
     },
   };
-  const workspaceSelection = {
-    selectionTokens: projectServices.selectionTokens,
-    projectInspection: projectServices.projectInspection,
-    hostDirectoryPicker,
-  };
-  const runService = new ConversationRunService({
+  const workspaceService = new WorkspaceService(store, projectServices, hostDirectoryPicker);
+  const runService = createRunExecutionService({
     provider, conversationStore: store, authorizedToolExecutor: executor,
     workspaceRuntimeProvider, loadWorkspaceInstructions: async () => undefined,
     steeringSource: (runId) => ({
@@ -114,12 +110,12 @@ export async function createAsyncSubAgentFixture(options: {
       onEnqueued: (listener) => steering.onEnqueued(runId, listener),
     }),
   });
-  const registry = new RunRegistry({ runService, eventLogMaxBytes: options.eventLogMaxBytes, retentionMs: options.retentionMs });
+  const registry = new RunRegistry(runService, { eventLogMaxBytes: options.eventLogMaxBytes, retentionMs: options.retentionMs });
   const server = await createTestServer({
     conversationService, registry,
     interactionBroker: broker, steeringQueue: steering,
     conversationStore: store,
-    workspaceSelection,
+    workspaceService,
     conversationOpenService,
     fullAccessAvailable: true,
     ...(options.staticDirectory === undefined ? {} : { staticDirectory: options.staticDirectory }),

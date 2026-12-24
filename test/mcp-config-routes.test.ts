@@ -1,6 +1,6 @@
+import { createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import { ConversationService } from "../src/application/conversation-service.js";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { RunRegistry } from "../src/application/run-registry.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { initializeSqliteSchema, openSqliteDatabase, SQLiteConversationStore } from "../src/infrastructure/sqlite/index.js";
@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { McpConfigOptions } from "../src/http/mcp-config.controller.js";
+import type { McpConfigOptions } from "../src/http/mcp/mcp-config.controller.js";
 import { readUserMcpConfig } from "../src/infrastructure/workspace-mcp-config.js";
 import type { WorkspaceMcpServerConfig } from "../src/infrastructure/workspace-mcp-config.js";
 import type { McpProbeResult } from "../src/mcp/probe.js";
@@ -26,7 +26,7 @@ async function startServer({ allowedOrigin, fullAccessAvailable, ...mcpConfig }:
   const db = openSqliteDatabase(":memory:");
   initializeSqliteSchema(db);
   const conversationStore = new SQLiteConversationStore(db);
-  const runService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore,
     workspaceRuntimeProvider: { async get() { throw new Error("Unexpected workspace request"); } },
     provider: { model: "test", async *stream() { throw new Error("Unexpected model call"); } },
@@ -34,7 +34,7 @@ async function startServer({ allowedOrigin, fullAccessAvailable, ...mcpConfig }:
   });
   const server = await createTestServer({
     conversationService: new ConversationService(conversationStore),
-    registry: new RunRegistry({ runService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin,
     fullAccessAvailable,

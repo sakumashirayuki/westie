@@ -3,7 +3,7 @@ import test from "node:test";
 import { AgentEventType } from "../src/agent-events.js";
 import { ToolExecutionError } from "../src/tools.js";
 import { RunRegistry } from "../src/application/run-registry.js";
-import type { StartedConversationRun } from "../src/application/conversation-run-service.js";
+import type { StartedConversationRun } from "../src/application/run-execution-service.js";
 import type { RunEventSource } from "../src/run-stream.js";
 
 function service() {
@@ -38,7 +38,7 @@ function service() {
 
 test("child cancellation requires the owning parent run and is idempotent after completion", () => {
   const runService = service();
-  const registry = new RunRegistry({ runService });
+  const registry = new RunRegistry(runService);
   registry.start({ conversationId: "c1", input: "one" });
   registry.start({ conversationId: "c2", input: "two" });
   assert.deepEqual(registry.cancelChild("parent-2", "child-1"), "not_found");

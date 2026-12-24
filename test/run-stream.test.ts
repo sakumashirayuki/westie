@@ -4,7 +4,7 @@ import { AgentEventFactory } from "../src/agent-events.js";
 import { RunEventLog } from "../src/application/run-event-log.js";
 import { RunRegistry } from "../src/application/run-registry.js";
 import { emptyRunUsageTotals } from "../src/run-usage.js";
-import { formatSseEvent } from "../src/http/sse.js";
+import { formatSseEvent } from "../src/http/shared/sse.js";
 import type { RunStreamRecord } from "../src/run-stream.js";
 
 test("transport replay uses stream positions when parent and child event numbers overlap", async () => {
@@ -55,21 +55,19 @@ test("child completion leaves the parent running and does not change its fallbac
   let failParent!: () => void;
   const gate = new Promise<void>(resolve => { failParent = resolve; });
   const registry = new RunRegistry({
-    runService: {
-      startRun() {
-        return {
-          runId: "parent",
-          events: (async function* () {
-            yield { event: parent.runStarted() };
-            yield {
-              event: { ...child.runCompleted(1, "final", emptyRunUsageTotals()), seq: 99 },
-              subAgent: { toolCallId: "delegate", parentStep: 1 },
-            };
-            await gate;
-            throw new Error("parent provider failed");
-          })(),
-        };
-      },
+    startRun() {
+      return {
+        runId: "parent",
+        events: (async function* () {
+          yield { event: parent.runStarted() };
+          yield {
+            event: { ...child.runCompleted(1, "final", emptyRunUsageTotals()), seq: 99 },
+            subAgent: { toolCallId: "delegate", parentStep: 1 },
+          };
+          await gate;
+          throw new Error("parent provider failed");
+        })(),
+      };
     },
   });
   registry.start({ conversationId: "conversation", input: "task" });

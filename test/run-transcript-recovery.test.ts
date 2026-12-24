@@ -1,10 +1,10 @@
+import { createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { z } from "zod";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { openSqliteDatabase, SQLiteConversationStore } from "../src/infrastructure/sqlite/index.js";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import { defineTool } from "../src/tools.js";
@@ -49,7 +49,7 @@ test("restart preserves completed tools and delivers a child report once before 
       },
     },
   };
-  const service = new ConversationRunService({
+  const service = createRunExecutionService({
     ...runtime,
     conversationStore: store,
     provider: providerFromTurnFactory((request) => {
@@ -97,7 +97,7 @@ test("restart preserves completed tools and delivers a child report once before 
     assert.equal(row?.transcript_bytes, transcriptBytes(history.slice(1)));
 
     let input: readonly TranscriptMessage[] = [];
-    const next = new ConversationRunService({
+    const next = createRunExecutionService({
       ...runtime,
       conversationStore: recovered,
       provider: providerFromTurnFactory((request) => {
@@ -124,7 +124,7 @@ test("out-of-order completions stay paired and a failed replacement rolls back t
       return path;
     },
   });
-  const service = new ConversationRunService({
+  const service = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -225,7 +225,7 @@ test("a restart reuses every adopted compaction before the parent finishes", asy
       return finalTurn("done");
     }, capacity),
   };
-  const service = new ConversationRunService({ ...options, conversationStore: store });
+  const service = createRunExecutionService({ ...options, conversationStore: store });
   for await (const _ of service.startRun({ conversationId: id, input: "开始" }).events) { /* drain */ }
   assert.equal(summaries, 3);
   const expected = store.loadConversationCompactions(id);
@@ -233,7 +233,7 @@ test("a restart reuses every adopted compaction before the parent finishes", asy
   const recovered = new SQLiteConversationStore(openSqliteDatabase(path));
   t.after(() => recovered.close());
   assert.equal(recovered.recoverStaleRuns(), 1);
-  const next = new ConversationRunService({ ...options, conversationStore: recovered });
+  const next = createRunExecutionService({ ...options, conversationStore: recovered });
   for await (const _ of next.startRun({ conversationId: id, input: "继续" }).events) { /* drain */ }
   assert.equal(recovered.getConversation(id).turns.at(-1)?.assistantMessage, "resumed");
   assert.deepEqual(recovered.loadConversationCompactions(id), expected);
@@ -253,7 +253,7 @@ test("one batch of parallel tools writes its finished transcript only once", asy
     execute: () => "sample",
   });
   const call = (i: number) => ({ callId: `read-${i}`, name: "read", arguments: "{}" });
-  const service = new ConversationRunService({
+  const service = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {

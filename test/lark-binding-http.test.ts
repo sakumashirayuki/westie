@@ -1,10 +1,10 @@
+import { createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import type { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { ConversationService } from "../src/application/conversation-service.js";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { LarkBindingTokenStore } from "../src/application/lark-binding-token-store.js";
 import { RunRegistry } from "../src/application/run-registry.js";
@@ -26,7 +26,7 @@ test("lark capability, binding issue/get/unbind round-trip over HTTP", async (t)
     "workspace_sandbox",
   );
   const conversationService = new ConversationService(conversationStore);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -43,7 +43,7 @@ test("lark capability, binding issue/get/unbind round-trip over HTTP", async (t)
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     lark: {
       bindingStore: larkBindingStore,
@@ -119,7 +119,7 @@ test("trusted Lark binding routes honor the configured allowedOrigin", async (t)
     "workspace_sandbox",
   );
   const conversationService = new ConversationService(conversationStore);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -136,7 +136,7 @@ test("trusted Lark binding routes honor the configured allowedOrigin", async (t)
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://localhost:5173",
     lark: {
@@ -201,7 +201,7 @@ test("rename response keeps the larkBound decoration in sync with the binding", 
     "workspace_sandbox",
   );
   const conversationService = new ConversationService(conversationStore);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -218,7 +218,7 @@ test("rename response keeps the larkBound decoration in sync with the binding", 
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     lark: {
       bindingStore: larkBindingStore,
@@ -282,7 +282,7 @@ test("lark binding codes require a root and closed child routes answer 410", asy
     VALUES ('oc-closed', 'ou-1', ?, '2026-01-01T00:00:00.000Z')
   `).run(child);
   const conversationService = new ConversationService(conversationStore);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -299,7 +299,7 @@ test("lark binding codes require a root and closed child routes answer 410", asy
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     lark: {
       bindingStore: larkBindingStore,

@@ -1,0 +1,16 @@
+export const SERVER_CONFIG = Symbol("SERVER_CONFIG");
+export const SERVER_OPTIONS = Symbol("SERVER_OPTIONS");
+export const SQLITE_DATABASE = Symbol("SQLITE_DATABASE");
+export const CONVERSATION_STORE = Symbol("CONVERSATION_STORE");
+export const LLM_PROVIDER = Symbol("LLM_PROVIDER");
+export const SUPPORTS_IMAGE_INPUT = Symbol("SUPPORTS_IMAGE_INPUT");
+export const HOST_DIRECTORY_PICKER = Symbol("HOST_DIRECTORY_PICKER");
+export const HOST_FILE_PICKER = Symbol("HOST_FILE_PICKER");
+export const WORKSPACE_RUNTIME_PROVIDER = Symbol("WORKSPACE_RUNTIME_PROVIDER");
+export const PROJECT_SERVICES = Symbol("PROJECT_SERVICES");
+export const MEMORY_RUNTIME = Symbol("MEMORY_RUNTIME");
+export const INTERACTION_BROKER = Symbol("INTERACTION_BROKER");
+export const RUN_OPTIONS = Symbol("RUN_OPTIONS");
+export const RUN_REGISTRY_OPTIONS = Symbol("RUN_REGISTRY_OPTIONS");
+export const LARK_BRIDGE = Symbol("LARK_BRIDGE");
+export const LARK_BINDING = Symbol("LARK_BINDING");

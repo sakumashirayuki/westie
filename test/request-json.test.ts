@@ -5,7 +5,7 @@ import test from "node:test";
 
 import { z } from "zod";
 
-import { parseJsonRequest } from "../src/http/request-json.js";
+import { parseJsonRequest } from "../src/http/shared/request-json.js";
 
 const schema = z.strictObject({
   value: z.string().min(1),
