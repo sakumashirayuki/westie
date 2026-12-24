@@ -6,7 +6,7 @@ import {
   applyCors,
   evaluateFullAccessRequest,
   isTrustedHostActionOrigin,
-} from "../src/http/origin-policy.js";
+} from "../src/http/shared/origin-policy.js";
 
 test("CORS exposes only the exact configured origin", () => {
   const matching = response();

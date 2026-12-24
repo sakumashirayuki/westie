@@ -7,7 +7,7 @@ import type {
   RunActivityEvent,
   RunRegistry,
 } from "../src/application/run-registry.js";
-import { RunActivityRoute } from "../src/http/run-activity-route.js";
+import { RunActivityHandler } from "../src/http/runs/run-activity-handler.js";
 
 /** 写缓冲区一直满着的响应：write 永远返回 false，也永远不会 drain。 */
 class StalledResponse extends EventEmitter {
@@ -53,7 +53,7 @@ test("runs:watch does not leak a rejection when the client disconnects while run
     const { registry, listeners } = fakeRegistry();
     const request = Object.assign(new EventEmitter(), { method: "GET" });
     const response = new StalledResponse();
-    const route = new RunActivityRoute(registry);
+    const route = new RunActivityHandler(registry);
 
     const handled = route.handle(
       request as unknown as IncomingMessage,

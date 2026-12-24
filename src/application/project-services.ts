@@ -1,15 +1,6 @@
-/**
- * 新建会话的项目与会话装配：把 Git 读取、目录识别、worktree 创建和操作日志
- * 组合成接口层需要的服务。宿主装配在 `server-bootstrap.ts`，测试可传入自定义
- * Git 可执行文件或 worktree 根目录，不需要真实 `~/.westie`。
- */
-import { ConversationOpenService } from "./conversation-open-service.js";
-import type { ConversationService } from "./conversation-service.js";
-import type { ConversationStore } from "./conversation-store.js";
 import { GitProjectService } from "./git-project-service.js";
 import { ProjectInspection } from "./project-inspection.js";
 import { SelectionTokenStore } from "./project-selection-tokens.js";
-import type { WorkspaceRuntimeProvider } from "./workspace-runtime.js";
 import { GitWorkspaceStatusSource } from "./workspace-status.js";
 import type { WorkspaceStatusDependencies } from "./conversation-service.js";
 import { GitProcessRunner } from "../infrastructure/git-process-runner.js";
@@ -20,8 +11,6 @@ import { WorktreeCreator } from "./worktree-creation.js";
 const SELECTION_TOKEN_TTL_MS = 5 * 60 * 1000;
 
 export interface ProjectServicesOptions {
-  readonly conversationStore: ConversationStore;
-  readonly workspaceRuntimeProvider: WorkspaceRuntimeProvider;
   readonly worktreeOperations: SQLiteWorktreeOperationStore;
   /** 覆盖 Git 可执行文件，测试用它避免依赖宿主安装。 */
   readonly gitExecutable?: string;
@@ -41,8 +30,6 @@ export interface ProjectServices {
   readonly selectionTokens: SelectionTokenStore;
   /** 会话读取时使用的项目识别与目录探测依赖。 */
   readonly statusDependencies: WorkspaceStatusDependencies;
-  /** 创建会话服务；已完成的操作通过会话服务读取详情。 */
-  createOpenService(conversationService: ConversationService): ConversationOpenService;
 }
 
 export function createProjectServices(
@@ -78,19 +65,6 @@ export function createProjectServices(
         // 普通目录才写成 dir:。
         return inspection?.assignment ?? null;
       },
-    },
-    createOpenService(conversationService) {
-      return new ConversationOpenService({
-        conversationService,
-        conversationStore: options.conversationStore,
-        workspaceRuntimeProvider: options.workspaceRuntimeProvider,
-        git,
-        gitRunner,
-        projectInspection,
-        worktreeCreator,
-        worktreeOperations: options.worktreeOperations,
-        selectionTokens,
-      });
     },
   };
 }

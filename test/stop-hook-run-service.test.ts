@@ -1,10 +1,10 @@
+import { createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import type { AgentEvent } from "../src/agent-events.js";
 import type { WorkspaceRuntimeProvider } from "../src/application/workspace-runtime.js";
 import type { LlmProvider } from "../src/provider-protocol.js";
@@ -98,7 +98,7 @@ test("注入项目级完成检查，并把放行与拒绝交给主循环", async
     const { loadStopHookConfig } = await import(
       "../src/infrastructure/workspace-stop-hook-config.js"
     );
-    const service = new ConversationRunService({
+    const service = createRunExecutionService({
       loadWorkspaceInstructions: async () => undefined,
       loadStopHookConfig,
       conversationStore: store,
@@ -178,7 +178,7 @@ test("配置文件非法时本轮以 STOP_HOOK_CONFIG_INVALID 失败", async (t)
     const { loadStopHookConfig } = await import(
       "../src/infrastructure/workspace-stop-hook-config.js"
     );
-    const service = new ConversationRunService({
+    const service = createRunExecutionService({
       loadWorkspaceInstructions: async () => undefined,
       loadStopHookConfig,
       conversationStore: store,

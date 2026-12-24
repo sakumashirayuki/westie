@@ -1,3 +1,4 @@
+import { createConversationService, createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -7,7 +8,6 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import {
   InvalidConversationListRequestError,
   MAX_CONVERSATION_LIST_LIMIT,
@@ -55,7 +55,7 @@ test("listing an identified project does not probe Git status", async (t) => {
     { projectKey: "git:/workspace/.git", projectRoot: "/workspace" },
     "main",
   );
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     statusSource: {
       createProbeCache: () => {
         throw new Error("identified project should not be probed for a list");
@@ -178,7 +178,7 @@ test("GET conversations validates query parameters", async (t) => {
   setUpdatedAt(database, older.id, "2026-07-28T01:00:00.000Z");
   setUpdatedAt(database, newer.id, "2026-07-28T02:00:00.000Z");
   const conversationService = new ConversationService(store);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -195,7 +195,7 @@ test("GET conversations validates query parameters", async (t) => {
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -296,7 +296,7 @@ test("GET conversations validates query parameters", async (t) => {
 test("DELETE conversation enforces deletion, busy, origin, and method contracts", async (t) => {
   const { store } = await createStore(t);
   const conversationService = new ConversationService(store);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -313,7 +313,7 @@ test("DELETE conversation enforces deletion, busy, origin, and method contracts"
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
   });
@@ -394,7 +394,7 @@ test("DELETE conversation enforces deletion, busy, origin, and method contracts"
 test("OPTIONS preflight advertises PATCH for the conversation path", async (t) => {
   const { store } = await createStore(t);
   const conversationService = new ConversationService(store);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -411,7 +411,7 @@ test("OPTIONS preflight advertises PATCH for the conversation path", async (t) =
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
   });
@@ -449,7 +449,7 @@ test("OPTIONS preflight advertises PATCH for the conversation path", async (t) =
 test("the conversation item path supports HEAD and advertises allowed methods", async (t) => {
   const { store } = await createStore(t);
   const conversationService = new ConversationService(store);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -466,7 +466,7 @@ test("the conversation item path supports HEAD and advertises allowed methods", 
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -515,7 +515,7 @@ test("the conversation item path supports HEAD and advertises allowed methods", 
 test("PATCH conversation renames, clears, and enforces its contracts", async (t) => {
   const { database, store } = await createStore(t);
   const conversationService = new ConversationService(store);
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -532,7 +532,7 @@ test("PATCH conversation renames, clears, and enforces its contracts", async (t)
   });
   const server = await createTestServer({
     conversationService,
-    registry: new RunRegistry({ runService: conversationRunService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
   });

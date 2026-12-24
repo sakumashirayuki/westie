@@ -1,6 +1,6 @@
 # Westie 应用层依赖注入与生命周期管理重构
 
-2026-12-22 · 基线 `67ad64e` · [第一阶段方案](2026-12-17-nestjs-server-migration-technical-spec.md) · [PR #14](https://github.com/sakumashirayuki/westie/pull/14)
+2026-12-22 · 基线 [`67ad64e`](https://github.com/sakumashirayuki/westie/commit/67ad64e9a11662aefa1a6c567494df7ead432c4b) · [第一阶段方案](2026-12-17-nestjs-server-migration-technical-spec.md) · [PR #14](https://github.com/sakumashirayuki/westie/pull/14)
 
 NestJS 统一管理应用服务的创建、共享和启停。HTTP 层删除七个 Route 类，保留三个处理长连接的 SSE handler。
 
@@ -10,7 +10,7 @@ NestJS 统一管理应用服务的创建、共享和启停。HTTP 层删除七�
 
 ### 1.1 服务装配与共享
 
-[`server-bootstrap.ts`](../../src/server-bootstrap.ts) 手工创建服务，用 [`HttpModule.register()`](../../src/http/http.module.ts) 的 `useValue` 将 HTTP 所需实例交给 Nest。当前的装配关系如下，箭头表示传入现成的依赖。
+[`server-bootstrap.ts`](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/server-bootstrap.ts) 手工创建服务，用 [`HttpModule.register()`](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/http.module.ts) 的 `useValue` 将 HTTP 所需实例交给 Nest。当前的装配关系如下，箭头表示传入现成的依赖。
 
 ```text
 server-bootstrap.ts
@@ -20,7 +20,7 @@ server-bootstrap.ts
 
 Nest 负责 HTTP 路由、Controller、Guard、Pipe、Filter 和 HTTP 层依赖注入。
 
-[新建会话](../../web/src/hooks/useProjectOpen.ts)时，用户选中 Git 目录后，网页用返回的 `selectionToken` 并行查询分支和 worktree。用户可以直接关闭弹窗，只有提交后才创建会话。从侧栏已登记项目进入时，网页直接用 `projectKey` 查询。
+[新建会话](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/web/src/hooks/useProjectOpen.ts)时，用户选中 Git 目录后，网页用返回的 `selectionToken` 并行查询分支和 worktree。用户可以直接关闭弹窗，只有提交后才创建会话。从侧栏已登记项目进入时，网页直接用 `projectKey` 查询。
 
 网页发消息时，`runs:stream` 通过 RunRegistry 启动 ConversationRunService，后者在 SQLite 创建 Run、加载工作区工具并调用模型。网页通过 SSE 接收事件。飞书也能开轮，两端运行中追加的消息（steering）进入同一个 RunSteeringQueue。
 
@@ -32,13 +32,13 @@ Nest 负责 HTTP 路由、Controller、Guard、Pipe、Filter 和 HTTP 层依赖�
 
 ### 1.2 启停与资源归属
 
-[`server-main.ts`](../../src/server-main.ts)、[Electron 后端](../../desktop/backend-entry.mjs)和[评测入口](../../scripts/eval-server.mjs)处理信号或 IPC，统一使用 `startAgentServer()` 返回的 `{ url, close }`。[`CLI`](../../src/index.ts) 直接调用 Agent 核心、工具和 MCP。
+[`server-main.ts`](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/server-main.ts)、[Electron 后端](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/desktop/backend-entry.mjs)和[评测入口](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/scripts/eval-server.mjs)处理信号或 IPC，统一使用 `startAgentServer()` 返回的 `{ url, close }`。[`CLI`](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/index.ts) 直接调用 Agent 核心、工具和 MCP。
 
 - 启动时，宿主迁移 SQLite、恢复 worktree 和中断 Run，初始化持久进程管理器，创建业务服务和飞书桥，再初始化 Nest、启动飞书、监听 HTTP。
 - 关闭时，宿主停止接收连接，依次处理飞书入站、Run 取消、飞书出站、残余连接，再关闭 Nest、持久进程、SQLite 和 MCP。
-- [现有清理逻辑](../../src/server-bootstrap.ts) 用连续的 `.finally()` 保证 Nest、持久进程管理器或数据库关闭失败后仍继续清理。启动失败时，宿主尝试释放已取得的资源，记录清理错误并抛回原启动错误。
+- [现有清理逻辑](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/server-bootstrap.ts) 用连续的 `.finally()` 保证 Nest、持久进程管理器或数据库关闭失败后仍继续清理。启动失败时，宿主尝试释放已取得的资源，记录清理错误并抛回原启动错误。
 
-[`server.ts`](../../src/server.ts) 用 Nest 的 NodeRouter 创建实际监听的 HTTP Server。NodeAdapter 的内部 Server 从未监听，`app.close()` 只负责后者。
+[`server.ts`](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/server.ts) 用 Nest 的 NodeRouter 创建实际监听的 HTTP Server。NodeAdapter 的内部 Server 从未监听，`app.close()` 只负责后者。
 
 ## 2. 问题与设计选择
 
@@ -104,9 +104,9 @@ flowchart LR
 | `useFactory` | 创建资源、调用已有工厂或组合配置与回调，依赖列在 `inject` 中 | SQLite、模型、MCP、runtime、ProjectServices、Run 配置和飞书桥 |
 | `useValue` | 直接使用宿主提供的值 | 配置、启动选项和 ServerResourceCleanup |
 
-在 [`tsconfig.json`](../../tsconfig.json) 中开启 `emitDecoratorMetadata`，保留 `experimentalDecorators` 和 [服务入口](../../src/server.ts) 的 `reflect-metadata` 导入。应用服务和生命周期适配器标记 `@Injectable()`，Controller 保留 `@Controller()`。
+在 [`tsconfig.json`](../../tsconfig.json) 中开启 `emitDecoratorMetadata`，保留 `experimentalDecorators` 和 [服务入口](../../src/server-bootstrap.ts) 的 `reflect-metadata` 导入。应用服务和生命周期适配器标记 `@Injectable()`，Controller 保留 `@Controller()`。
 
-以 [ConversationRunAccess](../../src/http/conversation-run-access.ts) 为例，Nest 从构造参数的类型元数据中取得按值导入的 `ConversationService`。两个配置值仍用 `@Inject` 指定注入标识（token）。
+以 [ConversationRunAccess](../../src/http/runs/conversation-run-access.ts) 为例，Nest 从构造参数的类型元数据中取得按值导入的 `ConversationService`。两个配置值仍用 `@Inject` 指定注入标识（token）。
 
 ```diff
 -    @Inject(ConversationService) private readonly conversations: ConversationService,
@@ -126,9 +126,9 @@ flowchart LR
 | --- | --- |
 | InfrastructureModule | 数据库迁移完成后再提供 `SQLITE_DATABASE` 和 `CONVERSATION_STORE`。由 `LLM_PROVIDER` 推导 `SUPPORTS_IMAGE_INPUT`，供会话详情和开轮校验共用。`HOST_DIRECTORY_PICKER` 支持宿主覆盖，`HOST_FILE_PICKER` 使用 MacOsHostFilePicker |
 | ConversationModule | `PROJECT_SERVICES` 和 `MEMORY_RUNTIME` 复用现有工厂 |
-| RunModule | `RUN_OPTIONS` 只保留预算参数和[现有回调](../../src/server-bootstrap.ts)。`INTERACTION_BROKER` 由工具执行和审批共用 |
+| RunModule | `RUN_OPTIONS` 只保留预算参数和[现有回调](../../src/nest/run.module.ts)。`INTERACTION_BROKER` 由工具执行和审批共用 |
 | LarkModule | `LARK_BINDING` 通过 `useExisting: LARK_BRIDGE` 复用同一实例。LarkBindingStore 取自 `bridge.bindingStore`，禁用飞书时仍可查绑定 |
-| HttpModule | 保留 `ALLOWED_ORIGIN`、`FULL_ACCESS_AVAILABLE` 和 `MCP_CONFIG` 的[现有取值](../../src/server-bootstrap.ts) |
+| HttpModule | 保留 `ALLOWED_ORIGIN`、`FULL_ACCESS_AVAILABLE` 和 `MCP_CONFIG` 的[现有取值](../../src/http/http.module.ts) |
 
 ### 3.3 RunRegistry 的构造函数改造
 
@@ -162,26 +162,26 @@ flowchart LR
 
 以取消 Run 为例，RunController 校验来源和会话访问权限，调用 `RunControlService.cancel(conversation, runId)`。服务检查归属和状态并发起取消，Controller 返回 `202 { runId, status: "cancelling" }`。
 
-删除以下七个 Route 类。Controller 负责请求校验，只向服务传递业务参数和可选的 `AbortSignal`。新增业务错误携带 `code` 和可选的 `reason`，由 [HTTP 层](../../src/http/http-error.filter.ts) 映射状态码和文案。
+删除以下七个 Route 类。Controller 负责请求校验，只向服务传递业务参数和可选的 `AbortSignal`。新增业务错误携带 `code` 和可选的 `reason`，由 [HTTP 层](../../src/http/shared/http-error.filter.ts) 映射状态码和文案。
 
 | 原 Route | 接管入口 | 调用对象 |
 | --- | --- | --- |
-| [WorkspaceProjectsRoutes](../../src/http/workspace-projects-route.ts)、[ProjectWorkspaceRoutes](../../src/http/project-workspace-routes.ts) | [WorkspaceController](../../src/http/workspace.controller.ts) | 选目录和查项目调用 WorkspaceService，打开会话和查询创建操作调用 ConversationOpenService |
-| [RunCancelRoute](../../src/http/conversation-run-cancel-route.ts)、[SubAgentCancelRoute](../../src/http/conversation-sub-agent-cancel-route.ts)、[RunSteerRoute](../../src/http/conversation-run-steer-route.ts) | RunController | RunControlService |
-| [InteractionRoutes](../../src/http/interaction-routes.ts) | InteractionController | 普通响应调用 `broker.resolve`，文件授权调用 WorkspaceGrantInteractionService |
-| [AttachmentRoute](../../src/http/conversation-attachment-route.ts) | ConversationController | 直接调用 `store.readAttachment`，保留归属检查及二进制响应头 |
+| [WorkspaceProjectsRoutes](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/workspace-projects-route.ts)、[ProjectWorkspaceRoutes](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/project-workspace-routes.ts) | [WorkspaceController](../../src/http/workspaces/workspace.controller.ts) | 选目录和查项目调用 WorkspaceService，打开会话和查询创建操作调用 ConversationOpenService |
+| [RunCancelRoute](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/conversation-run-cancel-route.ts)、[SubAgentCancelRoute](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/conversation-sub-agent-cancel-route.ts)、[RunSteerRoute](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/conversation-run-steer-route.ts) | [RunController](../../src/http/runs/run.controller.ts) | [RunControlService](../../src/application/run-control-service.ts) |
+| [InteractionRoutes](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/interaction-routes.ts) | [InteractionController](../../src/http/interactions/interaction.controller.ts) | 普通响应调用 `broker.resolve`，文件授权调用 WorkspaceGrantInteractionService |
+| [AttachmentRoute](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/conversation-attachment-route.ts) | [ConversationController](../../src/http/conversations/conversation.controller.ts) | 直接调用 `store.readAttachment`，保留归属检查及二进制响应头 |
 
 普通 JSON 由 Nest 序列化，附件和 SSE 用 `@Res()` 直接写响应。三个 SSE handler 负责响应头、订阅、背压和断连。
 
 | 用户操作 | 原 Route → 目标 handler | 事件来源 |
 | --- | --- | --- |
-| 发消息 | [RunSseRoute](../../src/http/conversation-run-sse-route.ts) → RunStreamHandler | `RunControlService.start` 返回 runId 后，从头订阅该 Run 的事件 |
-| 刷新、重连或切回会话 | [RunEventsRoute](../../src/http/conversation-run-events-route.ts) → RunEventsHandler | `RunControlService.inspectReplay` 通过后，按游标续传或获取快照，再接收实时事件 |
-| 查看侧栏 | [RunActivityRoute](../../src/http/run-activity-route.ts) → RunActivityHandler | 先发送 Registry 的活跃 Run 快照，再推送各会话的 `run.state` |
+| 发消息 | [RunSseRoute](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/conversation-run-sse-route.ts) → [RunStreamHandler](../../src/http/runs/run-stream-handler.ts) | `RunControlService.start` 返回 runId 后，从头订阅该 Run 的事件 |
+| 刷新、重连或切回会话 | [RunEventsRoute](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/conversation-run-events-route.ts) → [RunEventsHandler](../../src/http/runs/run-events-handler.ts) | `RunControlService.inspectReplay` 通过后，按游标续传或获取快照，再接收实时事件 |
+| 查看侧栏 | [RunActivityRoute](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/run-activity-route.ts) → [RunActivityHandler](../../src/http/runs/run-activity-handler.ts) | 先发送 Registry 的活跃 Run 快照，再推送各会话的 `run.state` |
 
-**断连处理的职责迁移。** SSE 断连仍只取消订阅，Run 继续执行。选目录和文件授权的断连监听从 Route 移到 Controller，由 Controller 将[断连信号](../../src/http/client-disconnect.ts)传给服务，在 `finally` 中释放监听。WorkspaceService 沿用原逻辑，将信号传给目录选择器和 Git，签发令牌前再次检查信号。
+**断连处理的职责迁移。** SSE 断连仍只取消订阅，Run 继续执行。选目录和文件授权的断连监听从 Route 移到 Controller，由 Controller 将[断连信号](../../src/http/shared/client-disconnect.ts)传给服务，在 `finally` 中释放监听。WorkspaceService 沿用原逻辑，将信号传给目录选择器和 Git，签发令牌前再次检查信号。
 
-**新增断连检查。** 当前实现中，用户选完文件后若在 [realpath/stat](../../src/http/interaction-routes.ts) 等待期间断连，路径校验通过后仍可能提交批准。改造后，WorkspaceGrantInteractionService 在提交前执行 `signal?.throwIfAborted()`，通过后立即同步调用 `broker.resolve`。已提交的结果保留。
+**新增断连检查。** 当前实现中，用户选完文件后若在 [realpath/stat](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/http/interaction-routes.ts) 等待期间断连，路径校验通过后仍可能提交批准。改造后，[WorkspaceGrantInteractionService](../../src/application/workspace-grant-interaction-service.ts) 在提交前执行 `signal?.throwIfAborted()`，通过后立即同步调用 `broker.resolve`。已提交的结果保留。
 
 ### 4.2 应用服务接口
 
@@ -226,7 +226,7 @@ declare class RunControlService {
 }
 ```
 
-- `start` 接收通过[请求校验](../../src/http/conversation-run-sse-route.ts)的输入，从 [ConversationRunAccess](../../src/http/conversation-run-access.ts) 返回的 `ConversationView` 取会话 ID，依次检查幂等键、[校验附件](../../src/attachments.ts)，再组装 [StartRunCommand](../../src/application/run-registry.ts) 交给 RunRegistry。
+- `start` 接收通过[请求校验](../../src/http/runs/run-stream-handler.ts)的输入，从 [ConversationRunAccess](../../src/http/runs/conversation-run-access.ts) 返回的 `ConversationView` 取会话 ID，依次检查幂等键、[校验附件](../../src/attachments.ts)，再组装 [StartRunCommand](../../src/application/run-registry.ts) 交给 RunRegistry。
 - `cancel` 和 `inspectReplay` 先按会话与 Run ID 查 Registry，未命中时调用 `findRunStatus` 查询会话历史。该函数从 ConversationRunAccess 迁入。
 - `cancelChild` 先核对父 Run 归属，Registry 未命中时只查该父 Run 的子任务历史。
 - `assertSteeringAvailable` 检查 store 和 queue 是否可用。`steer` 检查归档状态和活动 Run ID，从读取 ID 到入队之间没有 `await`。
@@ -257,7 +257,7 @@ declare class WorkspaceGrantInteractionService {
 | ApplicationLifecycle.onApplicationBootstrap | 将过期入站记录清理、定时器和 LarkClient 创建从飞书桥构造阶段移到 [bridge.start](../../src/lark/lark-bridge.ts)。仅启用飞书时创建 client 并连接。清理或构造失败则启动失败，WS 连接失败仅记录日志 |
 | 宿主 listen | 返回实际 URL，桌面后端发送 ready |
 
-[`NestFactory.create`](../../src/server.ts) 沿用 `bodyParser: false`、`abortOnError: false` 和 `logger: ["error"]`。HTTP 层继续自行读取请求体，Provider 创建失败时由宿主接管清理。
+[`NestFactory.create`](../../src/server-bootstrap.ts) 沿用 `bodyParser: false`、`abortOnError: false` 和 `logger: ["error"]`。HTTP 层继续自行读取请求体，Provider 创建失败时由宿主接管清理。
 
 runtime 工厂注入 InfrastructureLifecycle，首次创建工作区 runtime 时才读取 manager。InfrastructureLifecycle 只依赖数据库、store、配置、选项和清理记录。飞书出站也在发送时读取 client，避免捕获初始化前的空值。
 
@@ -342,11 +342,11 @@ flowchart TB
 - [数据库打开函数](../../src/infrastructure/sqlite/database.ts) 在返回前执行 PRAGMA。此时宿主尚未拿到数据库实例，因此改由打开函数在 PRAGMA 失败时立即关库。
 - 当前监听失败时，宿主给 `bridge.shutdown` 传入空的取消回调。改造后即使端口占用，也会取消飞书已启动的 Run。仅在未监听或监听失败时忽略 `ERR_SERVER_NOT_RUNNING`。
 
-**关闭失败。** 飞书桥改为分阶段处理错误。入站清理失败仍取消 Run，取消失败仍停止出站并等待 runBridge 收尾。宿主合并 `app.close()` 抛出的错误与 `cleanup.errors`，展开本应用产生的汇总错误，按对象身份去重。单个错误原样抛出，多个错误用 `AggregateError`。
+**关闭失败。** 飞书桥改为分阶段处理错误。入站清理失败仍取消 Run，取消失败仍停止出站并等待 runBridge 收尾。宿主合并 `app.close()` 抛出的错误与 `cleanup.errors`，仅展开飞书桥的 [LarkBridgeShutdownError](../../src/lark/lark-bridge.ts)，保留依赖抛出的原始错误并按对象身份去重。单个错误原样抛出，多个错误用 `AggregateError`。
 
 #### 新增行为 · 关闭期间拒绝启动新 Run
 
-**当前实现。** 用户发送带图消息后，服务可能在图片校验期间开始关闭。停止监听只能阻止新连接，[RunRegistry.cancelAll()](../../src/application/run-registry.ts) 只能取消已登记的 Run。已接收的请求仍可能在图片校验结束后启动 Run，错过这次取消。
+**当前实现。** 用户发送带图消息后，服务可能在图片校验期间开始关闭。停止监听只能阻止新连接，[RunRegistry.cancelAll()](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/application/run-registry.ts) 只能取消已登记的 Run。已接收的请求仍可能在图片校验结束后启动 Run，错过这次取消。
 
 **本次改动。** `beginClosing()` 设置 ServerResourceCleanup 的 `isClosing` 标记，HTTP 入口和 RunControlService 共同读取它。
 
@@ -382,7 +382,7 @@ src/http/
 | `src/nest/tokens.ts` | 新增共享 token |
 | `src/nest/{infrastructure-lifecycle,application-lifecycle,server-resource-cleanup}.ts` | 新增 3 个启停与清理文件 |
 | `src/application/{conversation-service,run-registry}.ts` | 改用构造函数注入，分离服务依赖和配置 |
-| [`conversation-run-service.ts`](../../src/application/conversation-run-service.ts) → `src/application/run-execution-service.ts` | 类名改为 RunExecutionService，配置类型改为 RunExecutionServiceOptions，改用构造函数注入，同步更新引用和测试文件名 |
+| [`conversation-run-service.ts`](https://github.com/sakumashirayuki/westie/blob/67ad64e9a11662aefa1a6c567494df7ead432c4b/src/application/conversation-run-service.ts) → [`src/application/run-execution-service.ts`](../../src/application/run-execution-service.ts) | 类名改为 RunExecutionService，配置类型改为 RunExecutionServiceOptions，改用构造函数注入，同步更新引用和测试文件名 |
 | [`project-services.ts`](../../src/application/project-services.ts) | 移除 createOpenService 及仅供它使用的 conversationStore、workspaceRuntimeProvider 入参 |
 | `src/application/workspace-service.ts` | 新增 WorkspaceService，迁入选目录、describeProject、项目查询逻辑和 ProjectQueryTarget、ProjectDescription |
 | [`conversation-open-service.ts`](../../src/application/conversation-open-service.ts) | 改用构造函数注入，与 WorkspaceService 复用 ConversationStore.findConversationProject 和 GitProjectService.verifyProject |

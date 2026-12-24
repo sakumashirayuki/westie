@@ -1,3 +1,5 @@
+import { Inject, Injectable } from "@nestjs/common";
+import { CONVERSATION_STORE, LLM_PROVIDER, PROJECT_SERVICES } from "../nest/tokens.js";
 import { basename } from "node:path";
 
 import type {
@@ -26,7 +28,7 @@ import {
   type ConversationFinishResult,
 } from "../domain/conversation-fork.js";
 import type { LlmProvider } from "../provider-protocol.js";
-import type { ContextBudget } from "./context-budget.js";
+import { ContextBudget } from "./context-budget.js";
 import { ConversationArchiveGate } from "./conversation-archive-gate.js";
 import { selectForkSummaryContext } from "./fork-summary.js";
 import { generateForkSummaryDraft, type ForkSummaryDraft } from "./fork-summary-generation.js";
@@ -36,7 +38,7 @@ import type {
   SQLiteWorktreeOperationStore,
   WorktreeOperationRecord,
 } from "../infrastructure/sqlite/worktree-operation-store.js";
-import type { ToolGrantStore } from "./tool-grant-store.js";
+import { InMemoryToolGrantStore, type ToolGrantStore } from "./tool-grant-store.js";
 import {
   deriveWorkspaceKind,
   type WorkspaceProbeCache,
@@ -81,23 +83,10 @@ export class InvalidConversationTitleError extends Error {
   }
 }
 
-export interface ConversationServiceOptions {
-  readonly toolGrantStore?: ToolGrantStore;
-  /** 归档时定位并清理会话创建过的 worktree。 */
+interface ConversationProjects {
   readonly worktreeOperations?: SQLiteWorktreeOperationStore;
-  /** 归档时执行 Git 清理；缺省为 undefined 时不执行任何 Git 操作。 */
   readonly gitRunner?: GitRunner;
-  /**
-   * 已识别项目的目录状态来源。缺省时只返回持久化字段，工作目录状态为
-   * 未知、可用。
-   */
-  readonly statusSource?: WorkspaceStatusDependencies;
-  /** 生成回传草稿使用的模型；缺省时草稿接口返回「暂不可用」。 */
-  readonly provider?: LlmProvider;
-  /** 草稿输入的 token 预算；缺省时由 provider 容量推导。 */
-  readonly budget?: ContextBudget;
-  /** 归档门闩；与 Run 服务共享同一实例时开轮同样被拒绝。 */
-  readonly archiveGate?: ConversationArchiveGate;
+  readonly statusDependencies?: WorkspaceStatusDependencies;
 }
 
 export interface WorkspaceStatusDependencies {
@@ -109,25 +98,16 @@ export interface WorkspaceStatusDependencies {
   ): Promise<ConversationProjectAssignment | null>;
 }
 
+@Injectable()
 export class ConversationService {
-  /** 正在归档的根会话 ID：从预检到目录清理与落库期间拒绝分叉、开轮、归档与删除。 */
-  readonly #archiveGate: ConversationArchiveGate;
-
   constructor(
-    private readonly conversationStore: ConversationStore,
-    private readonly options: ConversationServiceOptions = {},
-  ) {
-    this.#archiveGate = options.archiveGate ?? new ConversationArchiveGate();
-  }
-
-  /** 供 Run 服务复用同一份归档状态。 */
-  get archiveGate(): ConversationArchiveGate {
-    return this.#archiveGate;
-  }
-
-  get toolGrantStore(): ToolGrantStore | undefined {
-    return this.options.toolGrantStore;
-  }
+    @Inject(CONVERSATION_STORE) private readonly conversationStore: ConversationStore,
+    readonly archiveGate: ConversationArchiveGate = new ConversationArchiveGate(),
+    @Inject(InMemoryToolGrantStore) readonly toolGrantStore?: ToolGrantStore,
+    @Inject(LLM_PROVIDER) private readonly provider?: LlmProvider,
+    private readonly budget?: ContextBudget,
+    @Inject(PROJECT_SERVICES) private readonly projects: ConversationProjects = {},
+  ) {}
 
   /**
    * 读取会话详情，并补齐项目归属与工作目录实时状态。
@@ -153,7 +133,7 @@ export class ConversationService {
     // 已结束子会话按详情口径返回 410，而不是根校验的 409。
     this.#assertNotClosed(conversationId);
     this.conversationStore.deleteConversation(conversationId);
-    this.options.toolGrantStore?.clear(conversationId);
+    this.toolGrantStore?.clear(conversationId);
   }
 
   /**
@@ -208,13 +188,13 @@ export class ConversationService {
     if (deepest !== undefined && deepest.id !== conversationId) {
       throw new ConversationHasOpenChildError(conversationId, deepest.id);
     }
-    const provider = this.options.provider;
+    const provider = this.provider;
     if (provider === undefined) {
       throw new ConversationSummaryUnavailableError(
         "Generating a summary draft is unavailable on this server.",
       );
     }
-    const budget = this.options.budget;
+    const budget = this.budget;
     if (budget === undefined) {
       throw new ConversationSummaryUnavailableError(
         "The summary budget is unavailable on this server.",
@@ -239,13 +219,13 @@ export class ConversationService {
   finishFork(command: FinishConversationForkCommand): ConversationFinishResult {
     this.#assertNotArchiving(command.conversationId);
     const result = this.conversationStore.finishFork(command);
-    this.options.toolGrantStore?.clear(command.conversationId);
+    this.toolGrantStore?.clear(command.conversationId);
     return result;
   }
 
   /** 归档进行中的会话不接受任何写入；不同会话之间互不影响。 */
   #assertNotArchiving(conversationId: string): void {
-    this.#archiveGate.assertOpen(conversationId);
+    this.archiveGate.assertOpen(conversationId);
   }
 
   /**
@@ -299,7 +279,7 @@ export class ConversationService {
   async archiveConversation(conversationId: string): Promise<void> {
     // 同一根会话的归档从预检到目录清理与落库期间独占：重复归档、分叉、开轮与
     // 删除都在这里被拒绝，避免目录已删除而会话仍被写入。
-    this.#archiveGate.begin(conversationId);
+    this.archiveGate.begin(conversationId);
     try {
       this.#assertNotClosed(conversationId);
       const conversation = this.conversationStore.getConversation(conversationId);
@@ -312,9 +292,9 @@ export class ConversationService {
       // 根与后代状态先查一次：目录清理不可回滚，必须在任何 Git 操作之前拦住
       // 子会话和还有未结束后代的根。存储层在写事务里会再查一次。
       this.#assertRootWithoutOpenChild(conversationId);
-      const operation = this.options.worktreeOperations
+      const operation = this.projects.worktreeOperations
         ?.findCompletedByConversation(conversationId);
-      if (operation !== undefined && this.options.gitRunner !== undefined) {
+      if (operation !== undefined && this.projects.gitRunner !== undefined) {
         const shared = this.conversationStore.hasActiveConversationAt(
           conversationId,
           operation.targetPath,
@@ -329,7 +309,7 @@ export class ConversationService {
       }
       this.conversationStore.archiveConversation(conversationId);
     } finally {
-      this.#archiveGate.end(conversationId);
+      this.archiveGate.end(conversationId);
     }
   }
 
@@ -453,7 +433,7 @@ export class ConversationService {
   async #removeWorktree(
     operation: WorktreeOperationRecord,
   ): Promise<void> {
-    const runner = this.options.gitRunner!;
+    const runner = this.projects.gitRunner!;
     const cwd = operation.projectRoot;
     const runWorktreeRemove = await runner.run({
       cwd,
@@ -482,7 +462,7 @@ export class ConversationService {
   async #enrichConversation(
     conversation: ConversationSummaryView,
   ): Promise<ConversationSummaryView> {
-    const statusSource = this.options.statusSource;
+    const statusSource = this.projects.statusDependencies;
     if (statusSource === undefined) return { ...conversation };
 
     const canonicalPath = conversation.workspace.canonicalPath;
