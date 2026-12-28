@@ -9,6 +9,7 @@
     "types": ["node"],
     "strict": true,
     "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
     "noEmitOnError": true,
     "sourceMap": true
   },

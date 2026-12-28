@@ -1,3 +1,4 @@
+import { createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import {
@@ -23,8 +24,9 @@ import type {
 } from "../src/provider-protocol.js";
 import type { AgentEvent } from "../src/agent-events.js";
 import { MAX_STEERING_MESSAGE_BYTES } from "../src/protocol.js";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { ConversationService } from "../src/application/conversation-service.js";
+import { ConversationOpenService } from "../src/application/conversation-open-service.js";
+import { WorkspaceService } from "../src/application/workspace-service.js";
 import { createProjectServices } from "../src/application/project-services.js";
 import type { ConversationStore } from "../src/application/conversation-store.js";
 import {
@@ -41,7 +43,7 @@ import { RunRegistry } from "../src/application/run-registry.js";
 import { LarkBindingTokenStore } from "../src/application/lark-binding-token-store.js";
 import type { WorkspaceRuntimeProvider } from "../src/application/workspace-runtime.js";
 import { createTestServer } from "./support/http-server.js";
-import { watchClientDisconnect } from "../src/http/client-disconnect.js";
+import { watchClientDisconnect } from "../src/http/shared/client-disconnect.js";
 import type {
   HostDirectoryPicker,
   HostFilePicker,
@@ -141,20 +143,16 @@ async function createAgentServer(options: TestAgentServerOptions) {
         return { workspaceRoot, executionMode, sandboxRunner: new HostSandboxRunner(), tools: options.tools ?? [] };
       },
     };
-  const conversationService = new ConversationService(conversationStore, {
-    toolGrantStore,
-  });
+  const conversationService = new ConversationService(conversationStore, undefined, toolGrantStore);
   const operationDatabase = database ?? openSqliteDatabase(":memory:");
   if (database === undefined) initializeSqliteSchema(operationDatabase);
   const projectServices = createProjectServices({
-    conversationStore,
-    workspaceRuntimeProvider: conversationRuntimeProvider,
     worktreeOperations: new SQLiteWorktreeOperationStore(operationDatabase),
   });
-  const conversationOpenService = projectServices.createOpenService(
-    conversationService,
+  const conversationOpenService = new ConversationOpenService(
+    conversationStore, conversationService, conversationRuntimeProvider, projectServices,
   );
-  const conversationRunService = new ConversationRunService({
+  const runService = createRunExecutionService({
     provider,
     conversationStore,
     authorizedToolExecutor,
@@ -167,9 +165,7 @@ async function createAgentServer(options: TestAgentServerOptions) {
       },
     }),
   });
-  const runRegistry = options.runRegistry ?? new RunRegistry({
-    runService: conversationRunService,
-  });
+  const runRegistry = options.runRegistry ?? new RunRegistry(runService);
   const larkBindingStore = new LarkBindingStore(operationDatabase);
   const server = await createTestServer({
     conversationService,
@@ -182,17 +178,14 @@ async function createAgentServer(options: TestAgentServerOptions) {
     fullAccessAvailable: options.fullAccessAvailable ?? true,
     staticDirectory: options.staticDirectory,
     conversationOpenService,
-    workspaceSelection: {
-      selectionTokens: projectServices.selectionTokens,
-      projectInspection: projectServices.projectInspection,
-      hostDirectoryPicker: options.disableWorkspaceSelection === true
-        ? undefined
-        : options.hostDirectoryPicker ?? {
-            async pickDirectory() {
-              return { status: "selected", path: defaultWorkspaceRoot };
-            },
-          },
-    },
+    workspaceService: new WorkspaceService(
+      conversationStore, projectServices,
+      options.disableWorkspaceSelection ? undefined : options.hostDirectoryPicker ?? {
+        async pickDirectory() {
+          return { status: "selected", path: defaultWorkspaceRoot };
+        },
+      },
+    ),
     lark: {
       bindingStore: larkBindingStore,
       tokenStore: new LarkBindingTokenStore(),

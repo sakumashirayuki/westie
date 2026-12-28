@@ -4,13 +4,21 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { NestApplication } from "@nestjs/core";
 import { NodeAdapter } from "@nestjs/platform-node";
 
+import { LarkOutbound } from "../src/application/lark-outbound.js";
+import { RunRegistry } from "../src/application/run-registry.js";
 import type { HostDirectoryPicker } from "../src/infrastructure/host-file-picker.js";
-import { openSqliteDatabase, SQLiteConversationStore } from "../src/infrastructure/sqlite/index.js";
+import {
+  initializeSqliteSchema, LarkBindingStore, openSqliteDatabase, SQLiteConversationStore,
+} from "../src/infrastructure/sqlite/index.js";
+import { LarkClient } from "../src/lark/lark-client.js";
+import { McpServerPool } from "../src/mcp/server-pool.js";
+import { ServiceProcessManager } from "../src/application/service-process-manager.js";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import {
   startAgentServer,
@@ -62,14 +70,14 @@ test("Nest initialization failure closes the HTTP adapter, bridge timer and stor
   const directory = await prepareEnvironment();
   t.mock.timers.enable({ apis: ["setInterval"] });
   const adapterClose = t.mock.method(NodeAdapter.prototype, "close");
-  const storeClose = t.mock.method(SQLiteConversationStore.prototype, "close");
+  const databaseClose = t.mock.method(DatabaseSync.prototype, "close");
   t.mock.method(NestApplication.prototype, "init", async () => {
     throw new Error("Nest init failed");
   });
   try {
     await assert.rejects(startAgentServer({ port: 0 }), /Nest init failed/);
     assert.equal(adapterClose.mock.callCount(), 1);
-    assert.equal(storeClose.mock.callCount(), 1);
+    assert.equal(databaseClose.mock.callCount(), 1);
     assert.doesNotThrow(() => t.mock.timers.tick(61 * 60 * 1000));
   } finally {
     t.mock.timers.reset();
@@ -79,7 +87,7 @@ test("Nest initialization failure closes the HTTP adapter, bridge timer and stor
 
 test("Nest close failure still releases the listener and store exactly once", async (t) => {
   const directory = await prepareEnvironment();
-  const storeClose = t.mock.method(SQLiteConversationStore.prototype, "close");
+  const databaseClose = t.mock.method(DatabaseSync.prototype, "close");
   const close = NodeAdapter.prototype.close;
   const adapterClose = t.mock.method(NodeAdapter.prototype, "close", async function (this: NodeAdapter) {
     await close.call(this);
@@ -91,15 +99,47 @@ test("Nest close failure still releases the listener and store exactly once", as
     assert.equal(server.close(), closing);
     await assert.rejects(closing, /Nest close failed/);
     assert.equal(adapterClose.mock.callCount(), 1);
-    assert.equal(storeClose.mock.callCount(), 1);
+    assert.equal(databaseClose.mock.callCount(), 1);
     await assert.rejects(fetch(server.url));
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });
 
+for (const causes of [[], [new Error("transport failed")]]) {
+  test(`close preserves an adapter AggregateError with ${causes.length} causes`, async t => {
+    const directory = await prepareEnvironment();
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const failure = new AggregateError(causes, "adapter close failed");
+    const close = NodeAdapter.prototype.close;
+    t.mock.method(NodeAdapter.prototype, "close", async function (this: NodeAdapter) {
+      await close.call(this);
+      throw failure;
+    });
+    const server = await startAgentServer({ port: 0 });
+    await assert.rejects(server.close(), error => error === failure);
+  });
+}
+
+test("close flattens the Lark shutdown group but preserves nested dependency errors", async t => {
+  const directory = await prepareEnvironment();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const cancel = new AggregateError([new Error("transport failed")], "cancellation failed");
+  const outbound = new Error("outbound failed");
+  t.mock.method(RunRegistry.prototype, "cancelAll", async () => { throw cancel; });
+  t.mock.method(LarkOutbound.prototype, "close", () => { throw outbound; });
+  const server = await startAgentServer({ port: 0 });
+  await assert.rejects(server.close(), error => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length, 2);
+    assert.equal(error.errors[0], cancel);
+    assert.equal(error.errors[1], outbound);
+    return true;
+  });
+});
+
 test("listen failure tears down the Lark bridge before closing the database", async (t) => {
-  // 只接管 interval：飞书桥的 purge 定时器在装配阶段就建立，listen 失败路径
+  // 只接管 interval：飞书桥的 purge 定时器在监听前就建立，listen 失败路径
   // 必须通过 shutdown 清掉它，否则快进后会在已关闭的数据库上执行 purge。
   // mock setInterval 时 clearInterval 会被配对接管，apis 不接受 clear* 条目。
   t.mock.timers.enable({ apis: ["setInterval"] });
@@ -128,6 +168,59 @@ test("listen failure tears down the Lark bridge before closing the database", as
     await new Promise<void>((resolve) => blocker.close(() => resolve()));
     await server?.close();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("listen failure cancels a run started by Lark during bootstrap", async t => {
+  const directory = await prepareEnvironment();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "agent.sqlite");
+  const database = openDatabase(path);
+  let conversationId: string;
+  try {
+    initializeSqliteSchema(database);
+    const store = new SQLiteConversationStore(database);
+    conversationId = store.createConversation(directory, "workspace_sandbox").id;
+    new LarkBindingStore(database).bind({
+      chatId: "chat", openId: "user", conversationId, createdAt: new Date().toISOString(),
+    });
+  } finally {
+    database.close();
+  }
+
+  Object.assign(process.env, { LARK_APP_ID: "test", LARK_APP_SECRET: "test" });
+  t.mock.method(LarkClient.prototype, "start", async (receive: (data: unknown) => void) => {
+    receive({
+      sender: { sender_type: "user", sender_id: { open_id: "user" } },
+      message: {
+        message_id: "first", chat_id: "chat", chat_type: "p2p", message_type: "text",
+        content: JSON.stringify({ text: "start" }),
+      },
+    });
+  });
+  t.mock.method(LarkClient.prototype, "sendMessage", async () => ({ status: "sent" as const }));
+  t.mock.method(globalThis, "fetch", async (_input: unknown, init?: RequestInit) => {
+    const signal = init?.signal;
+    assert.ok(signal);
+    if (!signal.aborted) {
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    throw signal.reason;
+  });
+  const blocker = createServer();
+  await new Promise<void>(resolve => blocker.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => blocker.close(() => resolve())));
+  await assert.rejects(startAgentServer({
+    port: (blocker.address() as AddressInfo).port,
+    sandboxRunnerFactory: async () => new HostSandboxRunner(),
+  }), /EADDRINUSE/);
+
+  const reopened = openDatabase(path);
+  try {
+    assert.deepEqual(reopened.prepare("SELECT status FROM runs").all().map(row => row.status), ["cancelled"]);
+    assert.equal(new SQLiteConversationStore(reopened).getActiveRunId(conversationId), undefined);
+  } finally {
+    reopened.close();
   }
 });
 
@@ -234,6 +327,7 @@ async function prepareEnvironment(): Promise<string> {
   );
   Object.assign(process.env, {
     HOME: directory,
+    LARK_APP_ID: "", LARK_APP_SECRET: "",
     HOST: "127.0.0.1",
     AGENT_DATABASE_PATH: join(directory, "agent.sqlite"),
     AGENT_MODEL_CONTEXT_TOKENS: "64000",
@@ -261,3 +355,124 @@ function pickWorkspace(directory: string): HostDirectoryPicker {
 function openDatabase(databasePath: string) {
   return openSqliteDatabase(databasePath);
 }
+
+test("provider creation failure releases acquired resources before returning the startup error", async t => {
+  const directory = await prepareEnvironment();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  delete process.env.DEEPSEEK_API_KEY;
+  const close = t.mock.method(DatabaseSync.prototype, "close");
+  const adapter = t.mock.method(NodeAdapter.prototype, "close");
+  const pool = t.mock.method(McpServerPool.prototype, "close");
+  await assert.rejects(startAgentServer({ port: 0 }), /DEEPSEEK_API_KEY/);
+  assert.equal(adapter.mock.callCount(), 1);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(pool.mock.callCount(), 1);
+});
+
+test("schema rejection closes the database once and preserves the migration error", async t => {
+  const directory = await prepareEnvironment();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const db = openDatabase(join(directory, "agent.sqlite"));
+  db.exec("PRAGMA user_version = 12");
+  db.close();
+  const close = t.mock.method(DatabaseSync.prototype, "close");
+  const releaseError = new Error("adapter failed after schema rejection");
+  t.mock.method(NodeAdapter.prototype, "close", async () => { throw releaseError; });
+  const log = t.mock.method(console, "error", (..._args: unknown[]) => {});
+  await assert.rejects(startAgentServer({ port: 0 }), /schema version 12 is newer/);
+  assert.equal(close.mock.callCount(), 1);
+  assert.ok(log.mock.calls.some(call => call.arguments.includes(releaseError)));
+});
+
+test("a partial bootstrap failure still drains resources and closes the database", async t => {
+  const directory = await prepareEnvironment();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const startup = new Error("purge failed");
+  t.mock.method(LarkBindingStore.prototype, "purgeOldInboundMessages", () => { throw startup; });
+  const close = t.mock.method(DatabaseSync.prototype, "close");
+  const pool = t.mock.method(McpServerPool.prototype, "close");
+  await assert.rejects(startAgentServer({ port: 0 }), error => error === startup);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(pool.mock.callCount(), 1);
+});
+
+test("prepareClose failure falls back to the host and aggregates distinct errors in release order", async t => {
+  const directory = await prepareEnvironment();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const calls: string[] = [];
+  const prepareError = new Error("prepare failed");
+  const managerError = new Error("manager failed");
+  const poolError = new Error("pool failed");
+  t.mock.method(NodeAdapter.prototype, "beforeClose", () => {
+    calls.push("prepare");
+    throw prepareError;
+  });
+  t.mock.method(NodeAdapter.prototype, "close", async () => {
+    calls.push("adapter");
+    throw prepareError;
+  });
+  t.mock.method(ServiceProcessManager.prototype, "shutdown", async () => {
+    calls.push("services");
+    throw managerError;
+  });
+  const dbClose = DatabaseSync.prototype.close;
+  t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+    calls.push("database");
+    dbClose.call(this);
+  });
+  t.mock.method(McpServerPool.prototype, "close", async () => {
+    calls.push("mcp");
+    throw poolError;
+  });
+  const server = await startAgentServer({
+    port: 0,
+    serviceLauncher: {
+      async spawn() { throw new Error("unexpected spawn"); },
+      async terminate() {},
+      async cleanupCanary() {},
+    },
+  });
+  const closing = server.close();
+  await assert.rejects(closing, error => {
+    assert.ok(error instanceof AggregateError);
+    assert.deepEqual(error.errors, [prepareError, managerError, poolError]);
+    return true;
+  });
+  assert.equal(server.close(), closing);
+  assert.deepEqual(calls, ["prepare", "adapter", "services", "database", "mcp"]);
+  await assert.rejects(fetch(server.url));
+});
+
+test("a failed PRAGMA closes the local connection and preserves the cause", t => {
+  const failure = new Error("pragma rejected");
+  const close = t.mock.method(DatabaseSync.prototype, "close");
+  t.mock.method(DatabaseSync.prototype, "exec", () => { throw failure; });
+  assert.throws(() => openSqliteDatabase(":memory:"), error => error === failure);
+  assert.equal(close.mock.callCount(), 1);
+});
+
+test("failed manager recovery rolls back the manager and leaves HTTP usable", async t => {
+  const directory = await prepareEnvironment();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.mock.method(ServiceProcessManager.prototype, "reconcileInterrupted", async () => {
+    throw new Error("recovery failed");
+  });
+  const shutdown = t.mock.method(ServiceProcessManager.prototype, "shutdown");
+  const server = await startAgentServer({
+    port: 0,
+    serviceLauncher: {
+      async spawn() { throw new Error("unexpected service"); },
+      async terminate() {},
+      async cleanupCanary() {},
+    },
+  });
+  try {
+    assert.equal(shutdown.mock.callCount(), 1);
+    const response = await fetch(server.url + "/v1/agent/conversations");
+    assert.equal(response.status, 200);
+    await response.text();
+  } finally {
+    await server.close();
+  }
+  assert.equal(shutdown.mock.callCount(), 1);
+});

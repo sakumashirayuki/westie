@@ -8,7 +8,7 @@ import {
   RunEventLogTruncatedError,
 } from "../src/application/run-event-log.js";
 import { RunRegistry } from "../src/application/run-registry.js";
-import type { StartedConversationRun } from "../src/application/conversation-run-service.js";
+import type { StartedConversationRun } from "../src/application/run-execution-service.js";
 import type { RunEventSource, RunStreamRecord } from "../src/run-stream.js";
 
 function event(seq: number, type: AgentEvent["type"]): AgentEvent {
@@ -125,7 +125,7 @@ test("run.cancelled is synthesized by the pump when the run is cancelled", async
       };
     },
   };
-  const registry = new RunRegistry({ runService: service });
+  const registry = new RunRegistry(service);
   registry.start({ conversationId: "c1", input: "hi" });
   const active = registry.get("run-1");
   assert.ok(active);
@@ -166,8 +166,7 @@ test("RunRegistry removes an ended run after the retention window", async () => 
       };
     },
   };
-  const registry = new RunRegistry({
-    runService: service,
+  const registry = new RunRegistry(service, {
     retentionMs: 100,
     now: () => now,
   });
@@ -200,7 +199,7 @@ test("RunRegistry ends status follows the terminal event type", async () => {
       };
     },
   };
-  const registry = new RunRegistry({ runService: service });
+  const registry = new RunRegistry(service);
   const seen: Array<{ state: string; status?: string }> = [];
   registry.onActivity((event) =>
     seen.push({ state: event.state, status: event.status })

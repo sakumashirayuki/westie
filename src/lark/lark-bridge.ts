@@ -17,6 +17,13 @@ import { LarkBindingStore } from "../infrastructure/sqlite/lark-binding-store.js
 import { LarkClient } from "./lark-client.js";
 import { isLarkConfigEnabled } from "./lark-config.js";
 
+/** 宿主只展开桥接层汇总的关闭错误，保留各依赖抛出的原始错误。 */
+export class LarkBridgeShutdownError extends AggregateError {
+  constructor(errors: unknown[]) {
+    super(errors, "Lark bridge shutdown failed");
+  }
+}
+
 /**
  * 飞书渠道的组合根：把 lark 相关组件的装配、入站协议解析与启停时序收敛在一处。
  * HTTP 和飞书入站共用绑定存储与绑定码。
@@ -55,20 +62,17 @@ export function createLarkBridge(deps: CreateLarkBridgeDeps): LarkBridge {
       new Date(Date.now() - inboundRetentionMs).toISOString(),
     );
   };
-  purgeInbound();
-  const inboundPurgeTimer = setInterval(purgeInbound, 60 * 60 * 1000);
-  inboundPurgeTimer.unref();
-
   const enabled = isLarkConfigEnabled(config.lark);
-  const client = enabled ? new LarkClient(config.lark) : undefined;
+  let client: LarkClient | undefined;
+  let inboundPurgeTimer: ReturnType<typeof setInterval> | undefined;
   // 出站发送器始终存在（供 run bridge / router 引用）；桥接关闭时用落日志的空实现，
   // 因为此时不会收到任何事件、也不会发任何东西。
   const outbound = new LarkOutbound({
     client: {
-      sendMessage:
-        client === undefined
-          ? async () => ({ status: "failed" as const })
-          : (request) => client.sendMessage(request),
+      async sendMessage(request) {
+        if (!client) return { status: "failed" };
+        return client.sendMessage(request);
+      },
     },
   });
   const runBridge = new LarkRunBridge({
@@ -94,67 +98,76 @@ export function createLarkBridge(deps: CreateLarkBridgeDeps): LarkBridge {
     : new LarkInboundQueue((event) =>
         handleInboundEvent(router, bindingStore, event),
       );
+  let startPromise: Promise<void> | undefined;
+  let shutdownPromise: Promise<void> | undefined;
+  async function start(): Promise<void> {
+    purgeInbound();
+    inboundPurgeTimer = setInterval(purgeInbound, 60 * 60 * 1000);
+    inboundPurgeTimer.unref();
+    if (!enabled || !inboundQueue) return;
+    client = new LarkClient(config.lark);
+    await startLarkConnection(client, event => {
+      if (!shutdownPromise) inboundQueue.push(event);
+    });
+  }
+
+  async function shutdown(cancelRuns: () => Promise<void>): Promise<void> {
+    const errors: unknown[] = [];
+    async function release(action: () => void | Promise<void>) {
+      try {
+        await action();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    if (inboundPurgeTimer) clearInterval(inboundPurgeTimer);
+    await release(() => client?.close());
+    if (inboundQueue) {
+      await release(() => waitInboundDrain(inboundQueue));
+      await release(() => {
+        const dropped = inboundQueue.flushPending();
+        if (dropped > 0) {
+          console.warn(JSON.stringify({ event: "lark.inbound.dropped_on_shutdown", dropped }));
+        }
+      });
+    }
+    // 取消 Run 产生的终态事件仍可进入出站队列。
+    await release(cancelRuns);
+    await release(() => outbound.close());
+    await release(() => runBridge.stop());
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new LarkBridgeShutdownError(errors);
+  }
+
   return {
     bindingStore,
     tokenStore,
     enabled,
-
-    async start(): Promise<void> {
-      if (client === undefined || inboundQueue === undefined) return;
-      await startLarkConnection(client, inboundQueue);
+    start() {
+      if (shutdownPromise) return Promise.reject(new Error("Lark bridge is closed."));
+      return startPromise ??= start();
     },
-
-    async shutdown(cancelRuns): Promise<void> {
-      clearInterval(inboundPurgeTimer);
-      // 1. WSClient 停止接收飞书事件；worker 已入队事件宽限 3 秒。
-      client?.close();
-      await waitInboundDrain(inboundQueue);
-      // 宽限结束仍积压的入站事件直接丢弃，避免关停期间继续产生副作用。
-      const droppedInbound = inboundQueue?.flushPending() ?? 0;
-      if (droppedInbound > 0) {
-        console.warn(JSON.stringify({
-          event: "lark.inbound.dropped_on_shutdown",
-          dropped: droppedInbound,
-        }));
-      }
-      // 2. 宿主取消运行中的 Run 并等它们落库；飞书启动的 Run 一并被取消，
-      //    终态事件推动出站泵把取消/结果通知放入出站队列。
-      await cancelRuns();
-      // 3. 中止出站频控与重试等待，再等出站泵结束（桥内部上限 5 秒）。
-      outbound.close();
-      await runBridge.stop().catch(() => {});
+    shutdown(cancelRuns) {
+      return shutdownPromise ??= shutdown(cancelRuns);
     },
   };
 }
 
-/** 等待入站队列排空，最多宽限 3 秒；桥接关闭时没有队列，立即结束。 */
-function waitInboundDrain(
-  queue: LarkInboundQueue | undefined,
-): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const timeout = setTimeout(resolve, 3_000);
-    timeout.unref();
-    if (queue === undefined) {
-      resolve();
-      return;
-    }
-    const poll = (): void => {
-      if (queue.pendingCount === 0) {
-        resolve();
-        return;
-      }
-      setTimeout(poll, 50).unref();
-    };
-    poll();
-  });
+/** 停止接收新事件后，给入站队列最多 3 秒的处理时间。 */
+async function waitInboundDrain(queue: LarkInboundQueue): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (queue.pendingCount > 0 && Date.now() < deadline) {
+    await new Promise<void>(resolve => setTimeout(resolve, 50));
+  }
 }
 
 async function startLarkConnection(
   client: LarkClient,
-  queue: LarkInboundQueue,
+  receive: (event: unknown) => void,
 ): Promise<void> {
   try {
-    await client.start((event) => queue.push(event));
+    await client.start(receive);
     console.warn(JSON.stringify({ event: "lark.ws.started" }));
   } catch (error) {
     console.error(JSON.stringify({

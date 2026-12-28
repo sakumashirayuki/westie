@@ -6,12 +6,13 @@
  * 并固定起点 commit，再推进到 `started` 后启动 Git；会话与 `completed` 在同一
  * SQLite 事务内提交。Git 启动后的任何失败都保留现场并标记 `needs_inspection`。
  */
-import { realpath, stat } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 
 import type { ConversationView, ExecutionMode } from "../domain/conversation.js";
-import type { GitProcessRunner } from "../infrastructure/git-process-runner.js";
+import { Inject, Injectable } from "@nestjs/common";
+import { CONVERSATION_STORE, PROJECT_SERVICES, WORKSPACE_RUNTIME_PROVIDER } from "../nest/tokens.js";
+import type { ProjectServices } from "./project-services.js";
 import type {
-  SQLiteWorktreeOperationStore,
   WorktreeOperationRecord,
   WorktreeOperationStatus,
 } from "../infrastructure/sqlite/worktree-operation-store.js";
@@ -20,28 +21,18 @@ import type {
   ConversationStore,
   StoredWorkspaceKind,
 } from "./conversation-store.js";
-import type { ConversationService } from "./conversation-service.js";
+import { ConversationService } from "./conversation-service.js";
 import {
   GitRepositoryError,
-  type GitBranchRecommendation,
   type GitCheckoutState,
   type GitProjectIdentity,
-  type GitProjectService,
 } from "./git-project-service.js";
-import {
-  ProjectDirectoryUnavailableError,
-  type ProjectInspection,
-} from "./project-inspection.js";
-import type { SelectionTokenStore } from "./project-selection-tokens.js";
+import { ProjectDirectoryUnavailableError } from "./project-inspection.js";
 import type { WorkspaceRuntimeProvider } from "./workspace-runtime.js";
 import {
   WorktreeCreationError,
   type WorktreeBase,
-  type WorktreeCreator,
 } from "./worktree-creation.js";
-
-/** 服务端持久化项目标识；与 `conversations.project_key` 同值。 */
-export type ProjectKey = string;
 
 export type OpenWorkspaceRequest =
   /** 使用 Git 项目的主工作目录。 */
@@ -129,26 +120,6 @@ export class OpenConversationError extends Error {
   }
 }
 
-/** 项目分支与 worktree 查询的定位方式：选择令牌或已登记项目 key。 */
-export interface ProjectQueryTarget {
-  readonly projectKey: string | null;
-  readonly selectionToken: string | null;
-}
-
-export interface ProjectDescription {
-  readonly projectKey: string;
-  readonly mainWorkspace: string;
-  /** 本地分支、远端分支与推荐值；读取失败时调用方不返回本结构。 */
-  readonly branches: GitBranchRecommendation;
-  readonly worktrees: readonly {
-    readonly path: string;
-    readonly branch: string | null;
-    readonly commit: string;
-    readonly kind: "main" | "worktree";
-    readonly available: boolean;
-  }[];
-}
-
 export interface WorktreeOperationInspection {
   readonly directoryExists: boolean;
   readonly registered: boolean;
@@ -173,18 +144,6 @@ export interface WorktreeOperationView {
   readonly inspection: WorktreeOperationInspection | null;
 }
 
-export interface ConversationOpenServiceOptions {
-  readonly conversationService: ConversationService;
-  readonly conversationStore: ConversationStore;
-  readonly workspaceRuntimeProvider: WorkspaceRuntimeProvider;
-  readonly git: GitProjectService;
-  readonly gitRunner: GitProcessRunner;
-  readonly projectInspection: ProjectInspection;
-  readonly worktreeCreator: WorktreeCreator;
-  readonly worktreeOperations: SQLiteWorktreeOperationStore;
-  readonly selectionTokens: SelectionTokenStore;
-}
-
 interface ResolvedProject {
   readonly key: string;
   readonly root: string;
@@ -194,8 +153,14 @@ interface ResolvedProject {
   readonly selectedPath: string | null;
 }
 
+@Injectable()
 export class ConversationOpenService {
-  constructor(private readonly options: ConversationOpenServiceOptions) {}
+  constructor(
+    @Inject(CONVERSATION_STORE) private readonly conversationStore: ConversationStore,
+    private readonly conversationService: ConversationService,
+    @Inject(WORKSPACE_RUNTIME_PROVIDER) private readonly workspaceRuntimeProvider: WorkspaceRuntimeProvider,
+    @Inject(PROJECT_SERVICES) private readonly projects: ProjectServices,
+  ) {}
 
   async open(
     request: OpenConversationRequest,
@@ -204,7 +169,7 @@ export class ConversationOpenService {
     const project = await this.#resolveProject(request, signal);
     const consumeToken = (): void => {
       if (request.selectionToken !== undefined) {
-        this.options.selectionTokens.consume(request.selectionToken);
+        this.projects.selectionTokens.consume(request.selectionToken);
       }
     };
     const result = await this.#openInProject(project, request, signal);
@@ -219,7 +184,7 @@ export class ConversationOpenService {
   async inspectOperation(
     operationId: string,
   ): Promise<WorktreeOperationView | undefined> {
-    const operation = this.options.worktreeOperations.read(operationId);
+    const operation = this.projects.worktreeOperations.read(operationId);
     if (operation === undefined) return undefined;
     return {
       operationId: operation.id,
@@ -352,7 +317,7 @@ export class ConversationOpenService {
         400,
       );
     }
-    const existing = this.options.worktreeOperations.read(workspace.operationId);
+    const existing = this.projects.worktreeOperations.read(workspace.operationId);
     if (existing !== undefined) {
       return this.#retryOrResumeOperation(
         existing,
@@ -364,11 +329,11 @@ export class ConversationOpenService {
       );
     }
 
-    const targetPath = this.options.git.targetPathFor(
+    const targetPath = this.projects.git.targetPathFor(
       project.key,
       workspace.operationId,
     );
-    const baseCommit = await this.options.worktreeCreator
+    const baseCommit = await this.projects.worktreeCreator
       .prepare({
         project: identity,
         base: creatorBase(workspace),
@@ -381,7 +346,7 @@ export class ConversationOpenService {
         throw mapWorktreeFailure(error);
       });
 
-    const prepared = this.options.worktreeOperations.prepare({
+    const prepared = this.projects.worktreeOperations.prepare({
       id: workspace.operationId,
       projectKey: project.key,
       projectRoot: project.root,
@@ -396,18 +361,18 @@ export class ConversationOpenService {
       // 上次请求在启动 Git 之前中断（prepared 且没有关联会话）：沿用已固定的
       // commit 重新推进，由主键和条件更新裁决并发，最多一个请求执行 Git。
       if (prepared.record.status === "prepared") {
-        this.options.worktreeOperations.markStarted(workspace.operationId);
+        this.projects.worktreeOperations.markStarted(workspace.operationId);
       }
       return this.#resumeOperation(
-        this.options.worktreeOperations.read(workspace.operationId) ??
+        this.projects.worktreeOperations.read(workspace.operationId) ??
           prepared.record,
         project,
         request,
         workspace,
       );
     }
-    if (!this.options.worktreeOperations.markStarted(workspace.operationId)) {
-      const current = this.options.worktreeOperations.read(workspace.operationId);
+    if (!this.projects.worktreeOperations.markStarted(workspace.operationId)) {
+      const current = this.projects.worktreeOperations.read(workspace.operationId);
       if (current === undefined) {
         throw new OpenConversationError(
           "WORKTREE_CREATE_FAILED",
@@ -419,7 +384,7 @@ export class ConversationOpenService {
     }
 
     try {
-      await this.options.worktreeCreator.create(
+      await this.projects.worktreeCreator.create(
         {
           project: identity,
           base: creatorBase(workspace),
@@ -438,7 +403,7 @@ export class ConversationOpenService {
       );
       return { kind: "conversation", conversation };
     } catch (error) {
-      this.options.worktreeOperations.markNeedsInspection(workspace.operationId);
+      this.projects.worktreeOperations.markNeedsInspection(workspace.operationId);
       // 用户取消（关闭页面、刷新、超时）统一落到 needs_inspection，不自动重试。
       if (signal?.aborted === true) {
         return {
@@ -480,8 +445,8 @@ export class ConversationOpenService {
     }
     // 参数冲突先按已登记参数判定，避免用新参数复用旧操作。
     assertSameOperation(operation, project, request, workspace);
-    if (!this.options.worktreeOperations.markStarted(operation.id)) {
-      const current = this.options.worktreeOperations.read(operation.id);
+    if (!this.projects.worktreeOperations.markStarted(operation.id)) {
+      const current = this.projects.worktreeOperations.read(operation.id);
       if (current !== undefined) {
         return this.#resumeOperation(current, project, request, workspace);
       }
@@ -492,7 +457,7 @@ export class ConversationOpenService {
       // 日志不需要额外的模式列。
       const checkout = operation.baseRemote === null &&
         operation.baseBranch === operation.branch &&
-        await this.options.git.branchExists(
+        await this.projects.git.branchExists(
           identity.mainWorkspace,
           operation.branch,
           signal,
@@ -500,7 +465,7 @@ export class ConversationOpenService {
       const base = checkout
         ? { kind: "local" as const, branch: operation.branch }
         : storedWorktreeBase(operation);
-      await this.options.worktreeCreator.prepare(
+      await this.projects.worktreeCreator.prepare(
         {
           project: identity,
           base,
@@ -510,7 +475,7 @@ export class ConversationOpenService {
           ...(signal === undefined ? {} : { signal }),
         },
       );
-      await this.options.worktreeCreator.create(
+      await this.projects.worktreeCreator.create(
         {
           project: identity,
           base,
@@ -529,7 +494,7 @@ export class ConversationOpenService {
       );
       return { kind: "conversation", conversation };
     } catch (error) {
-      this.options.worktreeOperations.markNeedsInspection(operation.id);
+      this.projects.worktreeOperations.markNeedsInspection(operation.id);
       if (signal?.aborted === true) {
         return {
           kind: "needs_inspection",
@@ -561,7 +526,7 @@ export class ConversationOpenService {
     assertSameOperation(operation, project, request, workspace);
     if (operation.status === "completed" && operation.conversationId !== null) {
       try {
-        const conversation = await this.options.conversationService
+        const conversation = await this.conversationService
           .getConversation(operation.conversationId);
         return { kind: "conversation", conversation };
       } catch {
@@ -593,7 +558,7 @@ export class ConversationOpenService {
       .then(() => true)
       .catch(() => false);
     try {
-      const entries = await this.options.git.listWorktrees(operation.projectRoot);
+      const entries = await this.projects.git.listWorktrees(operation.projectRoot);
       const registered = entries.find(
         (entry) => entry.path === operation.targetPath,
       );
@@ -614,7 +579,7 @@ export class ConversationOpenService {
     workspaceKind?: StoredWorkspaceKind,
   ): Promise<ConversationView> {
     await this.#requireRuntime(canonicalPath, executionMode);
-    return this.options.conversationStore.createConversation(
+    return this.conversationStore.createConversation(
       canonicalPath,
       executionMode,
       projectAssignment(project),
@@ -639,7 +604,7 @@ export class ConversationOpenService {
     }
     await this.#requireRuntime(canonicalPath, executionMode);
     // 新建 worktree 一定属于用户确认的 Git 项目，key 不会为空。
-    return this.options.conversationStore.createWorktreeConversation({
+    return this.conversationStore.createWorktreeConversation({
       canonicalWorkspaceRoot: canonicalPath,
       executionMode,
       project: { projectKey: project.key, projectRoot: project.root },
@@ -653,7 +618,7 @@ export class ConversationOpenService {
     executionMode: ExecutionMode,
   ): Promise<void> {
     try {
-      const runtime = await this.options.workspaceRuntimeProvider.get(
+      const runtime = await this.workspaceRuntimeProvider.get(
         canonicalPath,
         executionMode,
       );
@@ -678,7 +643,7 @@ export class ConversationOpenService {
     signal?: AbortSignal,
   ): Promise<GitProjectIdentity> {
     try {
-      return await this.options.git.verifyProject(
+      return await this.projects.git.verifyProject(
         project.key,
         project.root,
         signal,
@@ -767,7 +732,7 @@ export class ConversationOpenService {
         409,
       );
     }
-    const identity = await this.options.projectInspection
+    const identity = await this.projects.projectInspection
       .inspectSelectedDirectory(selectedPath, signal)
       .catch((error: unknown) => {
         throw projectFailure(error);
@@ -798,7 +763,7 @@ export class ConversationOpenService {
           400,
         );
       }
-      const selection = this.options.selectionTokens.get(request.selectionToken);
+      const selection = this.projects.selectionTokens.get(request.selectionToken);
       if (selection === undefined) {
         throw new OpenConversationError(
           "PROJECT_SELECTION_INVALID",
@@ -806,7 +771,7 @@ export class ConversationOpenService {
           409,
         );
       }
-      const identity = await this.options.projectInspection
+      const identity = await this.projects.projectInspection
         .inspectSelectedDirectory(selection.selectedPath, signal)
         .catch((error: unknown) => {
           throw projectFailure(error);
@@ -842,118 +807,8 @@ export class ConversationOpenService {
         400,
       );
     }
-    const project = await this.#lookupRegisteredProject(request.projectKey);
-    return {
-      key: project.key,
-      root: project.root,
-      checkout: null,
-      selectedPath: null,
-    };
-  }
-
-  /**
-   * 按项目 key 查找服务端记录过的项目锚点。只读，供项目分支与 worktree 列表
-   * 使用；未登记时返回 undefined。
-   */
-  async findRegisteredProject(
-    projectKey: ProjectKey,
-  ): Promise<{ readonly key: string; readonly root: string } | undefined> {
-    return this.#scanRegisteredProject(projectKey);
-  }
-
-  /**
-   * 读取项目的分支与 worktree 列表。首次通过选择令牌进入的项目用令牌解析
-   * （与创建请求同一份授权），已登记项目按持久化锚点解析。dir: 项目不属于
-   * Git，返回 null 由调用方展示空状态。
-   */
-  async describeProject(
-    target: ProjectQueryTarget,
-    signal?: AbortSignal,
-  ): Promise<ProjectDescription | null> {
-    const project = await this.#resolveQueryProject(target, signal);
-    if (project === null) return null;
-    const identity = await this.#verifyGitProject(
-      { key: project.key, root: project.root, checkout: null, selectedPath: null },
-      signal,
-    );
-    const branches = await this.options.git.listBranches(
-      identity.mainWorkspace,
-      signal,
-    );
-    const worktrees = await Promise.all(
-      identity.worktrees.map(async (entry) => ({
-        path: entry.path,
-        branch: entry.branch,
-        commit: entry.commit,
-        kind: entry.path === identity.mainWorkspace
-          ? ("main" as const)
-          : ("worktree" as const),
-        available: await isDirectory(entry.path),
-      })),
-    );
-    return {
-      projectKey: identity.key,
-      mainWorkspace: identity.mainWorkspace,
-      branches,
-      worktrees,
-    };
-  }
-
-  /** 令牌是本次选择的授权，可以代表一个尚未登记过的项目；key 只能查已登记的。 */
-  async #resolveQueryProject(
-    target: ProjectQueryTarget,
-    signal: AbortSignal | undefined,
-  ): Promise<{ readonly key: string; readonly root: string } | null> {
-    if (target.selectionToken !== null) {
-      const selection = this.options.selectionTokens.get(target.selectionToken);
-      if (selection === undefined) {
-        throw new OpenConversationError(
-          "PROJECT_SELECTION_INVALID",
-          "目录选择已过期，请重新选择目录。",
-          409,
-        );
-      }
-      const identity = await this.options.projectInspection
-        .inspectSelectedDirectory(selection.selectedPath, signal)
-        .catch((error: unknown) => {
-          throw projectFailure(error);
-        });
-      // 签令牌时是 Git 项目、现在只读到普通目录：Git 暂时没读到，按「无 Git
-      // 信息」处理，不把项目改判成 dir:。
-      if (selection.checkout !== null && identity.checkout === null) return null;
-      if (identity.assignment === null) {
-        throw new OpenConversationError(
-          "PROJECT_UNAVAILABLE",
-          identity.failureReason ?? "Git 信息暂时不可用。",
-          409,
-          true,
-        );
-      }
-      if (identity.assignment.projectKey.startsWith("dir:")) return null;
-      return {
-        key: identity.assignment.projectKey,
-        root: identity.assignment.projectRoot,
-      };
-    }
-    if (target.projectKey !== null && target.projectKey.startsWith("dir:")) {
-      return null;
-    }
-    const projectKey = target.projectKey as ProjectKey;
-    const project = await this.#scanRegisteredProject(projectKey);
-    if (project === undefined) {
-      throw new OpenConversationError("PROJECT_NOT_FOUND", "项目未登记。", 404);
-    }
-    return project;
-  }
-
-  /**
-   * 从已持久化的会话项目归属里找回最近一次记录的项目锚点。项目锚点只来自
-   * 服务端写过的 `project_root`，客户端无法自造路径。
-   */
-  async #lookupRegisteredProject(
-    projectKey: ProjectKey,
-  ): Promise<{ readonly key: string; readonly root: string }> {
-    const project = await this.#scanRegisteredProject(projectKey);
+    // 项目根目录只取自已持久化的会话，客户端仅提供项目 key。
+    const project = this.conversationStore.findConversationProject(request.projectKey);
     if (project === undefined) {
       throw new OpenConversationError(
         "PROJECT_NOT_FOUND",
@@ -961,22 +816,7 @@ export class ConversationOpenService {
         409,
       );
     }
-    return project;
-  }
-
-  async #scanRegisteredProject(
-    projectKey: ProjectKey,
-  ): Promise<{ readonly key: string; readonly root: string } | undefined> {
-    const project = this.options.conversationStore.findConversationProject(projectKey);
-    return project === undefined ? undefined : { key: project.projectKey, root: project.projectRoot };
-  }
-}
-
-async function isDirectory(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory();
-  } catch {
-    return false;
+    return { key: project.projectKey, root: project.projectRoot, checkout: null, selectedPath: null };
   }
 }
 
@@ -1010,7 +850,7 @@ function assertSameOperation(
   }
 }
 
-function projectFailure(error: unknown): OpenConversationError {
+export function projectFailure(error: unknown): OpenConversationError {
   if (error instanceof OpenConversationError) return error;
   if (error instanceof GitRepositoryError) {
     return new OpenConversationError(

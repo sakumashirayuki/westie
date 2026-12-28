@@ -1,6 +1,6 @@
 import { AgentEventType, type AgentEvent, type RunSnapshotData } from "../agent-events.js";
 import type { ValidatedAttachment } from "../attachments.js";
-import type { StartedConversationRun, SubAgentRunHandle } from "./conversation-run-service.js";
+import { RunExecutionService, type StartedConversationRun, type SubAgentRunHandle } from "./run-execution-service.js";
 import {
   RunEventLog,
   RunEventLogTruncatedError,
@@ -9,6 +9,8 @@ import { RunSnapshotProjection } from "./run-snapshot.js";
 import { ToolExecutionError } from "../tools.js";
 import { publicRunError } from "../agent-run-errors.js";
 import type { RunStreamRecord } from "../run-stream.js";
+import { Inject, Injectable, Optional } from "@nestjs/common";
+import { RUN_REGISTRY_OPTIONS } from "../nest/tokens.js";
 
 export interface StartRunCommand {
   readonly conversationId: string;
@@ -68,22 +70,11 @@ export interface RunRegistryOptions {
   /** Run 结束事件流之后的保留时长，客户端重连窗口。 */
   readonly retentionMs?: number;
   readonly now?: () => number;
+  readonly eventLogMaxBytes?: number;
 }
 
-export interface RunRegistryDeps {
-  readonly runService: {
-    startRun(command: {
-      readonly conversationId: string;
-      readonly input: string;
-      readonly maxSteps?: number;
-      readonly idempotencyKey?: string;
-      readonly attachments?: readonly ValidatedAttachment[];
-      readonly signal: AbortSignal;
-    }): StartedConversationRun;
-  };
-  readonly retentionMs?: number;
-  readonly now?: () => number;
-  readonly eventLogMaxBytes?: number;
+export interface RunStarter {
+  startRun(command: StartRunCommand & { readonly signal: AbortSignal }): StartedConversationRun;
 }
 
 /**
@@ -91,19 +82,23 @@ export interface RunRegistryDeps {
  * `Map<runId, ActiveRun>`，可同时持有多个会话的 Run。「一个会话同一时间只有一个
  * Run」由 beginRun 的 active_run_id 条件保证。
  */
+@Injectable()
 export class RunRegistry {
   readonly #runs = new Map<string, ActiveRun>();
   readonly #retentionMs: number;
   readonly #now: () => number;
-  readonly #runService: RunRegistryDeps["runService"];
+  readonly #runService: RunStarter;
   readonly #eventLogMaxBytes: number | undefined;
   readonly #activityListeners = new Set<(event: RunActivityEvent) => void>();
 
-  constructor(deps: RunRegistryDeps) {
-    this.#runService = deps.runService;
-    this.#retentionMs = deps.retentionMs ?? 60_000;
-    this.#now = deps.now ?? (() => Date.now());
-    this.#eventLogMaxBytes = deps.eventLogMaxBytes;
+  constructor(
+    @Inject(RunExecutionService) runService: RunStarter,
+    @Optional() @Inject(RUN_REGISTRY_OPTIONS) options: RunRegistryOptions = {},
+  ) {
+    this.#runService = runService;
+    this.#retentionMs = options.retentionMs ?? 60_000;
+    this.#now = options.now ?? (() => Date.now());
+    this.#eventLogMaxBytes = options.eventLogMaxBytes;
   }
 
   start(command: StartRunCommand): { runId: string } {

@@ -1,3 +1,4 @@
+import { createConversationService, createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
@@ -5,7 +6,6 @@ import type { TestContext } from "node:test";
 
 import { ConversationArchiveGate } from "../src/application/conversation-archive-gate.js";
 import { ConversationService } from "../src/application/conversation-service.js";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
 import { createTestServer } from "./support/http-server.js";
@@ -161,7 +161,7 @@ test("archive removes a Westie-created worktree and keeps its branch", async (t)
     UPDATE worktree_operations SET status = 'completed', conversation_id = $c WHERE id = $id
   `).run({ "$c": conversation.id, "$id": operationId });
 
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     worktreeOperations: operations,
     gitRunner,
   });
@@ -201,7 +201,7 @@ test("archive aborts (keeps unarchived) when worktree removal fails", async (t) 
     UPDATE worktree_operations SET status = 'completed', conversation_id = $c WHERE id = $id
   `).run({ "$c": conversation.id, "$id": operationId });
 
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     worktreeOperations: operations,
     gitRunner,
   });
@@ -237,7 +237,7 @@ test("archive treats a missing worktree as already cleaned", async (t) => {
     UPDATE worktree_operations SET status = 'completed', conversation_id = $c WHERE id = $id
   `).run({ "$c": conversation.id, "$id": operationId });
 
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     worktreeOperations: operations,
     gitRunner,
   });
@@ -251,7 +251,7 @@ test("archive does not touch Git when the conversation has no worktree operation
   const { gitRunner, calls } = fakeGitRunner({});
   const conversation = store.createConversation("/workspace/plain", "workspace_sandbox");
 
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     worktreeOperations: operations,
     gitRunner,
   });
@@ -297,7 +297,7 @@ test("archive refuses when another active conversation reuses the worktree", asy
   // 会话 B 也指向同一 worktree 目录（已有 worktree 入口复用）。
   store.createConversation(targetPath, "workspace_sandbox");
 
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     worktreeOperations: operations,
     gitRunner,
   });
@@ -333,7 +333,7 @@ test("archive treats bare 'is not a working tree' as already cleaned and retry w
     UPDATE worktree_operations SET status = 'completed', conversation_id = $c WHERE id = $id
   `).run({ "$c": conversation.id, "$id": operationId });
 
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     worktreeOperations: operations,
     gitRunner,
   });
@@ -344,7 +344,7 @@ test("archive treats bare 'is not a working tree' as already cleaned and retry w
 test("HTTP archive route returns 204, 409, and filters renamed archived conversations", async (t) => {
   const { store } = createSQLiteTestStore(t);
   const service = new ConversationService(store);
-  const runService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -366,7 +366,7 @@ test("HTTP archive route returns 204, 409, and filters renamed archived conversa
   });
   const server = await createTestServer({
     conversationService: service,
-    registry: new RunRegistry({ runService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
     allowedOrigin: "http://trusted.example",
   });
@@ -508,12 +508,12 @@ test("an archiving root rejects new runs, forks and deletes until the gate is re
 
   // 会话服务与 Run 服务共享同一个门闩：归档中的根在两条写入路径上都被拒绝。
   const archiveGate = new ConversationArchiveGate();
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     archiveGate,
     worktreeOperations: operations,
     gitRunner,
   });
-  const runService = new ConversationRunService({
+  const runService = createRunExecutionService({
     archiveGate,
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
@@ -536,7 +536,7 @@ test("an archiving root rejects new runs, forks and deletes until the gate is re
   });
   const server = await createTestServer({
     conversationService: service,
-    registry: new RunRegistry({ runService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

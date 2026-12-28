@@ -13,11 +13,12 @@ export async function initializeServiceProcessManager(
   databasePath: string,
   launcher?: ServiceLauncher,
 ): Promise<ServiceProcessManager | undefined> {
+  let manager: ServiceProcessManager | undefined;
   try {
     const dataDirectory = dirname(databasePath);
     const serviceLauncher = launcher ??
       await MacOsServiceSandboxLauncher.create(dataDirectory);
-    const manager = new ServiceProcessManager({
+    manager = new ServiceProcessManager({
       store: new SQLitePersistentServiceStore(database),
       launcher: serviceLauncher,
       artifactsRoot: join(dataDirectory, "services"),
@@ -32,6 +33,9 @@ export async function initializeServiceProcessManager(
     }
     return manager;
   } catch (error) {
+    await manager?.shutdown().catch(cleanupError => {
+      console.error("Failed to shut down the partially initialized service manager", cleanupError);
+    });
     console.warn(JSON.stringify({
       event: "service_sandbox_unavailable",
       message: error instanceof Error ? error.message : String(error),

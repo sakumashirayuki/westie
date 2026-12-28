@@ -1,3 +1,4 @@
+import { createConversationService, createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -9,10 +10,10 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 
-import type { ConversationOpenService } from "../src/application/conversation-open-service.js";
 import { ConversationService } from "../src/application/conversation-service.js";
+import { ConversationOpenService } from "../src/application/conversation-open-service.js";
+import { WorkspaceService } from "../src/application/workspace-service.js";
 import { createProjectServices } from "../src/application/project-services.js";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
 import {
@@ -26,7 +27,6 @@ import {
 } from "../src/application/git-project-service.js";
 import { ProjectInspection } from "../src/application/project-inspection.js";
 import { createTestServer } from "./support/http-server.js";
-import type { WorkspaceSelection } from "../src/http/workspace-projects-route.js";
 import {
   initializeSqliteSchema,
   openSqliteDatabase,
@@ -134,28 +134,22 @@ async function createApiFixture(
     },
   };
   const projectServices = createProjectServices({
-    conversationStore: store,
-    workspaceRuntimeProvider,
     worktreeOperations: operations,
     worktreeRoot,
   });
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     statusSource: projectServices.statusDependencies,
   });
-  const openService = projectServices.createOpenService(service);
+  const openService = new ConversationOpenService(store, service, workspaceRuntimeProvider, projectServices);
   let pickedPath = "";
-  const workspaceSelection: WorkspaceSelection = {
-    selectionTokens: projectServices.selectionTokens,
-    projectInspection: projectServices.projectInspection,
-    hostDirectoryPicker: {
-      async pickDirectory() {
-        return pickedPath === ""
-          ? { status: "cancelled" }
-          : { status: "selected", path: pickedPath };
-      },
+  const workspaceService = new WorkspaceService(store, projectServices, {
+    async pickDirectory() {
+      return pickedPath === ""
+        ? { status: "cancelled" }
+        : { status: "selected", path: pickedPath };
     },
-  };
-  const runService = new ConversationRunService({
+  });
+  const runService = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider,
@@ -168,9 +162,9 @@ async function createApiFixture(
   });
   const server = await createTestServer({
     conversationService: service,
-    registry: new RunRegistry({ runService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
-    workspaceSelection,
+    workspaceService,
     conversationOpenService: openService,
   });
   const origin = await listen(t, server);
@@ -726,11 +720,11 @@ test("registered projects remain accessible beyond 2000 newer conversations", as
   assert.equal(response.status, 200);
   const body = await response.json() as { branches: string[] };
   assert.ok(body.branches.includes("main"));
-  assert.equal(await api.openService.findRegisteredProject("git:missing"), undefined);
+  assert.equal(api.store.findConversationProject("git:missing"), undefined);
   insert.run("new-project", "/new-project", "2026-03-01", fixture.projectKey, "/new-project");
-  assert.deepEqual(await api.openService.findRegisteredProject(fixture.projectKey), {
-    key: fixture.projectKey,
-    root: "/new-project",
+  assert.deepEqual(api.store.findConversationProject(fixture.projectKey), {
+    projectKey: fixture.projectKey,
+    projectRoot: "/new-project",
   });
   const plan = api.database.prepare(`EXPLAIN QUERY PLAN SELECT project_key, project_root
     FROM conversations WHERE project_key = ? ORDER BY updated_at DESC, id DESC LIMIT 1`).all(fixture.projectKey);
@@ -751,12 +745,19 @@ test("unknown projects and untrusted origins are rejected", async (t) => {
   });
   assert.equal(created.status, 201);
 
+  const projectKey = `git:${join(fixture.directory, "missing", ".git")}`;
   const missingProject = await fetch(
-    `${api.origin}/v1/agent/projects/branches?projectKey=${
-      encodeURIComponent(`git:${join(fixture.directory, "missing", ".git")}`)
-    }`,
+    `${api.origin}/v1/agent/projects/branches?projectKey=${encodeURIComponent(projectKey)}`,
   );
   assert.equal(missingProject.status, 404);
+  assert.deepEqual(await missingProject.json(), {
+    error: { code: "PROJECT_NOT_FOUND", message: "项目未登记。" },
+  });
+  const missingOpen = await postJson(api.origin, "/v1/agent/conversations:open", {
+    projectKey, executionMode: "workspace_sandbox", workspace: { kind: "main" },
+  });
+  assert.equal(missingOpen.status, 409);
+  assert.equal((missingOpen.body.error as { code: string }).code, "PROJECT_NOT_FOUND");
 
   const untrusted = await fetch(
     `${api.origin}/v1/agent/projects/branches?projectKey=${
@@ -1154,7 +1155,7 @@ test("a Git process failure while listing worktrees degrades one session", async
     executable: failingWrapper(fixture, "worktree", "list"),
   });
   const git = new GitProjectService(runner, join(fixture.directory, "worktrees"));
-  const service = new ConversationService(
+  const service = createConversationService(
     api.store,
     {
       statusSource: {

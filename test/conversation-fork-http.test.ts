@@ -1,10 +1,10 @@
+import { createConversationService, createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
 
 import { ContextBudget } from "../src/application/context-budget.js";
 import { ConversationService } from "../src/application/conversation-service.js";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { InMemoryInteractionBroker } from "../src/application/interaction-broker.js";
 import { RunRegistry } from "../src/application/run-registry.js";
 import type { LlmProvider } from "../src/provider-protocol.js";
@@ -40,12 +40,12 @@ async function startForkServer(
       throw new Error("Provider should not be called.");
     },
   };
-  const service = new ConversationService(store, {
+  const service = createConversationService(store, {
     provider,
     budget: options.budget ??
       new ContextBudget({ contextWindowTokens: 128_000, maxOutputTokens: 8_192 }),
   });
-  const runService = new ConversationRunService({
+  const runService = createRunExecutionService({
     conversationStore: store,
     loadWorkspaceInstructions: async () => undefined,
     workspaceRuntimeProvider: {
@@ -63,7 +63,7 @@ async function startForkServer(
   const server = await createTestServer({
     conversationService: service,
     conversationStore: store,
-    registry: new RunRegistry({ runService }),
+    registry: new RunRegistry(runService),
     interactionBroker: new InMemoryInteractionBroker(),
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

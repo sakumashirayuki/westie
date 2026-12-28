@@ -18,10 +18,19 @@ export function openSqliteDatabase(databasePath: string): DatabaseSync {
     allowUnknownNamedParameters: false,
   });
 
-  database.exec("PRAGMA foreign_keys = ON");
-  if (databasePath !== ":memory:") {
-    database.exec("PRAGMA journal_mode = WAL");
+  try {
+    database.exec("PRAGMA foreign_keys = ON");
+    if (databasePath !== ":memory:") {
+      database.exec("PRAGMA journal_mode = WAL");
+    }
+    database.exec("PRAGMA synchronous = NORMAL");
+    return database;
+  } catch (error) {
+    try {
+      database.close();
+    } catch (cleanupError) {
+      console.error("Failed to close SQLite after initialization failed", cleanupError);
+    }
+    throw error;
   }
-  database.exec("PRAGMA synchronous = NORMAL");
-  return database;
 }

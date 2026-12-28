@@ -1,3 +1,4 @@
+import { createRunExecutionService } from "./support/services.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -27,7 +28,6 @@ import {
 } from "../src/infrastructure/memory-store.js";
 import { createMemoryTool } from "../src/tools/memory.js";
 import { ToolRegistry } from "../src/tools.js";
-import { ConversationRunService } from "../src/application/conversation-run-service.js";
 import { HostSandboxRunner } from "../src/sandbox/host-sandbox-runner.js";
 import { createSQLiteTestStore } from "./support/sqlite-test-store.js";
 import { finalTurn, providerFromTurnFactory, toolCallTurn } from "./support/provider.js";
@@ -141,7 +141,7 @@ test("memory changes made through tools are loaded by later worktree sessions", 
   const modified = "- 集成测试需要 PostgreSQL\n";
   let phase = 0;
   let step = 0;
-  const service = new ConversationRunService({
+  const service = createRunExecutionService({
     conversationStore: store,
     workspaceRuntimeProvider: {
       async get(workspaceRoot, executionMode) {
